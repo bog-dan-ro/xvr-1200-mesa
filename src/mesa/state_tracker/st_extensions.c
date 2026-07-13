@@ -663,6 +663,77 @@ struct st_extension_format_mapping {
    GLboolean need_at_least_one;
 };
 
+/*
+ * Gallium normally assumes programmable vertex and fragment stages.  A
+ * legacy fixed-function driver still needs internal shaders so the state
+ * tracker can lower fixed-function state, but those shaders must not expose
+ * a programmable API to applications.
+ */
+static void
+disable_programmable_pipeline_extensions(struct gl_extensions *extensions)
+{
+   extensions->ARB_ES2_compatibility = GL_FALSE;
+   extensions->ARB_ES3_compatibility = GL_FALSE;
+   extensions->ARB_ES3_1_compatibility = GL_FALSE;
+   extensions->ARB_ES3_2_compatibility = GL_FALSE;
+   extensions->ARB_compute_shader = GL_FALSE;
+   extensions->ARB_compute_variable_group_size = GL_FALSE;
+   extensions->ARB_fragment_layer_viewport = GL_FALSE;
+   extensions->ARB_fragment_program = GL_FALSE;
+   extensions->ARB_fragment_program_shadow = GL_FALSE;
+   extensions->ARB_fragment_shader = GL_FALSE;
+   extensions->ARB_fragment_shader_interlock = GL_FALSE;
+   extensions->ARB_gl_spirv = GL_FALSE;
+   extensions->ARB_gpu_shader5 = GL_FALSE;
+   extensions->ARB_gpu_shader_fp64 = GL_FALSE;
+   extensions->ARB_gpu_shader_int64 = GL_FALSE;
+   extensions->ARB_shader_atomic_counter_ops = GL_FALSE;
+   extensions->ARB_shader_atomic_counters = GL_FALSE;
+   extensions->ARB_shader_ballot = GL_FALSE;
+   extensions->ARB_shader_bit_encoding = GL_FALSE;
+   extensions->ARB_shader_clock = GL_FALSE;
+   extensions->ARB_shader_draw_parameters = GL_FALSE;
+   extensions->ARB_shader_group_vote = GL_FALSE;
+   extensions->ARB_shader_image_load_store = GL_FALSE;
+   extensions->ARB_shader_image_size = GL_FALSE;
+   extensions->ARB_shader_precision = GL_FALSE;
+   extensions->ARB_shader_stencil_export = GL_FALSE;
+   extensions->ARB_shader_storage_buffer_object = GL_FALSE;
+   extensions->ARB_shader_texture_image_samples = GL_FALSE;
+   extensions->ARB_shader_texture_lod = GL_FALSE;
+   extensions->ARB_shader_viewport_layer_array = GL_FALSE;
+   extensions->ARB_shading_language_420pack = GL_FALSE;
+   extensions->ARB_shading_language_packing = GL_FALSE;
+   extensions->ARB_spirv_extensions = GL_FALSE;
+   extensions->ARB_tessellation_shader = GL_FALSE;
+   extensions->ARB_vertex_program = GL_FALSE;
+   extensions->ARB_vertex_shader = GL_FALSE;
+   extensions->AMD_gpu_shader_half_float = GL_FALSE;
+   extensions->AMD_vertex_shader_layer = GL_FALSE;
+   extensions->AMD_vertex_shader_viewport_index = GL_FALSE;
+   extensions->ARM_shader_framebuffer_fetch_depth_stencil = GL_FALSE;
+   extensions->ATI_fragment_shader = GL_FALSE;
+   extensions->EXT_gpu_program_parameters = GL_FALSE;
+   extensions->EXT_gpu_shader4 = GL_FALSE;
+   extensions->EXT_mesh_shader = GL_FALSE;
+   extensions->EXT_shader_framebuffer_fetch = GL_FALSE;
+   extensions->EXT_shader_framebuffer_fetch_non_coherent = GL_FALSE;
+   extensions->EXT_shader_image_load_formatted = GL_FALSE;
+   extensions->EXT_shader_image_load_store = GL_FALSE;
+   extensions->EXT_shader_integer_mix = GL_FALSE;
+   extensions->EXT_shader_pixel_local_storage = GL_FALSE;
+   extensions->EXT_shader_realtime_clock = GL_FALSE;
+   extensions->EXT_shader_samples_identical = GL_FALSE;
+   extensions->INTEL_shader_atomic_float_minmax = GL_FALSE;
+   extensions->INTEL_shader_integer_functions2 = GL_FALSE;
+   extensions->KHR_shader_subgroup = GL_FALSE;
+   extensions->MESA_shader_integer_functions = GL_FALSE;
+   extensions->NV_compute_shader_derivatives = GL_FALSE;
+   extensions->NV_shader_atomic_float = GL_FALSE;
+   extensions->NV_shader_atomic_int64 = GL_FALSE;
+   extensions->OES_geometry_shader = GL_FALSE;
+}
+
 /**
  * Enable extensions if certain pipe formats are supported by the driver.
  * What extensions will be enabled and what formats must be supported is
@@ -1878,4 +1949,7 @@ void st_init_extensions(struct pipe_screen *screen,
       extensions->NV_copy_depth_to_color = true;
    if (screen->caps.device_protected_surface || screen->caps.device_protected_context)
       extensions->EXT_protected_textures = true;
+
+   if (screen->caps.legacy_fixed_function_api)
+      disable_programmable_pipeline_extensions(extensions);
 }

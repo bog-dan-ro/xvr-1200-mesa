@@ -482,6 +482,24 @@ DRM_DRIVER_DESCRIPTOR(ethosu, NULL, 0)
 DRM_DRIVER_DESCRIPTOR_STUB(ethosu)
 #endif
 
+#ifdef GALLIUM_WILDCAT
+#include "wildcat/drm/wildcat_drm_public.h"
+
+static struct pipe_screen *
+pipe_wildcat_create_screen(int fd, const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen;
+
+   screen = wildcat_drm_screen_create(fd, config);
+   return screen ? debug_screen_wrap(screen) : NULL;
+}
+
+DRM_DRIVER_DESCRIPTOR(wildcat, NULL, 0)
+
+#else
+DRM_DRIVER_DESCRIPTOR_STUB(wildcat)
+#endif
+
 #ifdef GALLIUM_KMSRO
 #include "kmsro/drm/kmsro_drm_public.h"
 

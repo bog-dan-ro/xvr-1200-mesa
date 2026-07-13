@@ -1,0 +1,103 @@
+/*
+ * Copyright 2026 BogDan Vatra
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "frontend/sw_winsys.h"
+#include "softpipe/sp_public.h"
+#include "util/u_memory.h"
+
+#include "wildcat_context.h"
+#include "wildcat_fence.h"
+#include "wildcat_public.h"
+#include "wildcat_resource.h"
+#include "wildcat_screen.h"
+
+static const char *
+wildcat_get_name(struct pipe_screen *screen)
+{
+   (void)screen;
+   return "Wildcat 4 / XVR-1200 (softpipe bootstrap)";
+}
+
+static const char *
+wildcat_get_vendor(struct pipe_screen *screen)
+{
+   (void)screen;
+   return "Mesa";
+}
+
+static const char *
+wildcat_get_device_vendor(struct pipe_screen *screen)
+{
+   (void)screen;
+   return "3Dlabs";
+}
+
+static void
+wildcat_screen_destroy(struct pipe_screen *screen)
+{
+   struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
+   struct sw_winsys *winsys = wildcat->winsys;
+   void (*fallback_destroy)(struct pipe_screen *) =
+      wildcat->fallback_destroy;
+
+   screen->winsys_priv = nullptr;
+   FREE(wildcat);
+
+   fallback_destroy(screen);
+   winsys->destroy(winsys);
+}
+
+extern "C" struct pipe_screen *
+wildcat_screen_create(struct sw_winsys *winsys,
+                      const struct pipe_screen_config *config)
+{
+   struct pipe_screen *screen = softpipe_create_screen(winsys);
+   struct wildcat_screen *wildcat;
+
+   (void)config;
+
+   if (!screen)
+      return nullptr;
+
+   wildcat = CALLOC_STRUCT(wildcat_screen);
+   if (!wildcat) {
+      screen->destroy(screen);
+      return nullptr;
+   }
+
+   wildcat->winsys = winsys;
+   wildcat->fallback_destroy = screen->destroy;
+   wildcat->fallback_context_create = screen->context_create;
+   screen->winsys_priv = wildcat;
+
+   screen->destroy = wildcat_screen_destroy;
+   screen->get_name = wildcat_get_name;
+   screen->get_vendor = wildcat_get_vendor;
+   screen->get_device_vendor = wildcat_get_device_vendor;
+   screen->context_create = wildcat_context_create;
+
+   /* XVR-1200 is PCI 3d3d:07a2. Rendering remains explicitly unaccelerated. */
+   struct pipe_caps *caps = const_cast<struct pipe_caps *>(&screen->caps);
+   caps->vendor_id = 0x3d3d;
+   caps->device_id = 0x07a2;
+   caps->accelerated = false;
+
+   /*
+    * Wildcat is a fixed-function OpenGL 1.x device.  Softpipe's shader
+    * support is an implementation detail used by Mesa's state tracker; it
+    * must not become part of the Wildcat API contract.
+    */
+   caps->legacy_fixed_function_api = true;
+   caps->glsl_feature_level = 0;
+   caps->glsl_feature_level_compatibility = 0;
+   caps->essl_feature_level = 0;
+   caps->compute = false;
+   caps->npot_textures = false;
+
+   wildcat_resource_screen_init(screen);
+   wildcat_fence_screen_init(screen);
+
+   return screen;
+}
