@@ -48,7 +48,7 @@ subdir('winsys/sw/wrapper')
 if with_platform_haiku
   subdir('winsys/sw/hgl')
 endif
-if with_gallium_softpipe
+if with_gallium_softpipe or with_gallium_wildcat
   subdir('drivers/softpipe')
 else
   driver_softpipe = declare_dependency()
@@ -183,6 +183,12 @@ if with_gallium_lima
   subdir('drivers/lima')
 else
   driver_lima = declare_dependency()
+endif
+if with_gallium_wildcat
+  subdir('winsys/wildcat/drm')
+  subdir('drivers/wildcat')
+else
+  driver_wildcat = declare_dependency()
 endif
 if with_gallium_rocket
   subdir('winsys/rocket/drm')
