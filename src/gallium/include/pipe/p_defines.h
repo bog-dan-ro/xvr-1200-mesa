@@ -1066,6 +1066,9 @@ struct pipe_caps {
    bool glsl_bindless_handles_are_32bit;
    bool disable_custom_border_color_caching;
    bool needs_split_planar_samplers;
+   /* Expose only the desktop GL 1.x fixed-function API.  Shader IR may still
+    * be used internally by the state tracker and a software fallback. */
+   bool legacy_fixed_function_api;
 
    int accelerated;
    int min_texel_offset;

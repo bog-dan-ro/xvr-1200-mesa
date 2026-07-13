@@ -24,6 +24,9 @@ endif
 if with_gallium_lima
   renderonly_drivers_c_args += '-DGALLIUM_LIMA'
 endif
+if with_gallium_wildcat
+  renderonly_drivers_c_args += '-DGALLIUM_WILDCAT'
+endif
 if with_gallium_v3d
   renderonly_drivers_c_args += '-DGALLIUM_V3D'
 endif
