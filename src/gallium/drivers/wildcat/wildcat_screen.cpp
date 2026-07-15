@@ -16,7 +16,13 @@
 static const char *
 wildcat_get_name(struct pipe_screen *screen)
 {
-   (void)screen;
+   struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
+
+   if (wildcat->have_drm_info &&
+       (wildcat->drm_info.features & DRM_WILDCAT_FEATURE_GEOMETRY_UCODE))
+      return "Wildcat 4 / XVR-1200 (geometry firmware; softpipe bootstrap)";
+   if (wildcat->have_drm_info)
+      return "Wildcat 4 / XVR-1200 (DRM ABI; softpipe bootstrap)";
    return "Wildcat 4 / XVR-1200 (softpipe bootstrap)";
 }
 
@@ -51,7 +57,9 @@ wildcat_screen_destroy(struct pipe_screen *screen)
 
 extern "C" struct pipe_screen *
 wildcat_screen_create(struct sw_winsys *winsys,
-                      const struct pipe_screen_config *config)
+                      const struct pipe_screen_config *config,
+                      int drm_fd,
+                      const struct drm_wildcat_get_info *drm_info)
 {
    struct pipe_screen *screen = softpipe_create_screen(winsys);
    struct wildcat_screen *wildcat;
@@ -68,6 +76,10 @@ wildcat_screen_create(struct sw_winsys *winsys,
    }
 
    wildcat->winsys = winsys;
+   wildcat->drm_fd = drm_fd;
+   wildcat->have_drm_info = drm_info != nullptr;
+   if (drm_info)
+      wildcat->drm_info = *drm_info;
    wildcat->fallback_destroy = screen->destroy;
    wildcat->fallback_context_create = screen->context_create;
    screen->winsys_priv = wildcat;
@@ -81,7 +93,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
    /* XVR-1200 is PCI 3d3d:07a2. Rendering remains explicitly unaccelerated. */
    struct pipe_caps *caps = const_cast<struct pipe_caps *>(&screen->caps);
    caps->vendor_id = 0x3d3d;
-   caps->device_id = 0x07a2;
+   caps->device_id = drm_info ? drm_info->pci_device_id : 0x07a2;
    caps->accelerated = false;
 
    /*

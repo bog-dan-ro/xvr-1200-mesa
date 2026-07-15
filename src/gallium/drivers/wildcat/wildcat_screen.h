@@ -6,6 +6,7 @@
 #ifndef WILDCAT_SCREEN_H
 #define WILDCAT_SCREEN_H
 
+#include "drm-uapi/wildcat_drm.h"
 #include "pipe/p_screen.h"
 
 struct sw_winsys;
@@ -16,6 +17,9 @@ struct sw_winsys;
  */
 struct wildcat_screen {
    struct sw_winsys *winsys;
+   int drm_fd;
+   bool have_drm_info;
+   struct drm_wildcat_get_info drm_info;
 
    void (*fallback_destroy)(struct pipe_screen *screen);
    struct pipe_context *(*fallback_context_create)(struct pipe_screen *screen,
