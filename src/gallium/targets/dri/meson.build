@@ -67,6 +67,43 @@ libgallium_dri = shared_library(
   name_suffix : libname_suffix,
 )
 
+if with_gallium_wildcat
+  wildcat_probe_link_with = [
+    libgallium, libpipe_loader_static, libws_null, libwsw, libswdri,
+    libswkmsdri,
+  ]
+  wildcat_probe_dependencies = [
+    dep_libdrm, dep_thread, idep_xmlconfig, idep_mesautil,
+    driver_wildcat,
+  ]
+
+  executable(
+    'wildcat-screen-probe',
+    files('wildcat_screen_probe.c', 'dri_target.c'),
+    include_directories : [
+      inc_include, inc_src, inc_gallium, inc_gallium_aux,
+      inc_gallium_drivers, inc_gallium_winsys,
+    ],
+    link_with : wildcat_probe_link_with,
+    dependencies : wildcat_probe_dependencies,
+    link_language : 'cpp',
+    install : false,
+  )
+
+  executable(
+    'wildcat-triangle-probe',
+    files('wildcat_triangle_probe.c', 'dri_target.c'),
+    include_directories : [
+      inc_include, inc_src, inc_gallium, inc_gallium_aux,
+      inc_gallium_drivers, inc_gallium_winsys,
+    ],
+    link_with : wildcat_probe_link_with,
+    dependencies : wildcat_probe_dependencies,
+    link_language : 'cpp',
+    install : false,
+  )
+endif
+
 shared_glapi_lib = libgallium_dri
 
 if with_gallium_va
