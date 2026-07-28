@@ -8,16 +8,22 @@
 #include "util/u_memory.h"
 
 #include "wildcat_context.h"
+#include "wildcat_cs.h"
 #include "wildcat_fence.h"
 #include "wildcat_public.h"
 #include "wildcat_resource.h"
 #include "wildcat_screen.h"
+#include "wildcat_vbuf.h"
 
 static const char *
 wildcat_get_name(struct pipe_screen *screen)
 {
    struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
 
+   if (wildcat->have_drm_info &&
+       (wildcat->drm_info.features & DRM_WILDCAT_FEATURE_SUBMIT) &&
+       wildcat_native_mode() != WILDCAT_NATIVE_OFF)
+      return "Wildcat 4 / XVR-1200 (native draw submission)";
    if (wildcat->have_drm_info &&
        (wildcat->drm_info.features & DRM_WILDCAT_FEATURE_GEOMETRY_UCODE))
       return "Wildcat 4 / XVR-1200 (geometry firmware; softpipe bootstrap)";
@@ -83,6 +89,11 @@ wildcat_screen_create(struct sw_winsys *winsys,
    wildcat->fallback_destroy = screen->destroy;
    wildcat->fallback_context_create = screen->context_create;
    screen->winsys_priv = wildcat;
+
+   /* Best effort: nothing may have set a mode yet, in which case the draw
+    * path re-asks (see wildcat_screen_scanout). */
+   wildcat_cs_query_scanout(drm_fd, &wildcat->scanout_width,
+                            &wildcat->scanout_height);
 
    screen->destroy = wildcat_screen_destroy;
    screen->get_name = wildcat_get_name;
