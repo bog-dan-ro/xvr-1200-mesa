@@ -22,19 +22,27 @@
  * decomposed by the draw module at no driver cost.
  *
  * Coordinate spaces.  The draw module delivers window coordinates for the bound
- * framebuffer (origin at row 0, z in [0,1], w replaced by 1/w).  The proved
+ * framebuffer (rows counted from 0, z in [0,1], w replaced by 1/w).  The proved
  * hardware viewport in wildcat_3d_client.h maps normalized device coordinates
  * onto the whole target, so we normalize back:
  *
- *    x_ndc = 2 * x_win / fb_width  - 1
- *    y_ndc = 1 - 2 * y_win / fb_height
+ *    x_ndc = 2 * x_win / fb_width - 1
  *    z_ndc = 2 * z_win - 1
+ *    y_ndc = 1 - 2 * y_win / fb_height   when the client's viewport flips y
+ *    y_ndc = 2 * y_win / fb_height - 1   when it does not
  *
- * The y expression is a normalization, not a flip: hardware +y NDC lands on low
- * framebuffer rows (proved by the recorded triangle, whose +0.8 apex appeared
- * near the top of IMAGE0), and Gallium window y is also measured from row 0.
- * Composing the two transforms honours whatever glViewport asked for without
- * the hardware viewport packet having to leave its proved full-surface form.
+ * Normalizing rather than inverting the client viewport is what makes a
+ * glViewport sub-rectangle land where GL asked: the two size factors compose
+ * instead of cancelling, and the hardware viewport packet never has to leave its
+ * proved full-surface form.
+ *
+ * The y sign has to follow the framebuffer orientation.  st/mesa gives a window
+ * framebuffer a negative viewport y scale, because GL's origin is bottom-left
+ * while that buffer's row 0 is the top of the display; an FBO gets a positive
+ * one, because a texture's row 0 *is* GL's bottom.  Undoing whichever the client
+ * used recovers clip-space y, and hardware +y NDC reaches the top of the screen
+ * (proved by the recorded triangle, whose +0.8 apex appeared near the top of
+ * IMAGE0).  So clip +y is up on screen either way, which is what GL means.
  */
 
 #include <stdio.h>
@@ -128,6 +136,18 @@ wildcat_native_mode(void)
    return (enum wildcat_native_mode)cached;
 }
 
+/* WILDCAT_TRACE logs what the draw module hands the backend, which is the only
+ * way to tell "the frame never reached us" from "we refused it". */
+static bool
+wildcat_trace_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TRACE", false);
+   return cached != 0;
+}
+
 static bool
 wildcat_vbuf_need_pipeline(const struct vbuf_render *vbr,
                            const struct pipe_rasterizer_state *rasterizer,
@@ -165,6 +185,10 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
 
    draw_compute_vertex_size(vinfo);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: vertex_info %u attribs, %u dwords, colour %s\n",
+                vinfo->num_attribs, vinfo->size,
+                wvr->have_color ? "present" : "absent");
    return vinfo;
 }
 
@@ -211,6 +235,8 @@ static void
 wildcat_vbuf_set_primitive(struct vbuf_render *vbr, enum mesa_prim prim)
 {
    wildcat_vbuf_render(vbr)->prim = prim;
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: set_primitive %s\n", u_prim_name(prim));
 }
 
 /*
@@ -267,7 +293,7 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
                          unsigned index, float inv_fb_width,
-                         float inv_fb_height, float *out)
+                         float inv_fb_height, bool flip_y, float *out)
 {
    const float *v = (const float *)(
       (const uint8_t *)(wvr->vertex_buffer) +
@@ -286,7 +312,8 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
    }
 
    out[3] = 2.0f * v[0] * inv_fb_width - 1.0f;
-   out[4] = 1.0f - 2.0f * v[1] * inv_fb_height;
+   out[4] = flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
+                   : 2.0f * v[1] * inv_fb_height - 1.0f;
    out[5] = 2.0f * v[2] - 1.0f;
 }
 
@@ -297,8 +324,19 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
    unsigned target_width, target_height, fb_width, fb_height;
    float inv_fb_width, inv_fb_height;
+   bool flip_y;
    float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_FLOATS_PER_VERTEX];
    unsigned emitted = 0;
+
+   if (wildcat_trace_enabled()) {
+      const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+      mesa_logw("wildcat: draw_elements %s, %u indices, framebuffer %ux%u, "
+                "%u cbuf(s), viewport y scale %f\n",
+                u_prim_name(wvr->prim), nr_indices, fb->width, fb->height,
+                fb->nr_cbufs,
+                wvr->softpipe->draw->viewports[0].scale[1]);
+   }
 
    if (wvr->prim != MESA_PRIM_TRIANGLES) {
       if (!wvr->warned_unsupported_prim) {
@@ -318,6 +356,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
    inv_fb_width = 1.0f / (float)fb_width;
    inv_fb_height = 1.0f / (float)fb_height;
+   /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
+    * the top of the display; see the file comment. */
+   flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height))
       return;
@@ -337,7 +378,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
       for (unsigned i = 0; i < chunk; i++) {
          wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
-                                  inv_fb_height,
+                                  inv_fb_height, flip_y,
                                   &packed[i * WC3C_FLOATS_PER_VERTEX]);
       }
       if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
@@ -388,6 +429,10 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       /* Should not happen: only installed alongside the backend. */
       return;
    }
+
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: flush, render %s\n",
+                wvr->cs.render_pending ? "pending" : "already drained");
 
    wvr->fallback_flush(pipe, fence, flags);
    wildcat_cs_finish(&wvr->cs);
