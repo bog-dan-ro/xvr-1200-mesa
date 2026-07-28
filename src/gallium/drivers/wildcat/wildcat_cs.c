@@ -1,0 +1,322 @@
+/*
+ * Copyright 2026 BogDan Vatra
+ * SPDX-License-Identifier: MIT
+ */
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+#include "util/log.h"
+#include "util/u_debug.h"
+#include "util/u_math.h"
+
+#include "wildcat_cs.h"
+
+bool
+wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height)
+{
+   drmModeRes *res;
+   bool found = false;
+
+   if (drm_fd < 0)
+      return false;
+
+   res = drmModeGetResources(drm_fd);
+   if (!res)
+      return false;
+
+   for (int i = 0; i < res->count_crtcs && !found; i++) {
+      drmModeCrtc *crtc = drmModeGetCrtc(drm_fd, res->crtcs[i]);
+
+      if (!crtc)
+         continue;
+      if (crtc->mode_valid && crtc->mode.hdisplay && crtc->mode.vdisplay) {
+         *width = crtc->mode.hdisplay;
+         *height = crtc->mode.vdisplay;
+         found = true;
+      }
+      drmModeFreeCrtc(crtc);
+   }
+
+   drmModeFreeResources(res);
+   return found;
+}
+
+/*
+ * Debug knobs.  WILDCAT_DUMP_STREAM prints every submission in host word order
+ * (the form the emitter oracle and the kernel-side hardware tests print, so the
+ * two are directly comparable).  WILDCAT_NO_SUBMIT stops short of the ioctl,
+ * which makes the whole draw path exercisable without touching the engine.
+ */
+static bool
+wildcat_cs_dump_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_DUMP_STREAM", false);
+   return cached != 0;
+}
+
+static bool
+wildcat_cs_submit_disabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NO_SUBMIT", false);
+   return cached != 0;
+}
+
+void
+wildcat_cs_init(struct wildcat_cs *cs, int drm_fd)
+{
+   memset(cs, 0, sizeof(*cs));
+   cs->drm_fd = drm_fd;
+   cs->stream.words = cs->words;
+   cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
+   cs->stream.entries = cs->entries;
+   cs->stream.entry_capacity = WC3C_MAX_ENTRIES;
+}
+
+void
+wildcat_cs_fini(struct wildcat_cs *cs)
+{
+   if (cs->bo_map) {
+      munmap(cs->bo_map, cs->bo_map_size);
+      cs->bo_map = NULL;
+   }
+   if (cs->bo_handle) {
+      struct drm_mode_destroy_dumb dreq = {0};
+
+      dreq.handle = cs->bo_handle;
+      drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+      cs->bo_handle = 0;
+   }
+}
+
+/* One 32-bit-per-pixel single-row dumb BO is exactly a word array. */
+static bool
+wildcat_cs_ensure_bo(struct wildcat_cs *cs)
+{
+   struct drm_mode_create_dumb creq = {0};
+   struct drm_mode_map_dumb mreq = {0};
+   void *map;
+
+   if (cs->bo_handle)
+      return true;
+
+   creq.width = WILDCAT_CS_MAX_WORDS;
+   creq.height = 1;
+   creq.bpp = 32;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
+      mesa_logw("wildcat: command BO CREATE_DUMB failed: %s\n",
+                   strerror(errno));
+      return false;
+   }
+
+   mreq.handle = creq.handle;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_MAP_DUMB, &mreq))
+      goto destroy;
+
+   map = mmap(NULL, creq.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+              cs->drm_fd, mreq.offset);
+   if (map == MAP_FAILED)
+      goto destroy;
+
+   cs->bo_handle = creq.handle;
+   cs->bo_map = map;
+   cs->bo_map_size = creq.size;
+   cs->bo_words = (uint32_t)(creq.size / 4);
+   return true;
+
+destroy:
+   mesa_logw("wildcat: command BO map failed: %s\n", strerror(errno));
+   {
+      struct drm_mode_destroy_dumb dreq = {0};
+
+      dreq.handle = creq.handle;
+      drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+   }
+   return false;
+}
+
+int
+wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height)
+{
+   return wc3c_emit_state_block(&cs->stream, width, height);
+}
+
+/*
+ * Word cost of one triangle packet: the begin framing pair, the packed
+ * vertices, and the terminating 0x61c00000.  Kept next to the emitter it
+ * mirrors so the two cannot drift apart silently.
+ */
+static uint32_t
+wildcat_cs_prim_words(uint32_t n_vertices)
+{
+   return 3 + n_vertices * WC3C_FLOATS_PER_VERTEX;
+}
+
+bool
+wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices)
+{
+   uint32_t need = wildcat_cs_prim_words(n_vertices) + 7 /* flush trailer */;
+
+   if (cs->stream.failed)
+      return false;
+   if (cs->stream.entry_count + WC3C_TRAILER_ENTRIES >= WC3C_MAX_ENTRIES)
+      return false;
+   return cs->stream.count + need <= cs->stream.capacity;
+}
+
+int
+wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
+                     uint32_t n_vertices)
+{
+   if (!wildcat_cs_room_for(cs, n_vertices))
+      return -1;
+
+   wc3c_emit_triangles(&cs->stream, vertices, n_vertices);
+   return cs->stream.failed ? -1 : 0;
+}
+
+static void
+wildcat_cs_dump(const struct wildcat_cs *cs)
+{
+   printf("wildcat: DRAW stream %u words, %u entries (host order)\n",
+          cs->stream.count, cs->stream.entry_count);
+   for (uint32_t i = 0; i < cs->stream.count; i++) {
+      printf(" %08x", cs->words[i]);
+      if ((i % 8) == 7)
+         printf("\n");
+   }
+   if (cs->stream.count % 8)
+      printf("\n");
+   for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
+      printf("  entry %2u type %u offset %u words %u\n", i,
+             cs->entries[i].type, cs->entries[i].offset_words,
+             cs->entries[i].words);
+   }
+   fflush(stdout);
+}
+
+/* Wait for a sequence at the source-consumed point, or at the stronger
+ * render-finished point when `render` is set. */
+static int
+wildcat_cs_wait(struct wildcat_cs *cs, uint64_t sequence, bool render)
+{
+   struct drm_wildcat_wait wait = {0};
+
+   if (!sequence)
+      return 0;
+
+   wait.size = sizeof(wait);
+   wait.flags = render ? DRM_WILDCAT_WAIT_RENDER : 0u;
+   wait.sequence = sequence;
+   wait.timeout_ns = 1000000000ull;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_WAIT, &wait);
+}
+
+int
+wildcat_cs_submit(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_submit submit = {0};
+   struct drm_wildcat_cmd_entry entries[WC3C_MAX_ENTRIES];
+   uint32_t *dst;
+   int ret;
+
+   wc3c_emit_flush_trailer(&cs->stream);
+   if (cs->stream.failed || !cs->stream.count || !cs->stream.entry_count)
+      return -1;
+
+   if (wildcat_cs_dump_enabled())
+      wildcat_cs_dump(cs);
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   if (!wildcat_cs_ensure_bo(cs) || cs->stream.count > cs->bo_words)
+      return -1;
+
+   /* The command BO holds little-endian words on every host. */
+   dst = (uint32_t *)(cs->bo_map);
+   for (uint32_t i = 0; i < cs->stream.count; i++)
+      dst[i] = util_cpu_to_le32(cs->words[i]);
+
+   for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
+      entries[i].type = cs->entries[i].type;
+      entries[i].offset_words = cs->entries[i].offset_words;
+      entries[i].words = cs->entries[i].words;
+      entries[i].flags = cs->entries[i].flags;
+   }
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_DRAW;
+   submit.command_handle = cs->bo_handle;
+   submit.command_words = cs->stream.count;
+   submit.num_entries = cs->stream.entry_count;
+   submit.entries = (uint64_t)(uintptr_t)entries;
+
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      mesa_logw("wildcat: SUBMIT/DRAW failed: %s\n", strerror(errno));
+      return ret;
+   }
+   cs->last_draw_seq = submit.out_sequence;
+
+   /* Source-consumed only: the coherent slot is reusable, which is what the
+    * next submission needs.  Fragment completion is wildcat_cs_finish(). */
+   ret = wildcat_cs_wait(cs, submit.out_sequence, false);
+   if (ret)
+      mesa_logw("wildcat: WAIT after DRAW failed: %s\n", strerror(errno));
+   return ret;
+}
+
+int
+wildcat_cs_finish(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_submit submit = {0};
+   int ret;
+
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_FINISH;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      mesa_logw("wildcat: SUBMIT/FINISH failed: %s\n", strerror(errno));
+      return ret;
+   }
+   cs->last_render_seq = submit.out_sequence;
+
+   ret = wildcat_cs_wait(cs, submit.out_sequence, true);
+   if (ret)
+      mesa_logw("wildcat: WAIT|RENDER failed: %s\n", strerror(errno));
+   return ret;
+}
+
+int
+wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb)
+{
+   struct drm_wildcat_submit submit = {0};
+   int ret;
+
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_CLEAR;
+   submit.clear_color = xrgb;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      mesa_logw("wildcat: SUBMIT/CLEAR failed: %s\n", strerror(errno));
+      return ret;
+   }
+   return wildcat_cs_wait(cs, submit.out_sequence, false);
+}
