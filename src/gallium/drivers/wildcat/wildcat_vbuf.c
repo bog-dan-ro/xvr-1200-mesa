@@ -1,0 +1,428 @@
+/*
+ * Copyright 2026 BogDan Vatra
+ * SPDX-License-Identifier: MIT
+ */
+
+/*
+ * Draw-module vbuf_render backend.
+ *
+ * Gallium hands a driver pre-transform vertex buffers plus a vertex shader; the
+ * Wildcat command stream needs finished, post-transform positions.  The draw
+ * module's vbuf_render interface is exactly that hand-off point: it runs the
+ * vertex shader, clips, culls, decomposes every primitive into triangle, line
+ * or point lists, and then calls draw_elements() with a hardware-format vertex
+ * buffer and a ushort index list.  So immediate mode, vertex arrays and
+ * glDrawElements all arrive here in one shape, and index support comes for free
+ * (we expand indices when packing the primitive packet, which is what the
+ * hardware's packed-vertex mode wants anyway).
+ *
+ * need_pipeline() returns true unconditionally, which forces every primitive
+ * through the pipeline rather than the pass-through path.  That is what
+ * guarantees only TRIANGLES/LINES/POINTS reach us: fans, strips and quads are
+ * decomposed by the draw module at no driver cost.
+ *
+ * Coordinate spaces.  The draw module delivers window coordinates for the bound
+ * framebuffer (origin at row 0, z in [0,1], w replaced by 1/w).  The proved
+ * hardware viewport in wildcat_3d_client.h maps normalized device coordinates
+ * onto the whole target, so we normalize back:
+ *
+ *    x_ndc = 2 * x_win / fb_width  - 1
+ *    y_ndc = 1 - 2 * y_win / fb_height
+ *    z_ndc = 2 * z_win - 1
+ *
+ * The y expression is a normalization, not a flip: hardware +y NDC lands on low
+ * framebuffer rows (proved by the recorded triangle, whose +0.8 apex appeared
+ * near the top of IMAGE0), and Gallium window y is also measured from row 0.
+ * Composing the two transforms honours whatever glViewport asked for without
+ * the hardware viewport packet having to leave its proved full-surface form.
+ */
+
+#include <stdio.h>
+
+#include "draw/draw_context.h"
+#include "draw/draw_pipe.h"
+#include "draw/draw_vbuf.h"
+#include "draw/draw_vertex.h"
+#include "pipe/p_shader_tokens.h"
+#include "softpipe/sp_context.h"
+#include "util/log.h"
+#include "util/u_debug.h"
+#include "util/u_math.h"
+#include "util/u_memory.h"
+#include "util/u_prim.h"
+
+#include "wildcat_cs.h"
+#include "wildcat_screen.h"
+#include "wildcat_vbuf.h"
+
+/* Per draw_elements() batch.  Chosen so one batch always fits a single
+ * submission: 3060 indices is six full begin packets and about 18.4k words,
+ * well inside WILDCAT_CS_MAX_WORDS and the kernel's 64-entry budget. */
+#define WILDCAT_MAX_BATCH_INDICES (6 * WC3C_MAX_PRIM_TRI_VERTICES)
+
+struct wildcat_vbuf_render {
+   struct vbuf_render base;
+
+   struct softpipe_context *softpipe;
+   struct wildcat_screen *screen;
+   struct wildcat_cs cs;
+
+   /* softpipe's own rasterize stage and backend, kept alive but unused so the
+    * software path stays available for a future per-draw fallback. */
+   struct draw_stage *fallback_stage;
+
+   struct vertex_info vinfo;
+   bool have_color;
+
+   enum mesa_prim prim;
+   unsigned vertex_size;   /**< bytes, as the draw module emits them */
+   unsigned nr_vertices;
+   void *vertex_buffer;
+   unsigned vertex_buffer_size;
+
+   bool warned_unsupported_prim;
+   bool warned_framebuffer;
+};
+
+static inline struct wildcat_vbuf_render *
+wildcat_vbuf_render(struct vbuf_render *vbr)
+{
+   return (struct wildcat_vbuf_render *)(vbr);
+}
+
+enum wildcat_native_mode
+wildcat_native_mode(void)
+{
+   static int cached = -1;
+
+   if (cached < 0) {
+      long value = debug_get_num_option("WILDCAT_NATIVE", 0);
+
+      if (value < WILDCAT_NATIVE_OFF || value > WILDCAT_NATIVE_FORCE)
+         value = WILDCAT_NATIVE_OFF;
+      cached = (int)value;
+   }
+   return (enum wildcat_native_mode)cached;
+}
+
+static bool
+wildcat_vbuf_need_pipeline(const struct vbuf_render *vbr,
+                           const struct pipe_rasterizer_state *rasterizer,
+                           unsigned int prim)
+{
+   (void)vbr;
+   (void)rasterizer;
+   (void)prim;
+
+   /* Always: see the file comment.  Everything reaches us decomposed. */
+   return true;
+}
+
+static const struct vertex_info *
+wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
+   struct draw_context *draw = wvr->softpipe->draw;
+   struct vertex_info *vinfo = &wvr->vinfo;
+   int slot;
+
+   /* Position first, then one colour.  That is the whole packed RGB3+XYZ3
+    * vertex the primitive packet carries; nothing else is emitted yet. */
+   vinfo->num_attribs = 0;
+
+   slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
+   draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+
+   slot = draw_find_shader_output(draw, TGSI_SEMANTIC_COLOR, 0);
+   if (slot < 0) {
+      /* draw copies back to front colour itself when both exist. */
+      slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
+   }
+   wvr->have_color = slot >= 0;
+   draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+
+   draw_compute_vertex_size(vinfo);
+   return vinfo;
+}
+
+static bool
+wildcat_vbuf_allocate_vertices(struct vbuf_render *vbr,
+                               uint16_t vertex_size, uint16_t nr_vertices)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
+   unsigned size = (unsigned)vertex_size * nr_vertices;
+
+   if (wvr->vertex_buffer_size < size) {
+      align_free(wvr->vertex_buffer);
+      wvr->vertex_buffer = align_malloc(size, 16);
+      wvr->vertex_buffer_size = wvr->vertex_buffer ? size : 0;
+   }
+
+   wvr->vertex_size = vertex_size;
+   wvr->nr_vertices = nr_vertices;
+   return wvr->vertex_buffer != NULL;
+}
+
+static void *
+wildcat_vbuf_map_vertices(struct vbuf_render *vbr)
+{
+   return wildcat_vbuf_render(vbr)->vertex_buffer;
+}
+
+static void
+wildcat_vbuf_unmap_vertices(struct vbuf_render *vbr,
+                            uint16_t min_index, uint16_t max_index)
+{
+   (void)vbr;
+   (void)min_index;
+   (void)max_index;
+}
+
+static void
+wildcat_vbuf_release_vertices(struct vbuf_render *vbr)
+{
+   (void)vbr;   /* keep the allocation for the next batch */
+}
+
+static void
+wildcat_vbuf_set_primitive(struct vbuf_render *vbr, enum mesa_prim prim)
+{
+   wildcat_vbuf_render(vbr)->prim = prim;
+}
+
+/*
+ * Decide the render target for this batch, and the framebuffer the draw
+ * module's window coordinates refer to.  Returns false when the batch must not
+ * be emitted.
+ */
+static bool
+wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
+                    unsigned *target_width, unsigned *target_height,
+                    unsigned *fb_width, unsigned *fb_height)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   unsigned scanout_width, scanout_height;
+
+   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height)) {
+      if (!wvr->warned_framebuffer) {
+         wvr->warned_framebuffer = true;
+         mesa_logw("wildcat: no CRTC is scanning out, so there is no render "
+                   "target to draw into\n");
+      }
+      return false;
+   }
+   if (!fb->width || !fb->height)
+      return false;
+
+   /*
+    * The kernel binds the live scanout as the render target and validates our
+    * viewport's window-extent word against it, so the target is never ours to
+    * choose.  In WILDCAT_NATIVE_ON that has to agree with what GL is drawing
+    * into; FORCE accepts the mismatch and renders to the screen anyway.
+    */
+   if (fb->width != scanout_width || fb->height != scanout_height) {
+      if (wildcat_native_mode() != WILDCAT_NATIVE_FORCE) {
+         if (!wvr->warned_framebuffer) {
+            wvr->warned_framebuffer = true;
+            mesa_logw("wildcat: refusing native draw into a %ux%u "
+                      "framebuffer; the kernel target is the %ux%u scanout "
+                      "(set WILDCAT_NATIVE=2 to render to the screen anyway)\n",
+                      fb->width, fb->height, scanout_width, scanout_height);
+         }
+         return false;
+      }
+   }
+
+   *target_width = scanout_width;
+   *target_height = scanout_height;
+   *fb_width = fb->width;
+   *fb_height = fb->height;
+   return true;
+}
+
+/* Pack one indexed vertex as the r,g,b,x,y,z the primitive packet wants. */
+static void
+wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
+                         unsigned index, float inv_fb_width,
+                         float inv_fb_height, float *out)
+{
+   const float *v = (const float *)(
+      (const uint8_t *)(wvr->vertex_buffer) +
+      (size_t)index * wvr->vertex_size);
+
+   if (wvr->have_color) {
+      out[0] = v[4];
+      out[1] = v[5];
+      out[2] = v[6];
+   } else {
+      /* The draw module zero-fills a missing attribute; white is the GL
+       * default current colour, so do not emit black geometry. */
+      out[0] = 1.0f;
+      out[1] = 1.0f;
+      out[2] = 1.0f;
+   }
+
+   out[3] = 2.0f * v[0] * inv_fb_width - 1.0f;
+   out[4] = 1.0f - 2.0f * v[1] * inv_fb_height;
+   out[5] = 2.0f * v[2] - 1.0f;
+}
+
+static void
+wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
+                           const uint16_t *indices, unsigned nr_indices)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
+   unsigned target_width, target_height, fb_width, fb_height;
+   float inv_fb_width, inv_fb_height;
+   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_FLOATS_PER_VERTEX];
+   unsigned emitted = 0;
+
+   if (wvr->prim != MESA_PRIM_TRIANGLES) {
+      if (!wvr->warned_unsupported_prim) {
+         wvr->warned_unsupported_prim = true;
+         mesa_logw("wildcat: dropping a %s batch; only triangle lists are "
+                      "emitted so far\n", u_prim_name(wvr->prim));
+      }
+      return;
+   }
+   if (nr_indices < 3)
+      return;
+   nr_indices -= nr_indices % 3;
+
+   if (!wildcat_vbuf_target(wvr, &target_width, &target_height,
+                            &fb_width, &fb_height))
+      return;
+
+   inv_fb_width = 1.0f / (float)fb_width;
+   inv_fb_height = 1.0f / (float)fb_height;
+
+   if (wildcat_cs_begin(&wvr->cs, target_width, target_height))
+      return;
+
+   while (emitted < nr_indices) {
+      unsigned chunk = MIN2(nr_indices - emitted,
+                            WC3C_MAX_PRIM_TRI_VERTICES);
+
+      if (!wildcat_cs_room_for(&wvr->cs, chunk)) {
+         /* Close this submission and start another; state is re-emitted. */
+         if (wildcat_cs_submit(&wvr->cs))
+            return;
+         if (wildcat_cs_begin(&wvr->cs, target_width, target_height))
+            return;
+         continue;
+      }
+
+      for (unsigned i = 0; i < chunk; i++) {
+         wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
+                                  inv_fb_height,
+                                  &packed[i * WC3C_FLOATS_PER_VERTEX]);
+      }
+      if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
+         return;
+      emitted += chunk;
+   }
+
+   wildcat_cs_submit(&wvr->cs);
+}
+
+static void
+wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
+   uint16_t indices[WILDCAT_MAX_BATCH_INDICES];
+   unsigned emitted = 0;
+
+   /*
+    * need_pipeline() forces the pipeline, so the vbuf stage always takes the
+    * indexed path and this is unreachable today.  Implemented rather than
+    * asserted so a future pass-through path degrades into correctness.
+    */
+   while (emitted < nr) {
+      unsigned chunk = MIN2(nr - emitted,
+                            (unsigned)WILDCAT_MAX_BATCH_INDICES);
+
+      for (unsigned i = 0; i < chunk; i++)
+         indices[i] = (uint16_t)(start + emitted + i);
+      wildcat_vbuf_draw_elements(&wvr->base, indices, chunk);
+      emitted += chunk;
+   }
+}
+
+static void
+wildcat_vbuf_destroy(struct vbuf_render *vbr)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
+
+   /* We took softpipe's place; its stage was never destroyed by draw. */
+   if (wvr->fallback_stage)
+      wvr->fallback_stage->destroy(wvr->fallback_stage);
+
+   wildcat_cs_fini(&wvr->cs);
+   align_free(wvr->vertex_buffer);
+   FREE(wvr);
+}
+
+void
+wildcat_vbuf_install(struct pipe_context *context)
+{
+   struct softpipe_context *softpipe;
+   struct wildcat_screen *screen;
+   struct wildcat_vbuf_render *wvr;
+   struct draw_stage *stage;
+
+   if (wildcat_native_mode() == WILDCAT_NATIVE_OFF)
+      return;
+
+   screen = wildcat_screen_from_pipe(context->screen);
+   if (screen->drm_fd < 0) {
+      mesa_logw("wildcat: no DRM device, keeping the softpipe path\n");
+      return;
+   }
+   if (!screen->have_drm_info ||
+       !(screen->drm_info.features & DRM_WILDCAT_FEATURE_SUBMIT)) {
+      mesa_logw("wildcat: kernel does not advertise FEATURE_SUBMIT, "
+                   "keeping the softpipe path\n");
+      return;
+   }
+
+   softpipe = softpipe_context(context);
+   if (!softpipe->draw)
+      return;
+
+   wvr = CALLOC_STRUCT(wildcat_vbuf_render);
+   if (!wvr)
+      return;
+
+   wvr->softpipe = softpipe;
+   wvr->screen = screen;
+   wildcat_cs_init(&wvr->cs, screen->drm_fd);
+
+   wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
+   wvr->base.max_vertex_buffer_bytes =
+      WILDCAT_MAX_BATCH_INDICES * 8 * sizeof(float);
+   wvr->base.need_pipeline = wildcat_vbuf_need_pipeline;
+   wvr->base.get_vertex_info = wildcat_vbuf_get_vertex_info;
+   wvr->base.allocate_vertices = wildcat_vbuf_allocate_vertices;
+   wvr->base.map_vertices = wildcat_vbuf_map_vertices;
+   wvr->base.unmap_vertices = wildcat_vbuf_unmap_vertices;
+   wvr->base.set_primitive = wildcat_vbuf_set_primitive;
+   wvr->base.draw_elements = wildcat_vbuf_draw_elements;
+   wvr->base.draw_arrays = wildcat_vbuf_draw_arrays;
+   wvr->base.release_vertices = wildcat_vbuf_release_vertices;
+   wvr->base.destroy = wildcat_vbuf_destroy;
+
+   stage = draw_vbuf_stage(softpipe->draw, &wvr->base);
+   if (!stage) {
+      wildcat_cs_fini(&wvr->cs);
+      FREE(wvr);
+      return;
+   }
+
+   wvr->fallback_stage = softpipe->vbuf;
+   draw_set_rasterize_stage(softpipe->draw, stage);
+   draw_set_render(softpipe->draw, &wvr->base);
+
+   mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
+             (int)wildcat_native_mode(), screen->scanout_width,
+             screen->scanout_height);
+}

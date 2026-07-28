@@ -7,6 +7,44 @@ Wildcat screen, context, resource, draw, transfer, state, and fence boundaries
 are separate so that native command submission can replace the software paths
 incrementally.
 
+## The native draw path
+
+`WILDCAT_NATIVE=1` replaces softpipe's rasterize stage with
+`wildcat_vbuf.c`, a draw-module `vbuf_render` backend, and emits Wildcat
+command streams through `wildcat_cs.c` and the vendored
+`wildcat_3d_client.h` emitter.  `WILDCAT_NATIVE` unset leaves the softpipe
+bootstrap completely untouched.
+
+`draw_vbo` itself is not intercepted.  Gallium hands a driver pre-transform
+vertex buffers plus a vertex shader, and the hardware needs finished
+positions; the draw module's `vbuf_render` interface is exactly that hand-off
+point, and softpipe already feeds it.  So the whole change is *where* the draw
+module sends its output.
+
+Consequences worth knowing:
+
+- `need_pipeline()` returns true unconditionally, which forces every primitive
+  through the draw pipeline.  Fans, strips and quads are therefore decomposed
+  into triangle lists by the draw module at no driver cost, and only
+  TRIANGLES/LINES/POINTS reach the backend.  Lines and points are dropped for
+  now, with one warning.
+- Immediate mode, vertex arrays and `glDrawElements` all arrive in the same
+  shape, so indexed drawing needs no separate path: indices are expanded when
+  packing the primitive packet, which is what the hardware's packed-vertex mode
+  wants anyway.
+- The kernel's render target is whatever the CRTC is displaying, and it
+  validates the client viewport's window-extent word against it, so the target
+  is not the driver's to choose.  `WILDCAT_NATIVE=1` refuses to draw when the
+  bound framebuffer is a different size; `WILDCAT_NATIVE=2` renders to the
+  screen anyway, which is a bring-up override, not a supported mode.
+- `DRM_IOCTL_WILDCAT_SUBMIT` is DRM master only, so the process that draws must
+  be the process that set the mode.
+
+Debug knobs: `WILDCAT_DUMP_STREAM=1` prints each submission in host word
+order, and `WILDCAT_NO_SUBMIT=1` stops short of the ioctl so the whole draw
+path can be exercised without touching the engine.  The dump is checked by
+`drm-wildcat/tests/check_mesa_draw_stream.py`.
+
 ## Supported desktop OpenGL build
 
 Use a dedicated build directory so an existing Mesa configuration is not

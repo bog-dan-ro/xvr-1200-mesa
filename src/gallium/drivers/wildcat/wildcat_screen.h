@@ -9,6 +9,8 @@
 #include "drm-uapi/wildcat_drm.h"
 #include "pipe/p_screen.h"
 
+#include "wildcat_cs.h"
+
 struct sw_winsys;
 
 /*
@@ -20,6 +22,15 @@ struct wildcat_screen {
    int drm_fd;
    bool have_drm_info;
    struct drm_wildcat_get_info drm_info;
+
+   /*
+    * Live scanout mode.  The kernel's 3D target is the currently displayed
+    * surface and it validates a client viewport's window-extent word against
+    * it, so the native draw path needs these to emit an acceptable stream at
+    * all.  Zero when no CRTC is active.
+    */
+   unsigned scanout_width;
+   unsigned scanout_height;
 
    void (*fallback_destroy)(struct pipe_screen *screen);
    struct pipe_context *(*fallback_context_create)(struct pipe_screen *screen,
@@ -50,10 +61,31 @@ struct wildcat_screen {
                                  uint64_t timeout);
 };
 
+/* Reachable from both the C++ interception layer and the C draw backend. */
 static inline struct wildcat_screen *
 wildcat_screen_from_pipe(struct pipe_screen *screen)
 {
-   return static_cast<struct wildcat_screen *>(screen->winsys_priv);
+   return (struct wildcat_screen *)screen->winsys_priv;
+}
+
+/*
+ * The scanout size, asking the kernel again while it is still unknown: a client
+ * may create its screen before doing its own modeset, which is exactly what the
+ * bring-up probe does.  A mode *change* after the first successful query is not
+ * tracked yet; a stale value makes the kernel reject the stream, which fails
+ * closed without touching the engine.
+ */
+static inline bool
+wildcat_screen_scanout(struct wildcat_screen *wildcat,
+                       unsigned *width, unsigned *height)
+{
+   if (!wildcat->scanout_width || !wildcat->scanout_height) {
+      wildcat_cs_query_scanout(wildcat->drm_fd, &wildcat->scanout_width,
+                               &wildcat->scanout_height);
+   }
+   *width = wildcat->scanout_width;
+   *height = wildcat->scanout_height;
+   return *width && *height;
 }
 
 #endif

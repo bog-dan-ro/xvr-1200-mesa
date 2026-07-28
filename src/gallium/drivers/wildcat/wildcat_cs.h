@@ -1,0 +1,89 @@
+/*
+ * Copyright 2026 BogDan Vatra
+ * SPDX-License-Identifier: MIT
+ */
+
+#ifndef WILDCAT_CS_H
+#define WILDCAT_CS_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "drm-uapi/wildcat_drm.h"
+
+#include "wildcat_3d_client.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/*
+ * Client command stream: the wildcat_3d_client.h emitter plus the GEM buffer
+ * object and the DRM_IOCTL_WILDCAT_SUBMIT plumbing the kernel validator wants.
+ *
+ * The kernel caps one DRAW at WC_SUBMIT_MAX_WORDS (a ring slot minus its own
+ * privileged prefix, currently ~63k words) and at
+ * DRM_WILDCAT_SUBMIT_MAX_ENTRIES typed entries.  WILDCAT_CS_MAX_WORDS stays
+ * well inside both so the command BO can be a single fixed allocation.
+ */
+#define WILDCAT_CS_MAX_WORDS 32768u
+
+struct wildcat_cs {
+   int drm_fd;
+
+   uint32_t words[WILDCAT_CS_MAX_WORDS];
+   struct wc3c_entry entries[WC3C_MAX_ENTRIES];
+   struct wc3c_stream stream;
+
+   /* Command BO, created lazily and reused for every submission. */
+   uint32_t bo_handle;
+   uint32_t bo_words;
+   void *bo_map;
+   uint64_t bo_map_size;
+
+   /* Latest sequences returned by the kernel, for diagnostics. */
+   uint64_t last_draw_seq;
+   uint64_t last_render_seq;
+};
+
+/*
+ * Size of the surface the first active CRTC is scanning out.  That surface is
+ * what the kernel binds as the 3D render target, so the client does not choose
+ * it — it has to ask.  Returns false when no CRTC has a valid mode, which is
+ * the normal state before anything has done a modeset.
+ */
+bool wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height);
+
+void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd);
+void wildcat_cs_fini(struct wildcat_cs *cs);
+
+/* Reset the stream and emit the shared state block for a `width`x`height`
+ * target.  Returns 0 on success. */
+int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height);
+
+/* Append one triangle-list packet of `n_vertices` (a positive multiple of
+ * three, at most WC3C_MAX_PRIM_TRI_VERTICES) packed r,g,b,x,y,z floats.
+ * Returns 0 on success, -1 if it does not fit. */
+int wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
+                         uint32_t n_vertices);
+
+/* True when another `n_vertices` triangle packet still fits in this stream. */
+bool wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices);
+
+/* Append the flush trailer, upload and submit as DRM_WILDCAT_SUBMIT_DRAW,
+ * then wait for the source-consumed fence.  Returns 0 on success. */
+int wildcat_cs_submit(struct wildcat_cs *cs);
+
+/* DRM_WILDCAT_SUBMIT_FINISH plus DRM_WILDCAT_WAIT_RENDER: drain the fragment
+ * pipeline for everything submitted so far.  Returns 0 on success. */
+int wildcat_cs_finish(struct wildcat_cs *cs);
+
+/* DRM_WILDCAT_SUBMIT_CLEAR of the live scanout to a canonical XRGB8888
+ * colour.  Returns 0 on success. */
+int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

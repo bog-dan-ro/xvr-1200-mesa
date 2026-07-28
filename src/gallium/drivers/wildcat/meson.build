@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: MIT
 
 files_wildcat = files(
+  'wildcat_3d_client.h',
   'wildcat_context.cpp',
   'wildcat_context.h',
+  'wildcat_cs.c',
+  'wildcat_cs.h',
   'wildcat_draw.cpp',
   'wildcat_fence.cpp',
   'wildcat_fence.h',
@@ -14,6 +17,8 @@ files_wildcat = files(
   'wildcat_screen.h',
   'wildcat_state.cpp',
   'wildcat_transfer.cpp',
+  'wildcat_vbuf.c',
+  'wildcat_vbuf.h',
 )
 
 libwildcat = static_library(
@@ -24,7 +29,7 @@ libwildcat = static_library(
     inc_gallium_drivers, inc_gallium_winsys,
   ],
   gnu_symbol_visibility : 'hidden',
-  dependencies : [idep_mesautil],
+  dependencies : [idep_mesautil, idep_nir, dep_libdrm],
   override_options : ['cpp_std=c++23'],
 )
 
