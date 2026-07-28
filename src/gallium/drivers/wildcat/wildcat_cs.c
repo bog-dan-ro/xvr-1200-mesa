@@ -268,6 +268,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
       return ret;
    }
    cs->last_draw_seq = submit.out_sequence;
+   cs->render_pending = true;
 
    /* Source-consumed only: the coherent slot is reusable, which is what the
     * next submission needs.  Fragment completion is wildcat_cs_finish(). */
@@ -283,7 +284,7 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    struct drm_wildcat_submit submit = {0};
    int ret;
 
-   if (wildcat_cs_submit_disabled())
+   if (wildcat_cs_submit_disabled() || !cs->render_pending)
       return 0;
 
    submit.size = sizeof(submit);
@@ -294,6 +295,7 @@ wildcat_cs_finish(struct wildcat_cs *cs)
       return ret;
    }
    cs->last_render_seq = submit.out_sequence;
+   cs->render_pending = false;
 
    ret = wildcat_cs_wait(cs, submit.out_sequence, true);
    if (ret)

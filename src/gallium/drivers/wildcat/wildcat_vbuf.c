@@ -41,6 +41,7 @@
 
 #include "draw/draw_context.h"
 #include "draw/draw_pipe.h"
+#include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
 #include "pipe/p_shader_tokens.h"
@@ -71,6 +72,9 @@ struct wildcat_vbuf_render {
     * software path stays available for a future per-draw fallback. */
    struct draw_stage *fallback_stage;
 
+   void (*fallback_flush)(struct pipe_context *pipe,
+                          struct pipe_fence_handle **fence, unsigned flags);
+
    struct vertex_info vinfo;
    bool have_color;
 
@@ -88,6 +92,25 @@ static inline struct wildcat_vbuf_render *
 wildcat_vbuf_render(struct vbuf_render *vbr)
 {
    return (struct wildcat_vbuf_render *)(vbr);
+}
+
+static void wildcat_vbuf_destroy(struct vbuf_render *vbr);
+
+/*
+ * Recover the backend from a pipe_context.  The draw module owns it — it is
+ * draw->render, which is what draw_set_render() installed — so no separate
+ * per-context bookkeeping is needed.  The destroy hook identifies it as ours
+ * rather than softpipe's.
+ */
+static struct wildcat_vbuf_render *
+wildcat_vbuf_from_pipe(struct pipe_context *pipe)
+{
+   struct draw_context *draw = softpipe_context(pipe)->draw;
+   struct vbuf_render *render = draw ? draw->render : NULL;
+
+   if (!render || render->destroy != wildcat_vbuf_destroy)
+      return NULL;
+   return wildcat_vbuf_render(render);
 }
 
 enum wildcat_native_mode
@@ -348,6 +371,28 @@ wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
    }
 }
 
+/*
+ * The seven-word trailer that ends every DRAW is host-invisible, so a submitted
+ * frame is not observable until the fragment pipeline has drained.  FINISH is
+ * that boundary, and pipe_context::flush is where GL asks for it — glFlush,
+ * glFinish and SwapBuffers all land here.  Draining per draw call instead would
+ * make every draw a glFinish.
+ */
+static void
+wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
+              unsigned flags)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (!wvr) {
+      /* Should not happen: only installed alongside the backend. */
+      return;
+   }
+
+   wvr->fallback_flush(pipe, fence, flags);
+   wildcat_cs_finish(&wvr->cs);
+}
+
 static void
 wildcat_vbuf_destroy(struct vbuf_render *vbr)
 {
@@ -421,6 +466,9 @@ wildcat_vbuf_install(struct pipe_context *context)
    wvr->fallback_stage = softpipe->vbuf;
    draw_set_rasterize_stage(softpipe->draw, stage);
    draw_set_render(softpipe->draw, &wvr->base);
+
+   wvr->fallback_flush = context->flush;
+   context->flush = wildcat_flush;
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
