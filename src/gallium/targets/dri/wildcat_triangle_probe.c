@@ -55,6 +55,9 @@
 
 #define DEFAULT_WIDTH 64
 #define DEFAULT_HEIGHT 64
+/* The one geometry the kernel bootstrap oracle covers; see do_modeset(). */
+#define ORACLE_WIDTH 1280
+#define ORACLE_HEIGHT 1024
 #define COLOR_TOLERANCE 0.03f
 
 static unsigned target_width = DEFAULT_WIDTH;
@@ -69,18 +72,23 @@ static struct {
 } modeset;
 
 /*
- * Establish a scanout: one dumb framebuffer on the first connected connector's
- * preferred mode.  Returns the mode size, which is also the size this probe
- * then renders at so the framebuffer and the kernel target agree.
+ * Establish a scanout: one dumb framebuffer at exactly the requested size.
+ *
+ * The size is not negotiable and the preferred mode is deliberately not used.
+ * The kernel target geometry is covered by an independent bootstrap oracle at
+ * one specific size, and drm-wildcat/tests/wc3dtest.c refuses to run at any
+ * other for the same reason: a hardware result at an untested geometry would
+ * confound two changes at once.
  */
 static bool
-do_modeset(int fd, unsigned *width, unsigned *height)
+do_modeset(int fd, unsigned width, unsigned height)
 {
    struct drm_mode_create_dumb creq = {0};
    drmModeRes *res = drmModeGetResources(fd);
    drmModeConnector *conn = NULL;
    drmModeModeInfo mode;
    uint32_t fb_id = 0;
+   int index = -1;
    bool ok = false;
 
    if (!res) {
@@ -101,7 +109,20 @@ do_modeset(int fd, unsigned *width, unsigned *height)
       goto out;
    }
 
-   mode = conn->modes[0];
+   for (int i = 0; i < conn->count_modes; i++) {
+      if (conn->modes[i].hdisplay == width &&
+          conn->modes[i].vdisplay == height) {
+         index = i;
+         break;
+      }
+   }
+   if (index < 0) {
+      fprintf(stderr, "mode %ux%u is unavailable on connector %u\n", width,
+              height, conn->connector_id);
+      goto out;
+   }
+
+   mode = conn->modes[index];
    creq.width = mode.hdisplay;
    creq.height = mode.vdisplay;
    creq.bpp = 32;
@@ -124,8 +145,6 @@ do_modeset(int fd, unsigned *width, unsigned *height)
    modeset.fb_id = fb_id;
    modeset.handle = creq.handle;
    modeset.crtc_id = res->crtcs[0];
-   *width = mode.hdisplay;
-   *height = mode.vdisplay;
    printf("modeset=%ux%u@%u crtc=%u connector=%u\n", mode.hdisplay,
           mode.vdisplay, mode.vrefresh, res->crtcs[0], conn->connector_id);
    ok = true;
@@ -148,6 +167,134 @@ undo_modeset(int fd)
       dreq.handle = modeset.handle;
       drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
    }
+}
+
+/* ---- scanout verdict ------------------------------------------------------
+ *
+ * In native mode the hardware renders into the live scanout in VRAM, not into
+ * the pipe_resource GL believes in, so the verdict has to be read from IMAGE0.
+ * That is BAR0 offset 0, XRGB8888 as R,G,B,X bytes in memory order, with the
+ * hardware stride rounded up to a power of two — the same view
+ * /root/wildcat/fbpix uses.
+ */
+
+static unsigned
+next_pow2(unsigned value)
+{
+   unsigned result = 1;
+
+   while (result < value)
+      result <<= 1;
+   return result;
+}
+
+struct sample {
+   unsigned x, y;
+   uint8_t r, g, b;
+};
+
+static bool
+read_samples(const char *node, unsigned width, unsigned height,
+             struct sample *samples, unsigned n_samples)
+{
+   char path[256];
+   const char *card = strrchr(node, '/');
+   unsigned stride = next_pow2(width);
+   size_t size = (size_t)stride * height * 4;
+   volatile const uint8_t *bar;
+   int fd;
+
+   snprintf(path, sizeof(path), "/sys/class/drm/%s/device/resource0",
+            card ? card + 1 : node);
+   fd = open(path, O_RDONLY);
+   if (fd < 0) {
+      fprintf(stderr, "open %s: %s\n", path, strerror(errno));
+      return false;
+   }
+
+   bar = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0);
+   close(fd);
+   if (bar == MAP_FAILED) {
+      fprintf(stderr, "mmap %s: %s\n", path, strerror(errno));
+      return false;
+   }
+
+   for (unsigned i = 0; i < n_samples; i++) {
+      size_t off = ((size_t)samples[i].y * stride + samples[i].x) * 4;
+
+      samples[i].r = bar[off];
+      samples[i].g = bar[off + 1];
+      samples[i].b = bar[off + 2];
+   }
+
+   munmap((void *)bar, size);
+   return true;
+}
+
+/*
+ * Check the triangle in IMAGE0.  The centre value is a real interpolation
+ * check; the three near-vertex points only need the right colour to dominate,
+ * which pins orientation without depending on exact interpolation; the outside
+ * points must still carry the DRAW's own opaque-black clear.
+ */
+static bool
+check_scanout(const char *node, unsigned width, unsigned height)
+{
+   /* Clip space (0,0) has barycentric weight (0.5, 0.25, 0.25). */
+   const int centre_expect[3] = {128, 64, 64};
+   const int centre_tolerance = 28;
+   struct sample s[] = {
+      {width / 2, height / 2, 0, 0, 0},           /* 0 centre        */
+      {width / 2, height * 3 / 20, 0, 0, 0},      /* 1 below the apex */
+      {width * 5 / 32, height * 7 / 8, 0, 0, 0},  /* 2 bottom-left   */
+      {width * 27 / 32, height * 7 / 8, 0, 0, 0}, /* 3 bottom-right  */
+      {width / 64, height / 64, 0, 0, 0},         /* 4 outside       */
+      {width - 8, height / 64, 0, 0, 0},          /* 5 outside       */
+      {width / 2, height - 8, 0, 0, 0},           /* 6 outside       */
+   };
+   const unsigned n = sizeof(s) / sizeof(s[0]);
+   bool pass = true;
+
+   if (!read_samples(node, width, height, s, n))
+      return false;
+
+   for (unsigned i = 0; i < n; i++) {
+      printf("  IMAGE0 (%4u,%4u) R=%02x G=%02x B=%02x\n", s[i].x, s[i].y,
+             s[i].r, s[i].g, s[i].b);
+   }
+
+   for (unsigned c = 0; c < 3; c++) {
+      const int got = c == 0 ? s[0].r : c == 1 ? s[0].g : s[0].b;
+
+      if (abs(got - centre_expect[c]) > centre_tolerance) {
+         printf("  centre component %u is %02x, expected %02x +/- %d\n", c, got,
+                centre_expect[c], centre_tolerance);
+         pass = false;
+      }
+   }
+
+   if (!(s[1].r > s[1].g && s[1].r > s[1].b)) {
+      printf("  the apex is not red-dominant\n");
+      pass = false;
+   }
+   if (!(s[2].g > s[2].r && s[2].g > s[2].b)) {
+      printf("  the bottom-left corner is not green-dominant\n");
+      pass = false;
+   }
+   if (!(s[3].b > s[3].r && s[3].b > s[3].g)) {
+      printf("  the bottom-right corner is not blue-dominant\n");
+      pass = false;
+   }
+   for (unsigned i = 4; i < n; i++) {
+      if (s[i].r || s[i].g || s[i].b) {
+         printf("  (%u,%u) is outside the triangle but not black\n", s[i].x,
+                s[i].y);
+         pass = false;
+      }
+   }
+
+   printf("scanout=%s\n", pass ? "pass" : "fail");
+   return pass;
 }
 
 static struct pipe_resource *
@@ -360,6 +507,7 @@ main(int argc, char **argv)
    struct pipe_context *context = NULL;
    struct pipe_screen *screen = NULL;
    bool want_modeset = false;
+   bool explicit_size = false;
    bool pass = false;
    int fd;
 
@@ -369,12 +517,18 @@ main(int argc, char **argv)
       } else if (i + 1 < argc) {
          target_width = (unsigned)strtoul(argv[i], NULL, 0);
          target_height = (unsigned)strtoul(argv[i + 1], NULL, 0);
+         explicit_size = true;
          i++;
          if (!target_width || !target_height) {
             fprintf(stderr, "bad target size\n");
             return 1;
          }
       }
+   }
+   if (want_modeset && !explicit_size) {
+      /* The geometry the kernel bootstrap oracle covers. */
+      target_width = ORACLE_WIDTH;
+      target_height = ORACLE_HEIGHT;
    }
 
    fd = open(node, O_RDWR | O_CLOEXEC);
@@ -387,7 +541,7 @@ main(int argc, char **argv)
     * Before the screen, so the scanout query at screen creation already sees
     * the mode, and at the probe's own size so framebuffer and target agree.
     */
-   if (want_modeset && !do_modeset(fd, &target_width, &target_height)) {
+   if (want_modeset && !do_modeset(fd, target_width, target_height)) {
       close(fd);
       return 1;
    }
@@ -416,13 +570,26 @@ main(int argc, char **argv)
 
    /*
     * In native mode the hardware renders into the live scanout, not into this
-    * pipe_resource, so the readback above cannot be the verdict: it reports the
-    * software path only.  The verdict is the framebuffer, checked separately.
+    * pipe_resource, so the readback above reports the software path only and
+    * cannot be the verdict.  IMAGE0 is.
     */
    if (native && strcmp(native, "0") != 0) {
-      printf("note: native mode renders to the scanout; the readback above is "
-             "not the verdict\n");
-      pass = true;
+      const char *no_submit = getenv("WILDCAT_NO_SUBMIT");
+
+      printf("note: native mode renders to the scanout, so the readback above "
+             "is not the verdict\n");
+      if (no_submit && strcmp(no_submit, "0") != 0) {
+         /* Nothing reached the engine; the verdict is the emitted stream, which
+          * check_mesa_draw_stream.py judges. */
+         printf("scanout=skipped (WILDCAT_NO_SUBMIT)\n");
+         pass = true;
+      } else if (!want_modeset) {
+         printf("scanout=skipped (pass `modeset` to make this probe own the "
+                "mode, which is what makes the geometry known)\n");
+         pass = true;
+      } else {
+         pass = check_scanout(node, target_width, target_height);
+      }
    }
 
 out:

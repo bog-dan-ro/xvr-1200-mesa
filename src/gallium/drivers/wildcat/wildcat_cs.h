@@ -44,6 +44,9 @@ struct wildcat_cs {
    /* Latest sequences returned by the kernel, for diagnostics. */
    uint64_t last_draw_seq;
    uint64_t last_render_seq;
+
+   /* Work has been submitted whose fragments have not been drained yet. */
+   bool render_pending;
 };
 
 /*
