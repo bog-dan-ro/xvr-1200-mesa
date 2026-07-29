@@ -30,6 +30,7 @@ extern "C" {
 
 struct wildcat_cs {
    int drm_fd;
+   bool depth_supported;
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -57,12 +58,16 @@ struct wildcat_cs {
  */
 bool wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height);
 
-void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd);
+void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features);
 void wildcat_cs_fini(struct wildcat_cs *cs);
 
 /* Reset the stream and emit the shared state block for a `width`x`height`
- * target.  Returns 0 on success. */
-int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height);
+ * target, followed by the effective depth state when ABI 1.5 is available.
+ * PIPE_FUNC_* values deliberately equal the hardware's low three bits.
+ * Returns 0 on success. */
+int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+                     uint32_t depth_func, bool depth_write,
+                     bool depth_enabled);
 
 /* Append one triangle-list packet of `n_vertices` (a positive multiple of
  * three, at most WC3C_MAX_PRIM_TRI_VERTICES) packed r,g,b,x,y,z floats.
@@ -85,9 +90,11 @@ int wildcat_cs_finish(struct wildcat_cs *cs);
  * draw image and select the next hidden draw image.  Returns 0 on success. */
 int wildcat_cs_swap(struct wildcat_cs *cs);
 
-/* DRM_WILDCAT_SUBMIT_CLEAR of the current draw image to a canonical XRGB8888
- * colour.  Returns 0 on success. */
-int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb);
+/* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits, `xrgb`
+ * is canonical XRGB8888, and `depth` is UNORM32.  Color-only falls back to
+ * legacy SUBMIT_CLEAR on a pre-1.5 kernel.  Returns 0 on success. */
+int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
+                     uint32_t xrgb, uint32_t depth);
 
 #ifdef __cplusplus
 }

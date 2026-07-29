@@ -101,6 +101,7 @@ struct wildcat_vbuf_render {
 
    bool warned_unsupported_prim;
    bool warned_framebuffer;
+   bool warned_depth;
 };
 
 static inline struct wildcat_vbuf_render *
@@ -325,6 +326,25 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
 }
 
 static void
+wildcat_vbuf_depth_state(const struct wildcat_vbuf_render *wvr,
+                         uint32_t *function, bool *write, bool *enabled)
+{
+   const struct pipe_depth_stencil_alpha_state *dsa =
+      wvr->softpipe->depth_stencil;
+   bool have_depth = wvr->softpipe->framebuffer.zsbuf.texture != NULL;
+
+   *function = PIPE_FUNC_ALWAYS;
+   *write = false;
+   *enabled = false;
+   if (!dsa || !have_depth)
+      return;
+
+   *function = dsa->depth_func;
+   *write = dsa->depth_writemask;
+   *enabled = dsa->depth_enabled;
+}
+
+static void
 wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                            const uint16_t *indices, unsigned nr_indices)
 {
@@ -332,6 +352,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    unsigned target_width, target_height, fb_width, fb_height;
    float inv_fb_width, inv_fb_height;
    bool flip_y;
+   bool depth_write, depth_enabled;
+   uint32_t depth_func;
    float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_FLOATS_PER_VERTEX];
    unsigned emitted = 0;
 
@@ -366,8 +388,18 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
     * the top of the display; see the file comment. */
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
+   wildcat_vbuf_depth_state(wvr, &depth_func, &depth_write, &depth_enabled);
+   if (depth_enabled && !wvr->cs.depth_supported) {
+      if (!wvr->warned_depth) {
+         wvr->warned_depth = true;
+         mesa_logw("wildcat: kernel has no native depth feature; dropping "
+                   "a depth-tested batch\n");
+      }
+      return;
+   }
 
-   if (wildcat_cs_begin(&wvr->cs, target_width, target_height))
+   if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                        depth_func, depth_write, depth_enabled))
       return;
 
    while (emitted < nr_indices) {
@@ -378,7 +410,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          /* Close this submission and start another; state is re-emitted. */
          if (wildcat_cs_submit(&wvr->cs))
             return;
-         if (wildcat_cs_begin(&wvr->cs, target_width, target_height))
+         if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                              depth_func, depth_write, depth_enabled))
             return;
          continue;
       }
@@ -422,9 +455,10 @@ wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
 /*
  * glClear on the native target.
  *
- * The kernel's whitelisted solid fill covers the whole live scanout, so this
- * stands in only for a full-surface, unscissored, unmasked colour clear.
- * Anything else is not submitted as a native CLEAR.
+ * ABI 1.5's typed fragment clear covers color, depth, or both across the whole
+ * live draw target.  This stands in only for a full-surface, unscissored,
+ * unmasked color/depth clear; stencil and additional color attachments stay
+ * software-only.
  *
  * Software gets the call either way, so softpipe's view of the framebuffer stays
  * consistent for anything that reads it back later.
@@ -443,7 +477,9 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    unsigned target_width, target_height, fb_width, fb_height;
-   uint32_t xrgb;
+   uint32_t clear_buffers = 0;
+   uint32_t depth_unorm = 0;
+   uint32_t xrgb = 0;
 
    if (!wvr)
       return;
@@ -451,23 +487,42 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    wvr->fallback_clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
                        scissor_state, color, depth, stencil);
 
-   if (!(buffers & PIPE_CLEAR_COLOR0) || scissor_state ||
-       (color_clear_mask & PIPE_MASK_RGB) != PIPE_MASK_RGB ||
-       !softpipe_check_render_cond(wvr->softpipe))
+   if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
+       (buffers & ~(PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
+       scissor_state || !softpipe_check_render_cond(wvr->softpipe))
+      return;
+   if ((buffers & PIPE_CLEAR_COLOR0) &&
+       (color_clear_mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
+      return;
+   if ((buffers & PIPE_CLEAR_DEPTH) &&
+       (!wvr->cs.depth_supported ||
+        !wvr->softpipe->framebuffer.zsbuf.texture))
       return;
    if (!wildcat_vbuf_target(wvr, &target_width, &target_height, &fb_width,
                             &fb_height))
       return;
 
-   /* Canonical XRGB8888, which is what the CLEAR op takes. */
-   xrgb = ((uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16) |
-          ((uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8) |
-          (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+   if (buffers & PIPE_CLEAR_COLOR0) {
+      /* Canonical XRGB8888, which is what the CLEAR op takes. */
+      xrgb =
+         ((uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16) |
+         ((uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8) |
+         (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+      clear_buffers |= DRM_WILDCAT_CLEAR_COLOR;
+   }
+   if (buffers & PIPE_CLEAR_DEPTH) {
+      double clamped = CLAMP(depth, 0.0, 1.0);
 
+      depth_unorm = clamped <= 0.0 ? 0 :
+                    clamped >= 1.0 ? UINT32_MAX :
+                    (uint32_t)(clamped * 4294967295.0 + 0.5);
+      clear_buffers |= DRM_WILDCAT_CLEAR_DEPTH;
+   }
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: clear %ux%u to %06x\n", target_width, target_height,
-                xrgb);
-   wildcat_cs_clear(&wvr->cs, xrgb);
+      mesa_logw("wildcat: clear %ux%u buffers %#x color %06x depth %08x\n",
+                target_width, target_height, clear_buffers, xrgb,
+                depth_unorm);
+   wildcat_cs_clear(&wvr->cs, clear_buffers, xrgb, depth_unorm);
 }
 
 /*
@@ -547,7 +602,7 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->softpipe = softpipe;
    wvr->screen = screen;
-   wildcat_cs_init(&wvr->cs, screen->drm_fd);
+   wildcat_cs_init(&wvr->cs, screen->drm_fd, screen->drm_info.features);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
    wvr->base.max_vertex_buffer_bytes =
