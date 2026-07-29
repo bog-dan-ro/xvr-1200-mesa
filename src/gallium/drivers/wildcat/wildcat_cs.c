@@ -304,6 +304,32 @@ wildcat_cs_finish(struct wildcat_cs *cs)
 }
 
 int
+wildcat_cs_swap(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_submit submit = {0};
+   int ret;
+
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_SWAP;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      mesa_logw("wildcat: SUBMIT/SWAP failed: %s\n", strerror(errno));
+      return ret;
+   }
+   cs->last_render_seq = submit.out_sequence;
+   cs->render_pending = false;
+
+   ret = wildcat_cs_wait(cs, submit.out_sequence, true);
+   if (ret)
+      mesa_logw("wildcat: WAIT|RENDER after SWAP failed: %s\n",
+                strerror(errno));
+   return ret;
+}
+
+int
 wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb)
 {
    struct drm_wildcat_submit submit = {0};
@@ -320,5 +346,11 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb)
       mesa_logw("wildcat: SUBMIT/CLEAR failed: %s\n", strerror(errno));
       return ret;
    }
-   return wildcat_cs_wait(cs, submit.out_sequence, false);
+   cs->last_draw_seq = submit.out_sequence;
+   cs->render_pending = true;
+
+   ret = wildcat_cs_wait(cs, submit.out_sequence, false);
+   if (ret)
+      mesa_logw("wildcat: WAIT after CLEAR failed: %s\n", strerror(errno));
+   return ret;
 }
