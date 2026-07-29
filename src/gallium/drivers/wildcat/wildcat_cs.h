@@ -81,7 +81,11 @@ int wildcat_cs_submit(struct wildcat_cs *cs);
  * pipeline for everything submitted so far.  Returns 0 on success. */
 int wildcat_cs_finish(struct wildcat_cs *cs);
 
-/* DRM_WILDCAT_SUBMIT_CLEAR of the live scanout to a canonical XRGB8888
+/* DRM_WILDCAT_SUBMIT_SWAP plus DRM_WILDCAT_WAIT_RENDER: present the completed
+ * draw image and select the next hidden draw image.  Returns 0 on success. */
+int wildcat_cs_swap(struct wildcat_cs *cs);
+
+/* DRM_WILDCAT_SUBMIT_CLEAR of the current draw image to a canonical XRGB8888
  * colour.  Returns 0 on success. */
 int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb);
 

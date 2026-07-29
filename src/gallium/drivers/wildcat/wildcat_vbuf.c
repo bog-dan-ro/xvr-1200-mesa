@@ -472,10 +472,10 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
 
 /*
  * The seven-word trailer that ends every DRAW is host-invisible, so a submitted
- * frame is not observable until the fragment pipeline has drained.  FINISH is
- * that boundary, and pipe_context::flush is where GL asks for it — glFlush,
- * glFinish and SwapBuffers all land here.  Draining per draw call instead would
- * make every draw a glFinish.
+ * frame is not observable until the fragment pipeline has drained.  Ordinary
+ * flushes use FINISH.  The DRI swap path arrives with
+ * PIPE_FLUSH_END_OF_FRAME, which uses the kernel's ordered zero-copy SWAP
+ * instead.  Draining per draw call would make every draw a glFinish.
  */
 static void
 wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
@@ -489,11 +489,15 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    }
 
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: flush, render %s\n",
+      mesa_logw("wildcat: flush%s, render %s\n",
+                flags & PIPE_FLUSH_END_OF_FRAME ? " end-of-frame" : "",
                 wvr->cs.render_pending ? "pending" : "already drained");
 
    wvr->fallback_flush(pipe, fence, flags);
-   wildcat_cs_finish(&wvr->cs);
+   if (flags & PIPE_FLUSH_END_OF_FRAME)
+      wildcat_cs_swap(&wvr->cs);
+   else
+      wildcat_cs_finish(&wvr->cs);
 }
 
 static void
