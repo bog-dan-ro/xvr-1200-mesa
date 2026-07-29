@@ -245,6 +245,15 @@ dri2_get_dri_config(struct dri2_egl_config *conf, EGLint surface_type,
 static EGLBoolean
 dri2_match_config(const _EGLConfig *conf, const _EGLConfig *criteria)
 {
+   /*
+    * A DRM native visual is a GBM/DRM FourCC.  Formats with identical
+    * component sizes but different byte layouts must remain distinct:
+    * platform_drm validates a window surface against this value.
+    */
+   if (conf->Display->Platform == _EGL_PLATFORM_DRM &&
+       conf->NativeVisualID != criteria->NativeVisualID)
+      return EGL_FALSE;
+
 #ifdef HAVE_X11_PLATFORM
    if (conf->Display->Platform == _EGL_PLATFORM_X11 &&
        conf->AlphaSize > 0 &&

@@ -338,6 +338,16 @@ dri_fill_in_modes(struct dri_screen *screen)
       PIPE_FORMAT_BGRX8888_UNORM,
       PIPE_FORMAT_BGRA8888_SRGB,
       PIPE_FORMAT_BGRX8888_SRGB,
+#if UTIL_ARCH_BIG_ENDIAN
+      /*
+       * DRM FourCCs describe byte layout, while the formats above are
+       * packed aliases.  They coincide on little-endian, but not here.
+       * Loaders which understand channel masks need these layouts in order
+       * to expose EGLConfigs for the corresponding GBM formats.
+       */
+      PIPE_FORMAT_B8G8R8A8_UNORM,
+      PIPE_FORMAT_B8G8R8X8_UNORM,
+#endif
       PIPE_FORMAT_B5G6R5_UNORM,
       PIPE_FORMAT_R16G16B16A16_FLOAT,
       PIPE_FORMAT_R16G16B16X16_FLOAT,
@@ -347,6 +357,10 @@ dri_fill_in_modes(struct dri_screen *screen)
       PIPE_FORMAT_RGBX8888_UNORM,
       PIPE_FORMAT_RGBA8888_SRGB,
       PIPE_FORMAT_RGBX8888_SRGB,
+#if UTIL_ARCH_BIG_ENDIAN
+      PIPE_FORMAT_R8G8B8A8_UNORM,
+      PIPE_FORMAT_R8G8B8X8_UNORM,
+#endif
       PIPE_FORMAT_B5G5R5A1_UNORM,
       PIPE_FORMAT_R5G5B5A1_UNORM,
       PIPE_FORMAT_B4G4R4A4_UNORM,
@@ -413,6 +427,12 @@ dri_fill_in_modes(struct dri_screen *screen)
            pipe_formats[f] == PIPE_FORMAT_RGBX8888_UNORM ||
            pipe_formats[f] == PIPE_FORMAT_RGBA8888_SRGB  ||
            pipe_formats[f] == PIPE_FORMAT_RGBX8888_SRGB  ||
+#if UTIL_ARCH_BIG_ENDIAN
+           pipe_formats[f] == PIPE_FORMAT_B8G8R8A8_UNORM ||
+           pipe_formats[f] == PIPE_FORMAT_B8G8R8X8_UNORM ||
+           pipe_formats[f] == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           pipe_formats[f] == PIPE_FORMAT_R8G8B8X8_UNORM ||
+#endif
            pipe_formats[f] == PIPE_FORMAT_R5G5B5A1_UNORM ||
            pipe_formats[f] == PIPE_FORMAT_R5G5B5X1_UNORM ||
            pipe_formats[f] == PIPE_FORMAT_R4G4B4A4_UNORM ||
