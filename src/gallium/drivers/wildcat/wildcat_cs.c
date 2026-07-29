@@ -74,10 +74,11 @@ wildcat_cs_submit_disabled(void)
 }
 
 void
-wildcat_cs_init(struct wildcat_cs *cs, int drm_fd)
+wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
 {
    memset(cs, 0, sizeof(*cs));
    cs->drm_fd = drm_fd;
+   cs->depth_supported = features & DRM_WILDCAT_FEATURE_DEPTH;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -147,9 +148,15 @@ destroy:
 }
 
 int
-wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height)
+wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+                 uint32_t depth_func, bool depth_write, bool depth_enabled)
 {
-   return wc3c_emit_state_block(&cs->stream, width, height);
+   if (wc3c_emit_state_block(&cs->stream, width, height))
+      return -1;
+   if (!cs->depth_supported)
+      return depth_enabled ? -1 : 0;
+   wc3c_emit_depth_state(&cs->stream, depth_func, depth_write, depth_enabled);
+   return cs->stream.failed ? -1 : 0;
 }
 
 /*
@@ -330,26 +337,45 @@ wildcat_cs_swap(struct wildcat_cs *cs)
 }
 
 int
-wildcat_cs_clear(struct wildcat_cs *cs, uint32_t xrgb)
+wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
+                 uint32_t xrgb, uint32_t depth)
 {
-   struct drm_wildcat_submit submit = {0};
    int ret;
 
    if (wildcat_cs_submit_disabled())
       return 0;
 
-   submit.size = sizeof(submit);
-   submit.op = DRM_WILDCAT_SUBMIT_CLEAR;
-   submit.clear_color = xrgb;
-   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
-   if (ret) {
-      mesa_logw("wildcat: SUBMIT/CLEAR failed: %s\n", strerror(errno));
-      return ret;
+   if (cs->depth_supported) {
+      struct drm_wildcat_clear clear = {0};
+
+      clear.size = sizeof(clear);
+      clear.buffers = buffers;
+      clear.color = xrgb;
+      clear.depth = depth;
+      ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_CLEAR, &clear);
+      if (ret) {
+         mesa_logw("wildcat: typed CLEAR failed: %s\n", strerror(errno));
+         return ret;
+      }
+      cs->last_draw_seq = clear.out_sequence;
+   } else {
+      struct drm_wildcat_submit submit = {0};
+
+      if (buffers != DRM_WILDCAT_CLEAR_COLOR)
+         return -1;
+      submit.size = sizeof(submit);
+      submit.op = DRM_WILDCAT_SUBMIT_CLEAR;
+      submit.clear_color = xrgb;
+      ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+      if (ret) {
+         mesa_logw("wildcat: SUBMIT/CLEAR failed: %s\n", strerror(errno));
+         return ret;
+      }
+      cs->last_draw_seq = submit.out_sequence;
    }
-   cs->last_draw_seq = submit.out_sequence;
    cs->render_pending = true;
 
-   ret = wildcat_cs_wait(cs, submit.out_sequence, false);
+   ret = wildcat_cs_wait(cs, cs->last_draw_seq, false);
    if (ret)
       mesa_logw("wildcat: WAIT after CLEAR failed: %s\n", strerror(errno));
    return ret;
