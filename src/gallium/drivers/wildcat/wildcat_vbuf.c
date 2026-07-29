@@ -54,6 +54,7 @@
 #include "draw/draw_vertex.h"
 #include "pipe/p_shader_tokens.h"
 #include "softpipe/sp_context.h"
+#include "softpipe/sp_query.h"
 #include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
@@ -82,6 +83,12 @@ struct wildcat_vbuf_render {
 
    void (*fallback_flush)(struct pipe_context *pipe,
                           struct pipe_fence_handle **fence, unsigned flags);
+   void (*fallback_clear)(struct pipe_context *pipe, unsigned buffers,
+                          uint32_t color_clear_mask,
+                          uint8_t stencil_clear_mask,
+                          const struct pipe_scissor_state *scissor_state,
+                          const union pipe_color_union *color, double depth,
+                          unsigned stencil);
 
    struct vertex_info vinfo;
    bool have_color;
@@ -413,6 +420,57 @@ wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
 }
 
 /*
+ * glClear on the native target.
+ *
+ * The kernel's whitelisted solid fill covers the whole live scanout, so this
+ * stands in only for a full-surface, unscissored, unmasked colour clear.
+ * Anything else is not submitted as a native CLEAR.
+ *
+ * Software gets the call either way, so softpipe's view of the framebuffer stays
+ * consistent for anything that reads it back later.
+ *
+ * This is only the frame's background when the kernel is not adding its own
+ * per-DRAW clear.  With pbuffer_clear=1 every DRAW re-clears the target, which
+ * also means a frame cannot hold more than one draw; pbuffer_clear=0 is what
+ * makes both this and multi-draw frames work.
+ */
+static void
+wildcat_clear(struct pipe_context *pipe, unsigned buffers,
+              uint32_t color_clear_mask, uint8_t stencil_clear_mask,
+              const struct pipe_scissor_state *scissor_state,
+              const union pipe_color_union *color, double depth,
+              unsigned stencil)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   unsigned target_width, target_height, fb_width, fb_height;
+   uint32_t xrgb;
+
+   if (!wvr)
+      return;
+
+   wvr->fallback_clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
+                       scissor_state, color, depth, stencil);
+
+   if (!(buffers & PIPE_CLEAR_COLOR0) || scissor_state ||
+       (color_clear_mask & PIPE_MASK_RGB) != PIPE_MASK_RGB ||
+       !softpipe_check_render_cond(wvr->softpipe))
+      return;
+   if (!wildcat_vbuf_target(wvr, &target_width, &target_height, &fb_width,
+                            &fb_height))
+      return;
+
+   /* Canonical XRGB8888, which is what the CLEAR op takes. */
+   xrgb = ((uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16) |
+          ((uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8) |
+          (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: clear %ux%u to %06x\n", target_width, target_height,
+                xrgb);
+   wildcat_cs_clear(&wvr->cs, xrgb);
+}
+
+/*
  * The seven-word trailer that ends every DRAW is host-invisible, so a submitted
  * frame is not observable until the fragment pipeline has drained.  FINISH is
  * that boundary, and pipe_context::flush is where GL asks for it — glFlush,
@@ -514,6 +572,8 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->fallback_flush = context->flush;
    context->flush = wildcat_flush;
+   wvr->fallback_clear = context->clear;
+   context->clear = wildcat_clear;
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,

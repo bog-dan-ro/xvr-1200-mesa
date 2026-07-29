@@ -233,9 +233,15 @@ read_samples(const char *node, unsigned width, unsigned height,
 
 /*
  * Check the triangle in IMAGE0.  The centre value is a real interpolation
- * check; the three near-vertex points only need the right colour to dominate,
- * which pins orientation without depending on exact interpolation; the outside
- * points must still carry the DRAW's own opaque-black clear.
+ * check; the near-vertex points need the right colour to dominate *strongly*,
+ * which pins orientation without depending on exact interpolation and without
+ * being satisfied by a background that happens to lean the same way; the
+ * outside points must carry the clear colour.
+ *
+ * The background is whatever cleared last.  With pbuffer_clear=1 the kernel adds
+ * an opaque-black clear to every DRAW, so it is uniformly black; with
+ * pbuffer_clear=0 it is uniformly this probe's own clear colour.  Both modes are
+ * accepted, but a mixture is a coverage failure.
  */
 static bool
 check_scanout(const char *node, unsigned width, unsigned height)
@@ -254,6 +260,8 @@ check_scanout(const char *node, unsigned width, unsigned height)
    };
    const unsigned n = sizeof(s) / sizeof(s[0]);
    bool pass = true;
+   bool black_background = true;
+   bool clear_background = true;
 
    if (!read_samples(node, width, height, s, n))
       return false;
@@ -273,24 +281,33 @@ check_scanout(const char *node, unsigned width, unsigned height)
       }
    }
 
-   if (!(s[1].r > s[1].g && s[1].r > s[1].b)) {
-      printf("  the apex is not red-dominant\n");
+   /* Strongly dominant, so a blue-leaning clear colour cannot pass for the blue
+    * vertex.  The bottom-right sample also sits past x=1024 and therefore gates
+    * the kernel's first-use live-clip restore. */
+   if (!(s[1].r > 0x80 && s[1].r > s[1].g && s[1].r > s[1].b)) {
+      printf("  the apex is not strongly red\n");
       pass = false;
    }
-   if (!(s[2].g > s[2].r && s[2].g > s[2].b)) {
-      printf("  the bottom-left corner is not green-dominant\n");
+   if (!(s[2].g > 0x80 && s[2].g > s[2].r && s[2].g > s[2].b)) {
+      printf("  the bottom-left corner is not strongly green\n");
       pass = false;
    }
-   if (!(s[3].b > s[3].r && s[3].b > s[3].g)) {
-      printf("  the bottom-right corner is not blue-dominant\n");
+   if (!(s[3].b > 0x80 && s[3].b > s[3].r && s[3].b > s[3].g)) {
+      printf("  the bottom-right corner is not strongly blue\n");
       pass = false;
    }
+   /* Every outside point must agree on whichever clear ran last. */
    for (unsigned i = 4; i < n; i++) {
-      if (s[i].r || s[i].g || s[i].b) {
-         printf("  (%u,%u) is outside the triangle but not black\n", s[i].x,
-                s[i].y);
-         pass = false;
-      }
+      const bool black = !s[i].r && !s[i].g && !s[i].b;
+      const bool clear_colour = s[i].r == 13 && s[i].g == 26 && s[i].b == 51;
+
+      black_background &= black;
+      clear_background &= clear_colour;
+   }
+   if (!black_background && !clear_background) {
+      printf("  outside samples are neither uniformly black nor uniformly "
+             "the clear colour\n");
+      pass = false;
    }
 
    printf("scanout=%s\n", pass ? "pass" : "fail");
