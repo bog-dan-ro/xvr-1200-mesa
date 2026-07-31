@@ -79,6 +79,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
    memset(cs, 0, sizeof(*cs));
    cs->drm_fd = drm_fd;
    cs->depth_supported = features & DRM_WILDCAT_FEATURE_DEPTH;
+   cs->blend_supported = features & DRM_WILDCAT_FEATURE_BLEND;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -149,13 +150,29 @@ destroy:
 
 int
 wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
-                 uint32_t depth_func, bool depth_write, bool depth_enabled)
+                 const struct wc3c_fragment_state *fragment)
 {
+   bool alpha_effective;
+
+   if (!fragment)
+      return -1;
    if (wc3c_emit_state_block(&cs->stream, width, height))
       return -1;
+   alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
+   cs->rgba_vertices = false;
+
+   if (cs->blend_supported) {
+      wc3c_emit_fragment_state(&cs->stream, fragment);
+      cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
+      return cs->stream.failed ? -1 : 0;
+   }
+
+   if (fragment->blend || alpha_effective)
+      return -1;
    if (!cs->depth_supported)
-      return depth_enabled ? -1 : 0;
-   wc3c_emit_depth_state(&cs->stream, depth_func, depth_write, depth_enabled);
+      return fragment->depth_test ? -1 : 0;
+   wc3c_emit_depth_state(&cs->stream, fragment->depth_func,
+                         fragment->depth_write, fragment->depth_test);
    return cs->stream.failed ? -1 : 0;
 }
 
@@ -165,15 +182,19 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
  * mirrors so the two cannot drift apart silently.
  */
 static uint32_t
-wildcat_cs_prim_words(uint32_t n_vertices)
+wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
-   return 3 + n_vertices * WC3C_FLOATS_PER_VERTEX;
+   const uint32_t stride = cs->rgba_vertices ?
+      WC3C_RGBA_FLOATS_PER_VERTEX : WC3C_FLOATS_PER_VERTEX;
+
+   return 3 + n_vertices * stride;
 }
 
 bool
 wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
-   uint32_t need = wildcat_cs_prim_words(n_vertices) + 7 /* flush trailer */;
+   uint32_t need =
+      wildcat_cs_prim_words(cs, n_vertices) + 7 /* flush trailer */;
 
    if (cs->stream.failed)
       return false;
@@ -189,7 +210,10 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
 
-   wc3c_emit_triangles(&cs->stream, vertices, n_vertices);
+   if (cs->rgba_vertices)
+      wc3c_emit_triangles_rgba(&cs->stream, vertices, n_vertices);
+   else
+      wc3c_emit_triangles(&cs->stream, vertices, n_vertices);
    return cs->stream.failed ? -1 : 0;
 }
 

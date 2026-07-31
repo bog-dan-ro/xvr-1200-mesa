@@ -31,6 +31,8 @@ extern "C" {
 struct wildcat_cs {
    int drm_fd;
    bool depth_supported;
+   bool blend_supported;
+   bool rgba_vertices;
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -62,16 +64,16 @@ void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features);
 void wildcat_cs_fini(struct wildcat_cs *cs);
 
 /* Reset the stream and emit the shared state block for a `width`x`height`
- * target, followed by the effective depth state when ABI 1.5 is available.
- * PIPE_FUNC_* values deliberately equal the hardware's low three bits.
- * Returns 0 on success. */
+ * target, followed by the effective combined fragment state on ABI 1.6.
+ * Pre-1.6 kernels retain the depth-only ABI 1.5 path and reject effective
+ * blend/alpha state.  Returns 0 on success. */
 int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
-                     uint32_t depth_func, bool depth_write,
-                     bool depth_enabled);
+                     const struct wc3c_fragment_state *fragment);
 
 /* Append one triangle-list packet of `n_vertices` (a positive multiple of
- * three, at most WC3C_MAX_PRIM_TRI_VERTICES) packed r,g,b,x,y,z floats.
- * Returns 0 on success, -1 if it does not fit. */
+ * three, at most WC3C_MAX_PRIM_TRI_VERTICES).  The active fragment state
+ * selects packed r,g,b,x,y,z or r,g,b,a,x,y,z vertices.  Returns 0 on success,
+ * -1 if it does not fit. */
 int wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                          uint32_t n_vertices);
 

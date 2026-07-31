@@ -55,6 +55,7 @@
 #include "pipe/p_shader_tokens.h"
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
+#include "util/blend.h"
 #include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
@@ -102,6 +103,7 @@ struct wildcat_vbuf_render {
    bool warned_unsupported_prim;
    bool warned_framebuffer;
    bool warned_depth;
+   bool warned_fragment;
 };
 
 static inline struct wildcat_vbuf_render *
@@ -297,51 +299,189 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
-/* Pack one indexed vertex as the r,g,b,x,y,z the primitive packet wants. */
+/* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout. */
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
                          unsigned index, float inv_fb_width,
-                         float inv_fb_height, bool flip_y, float *out)
+                         float inv_fb_height, bool flip_y, bool rgba,
+                         float *out)
 {
    const float *v = (const float *)(
       (const uint8_t *)(wvr->vertex_buffer) +
       (size_t)index * wvr->vertex_size);
+   const unsigned position = rgba ? 4 : 3;
 
    if (wvr->have_color) {
       out[0] = v[4];
       out[1] = v[5];
       out[2] = v[6];
+      if (rgba)
+         out[3] = v[7];
    } else {
       /* The draw module zero-fills a missing attribute; white is the GL
        * default current colour, so do not emit black geometry. */
       out[0] = 1.0f;
       out[1] = 1.0f;
       out[2] = 1.0f;
+      if (rgba)
+         out[3] = 1.0f;
    }
 
-   out[3] = 2.0f * v[0] * inv_fb_width - 1.0f;
-   out[4] = flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
-                   : 2.0f * v[1] * inv_fb_height - 1.0f;
-   out[5] = 2.0f * v[2] - 1.0f;
+   out[position] = 2.0f * v[0] * inv_fb_width - 1.0f;
+   out[position + 1] =
+      flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
+             : 2.0f * v[1] * inv_fb_height - 1.0f;
+   out[position + 2] = 2.0f * v[2] - 1.0f;
 }
 
-static void
-wildcat_vbuf_depth_state(const struct wildcat_vbuf_render *wvr,
-                         uint32_t *function, bool *write, bool *enabled)
+static bool
+wildcat_vbuf_blend_factor(unsigned factor, bool alpha, uint32_t *selector)
+{
+   switch (factor) {
+   case PIPE_BLENDFACTOR_ZERO:
+      *selector = WC3C_BLEND_ZERO;
+      return true;
+   case PIPE_BLENDFACTOR_ONE:
+      *selector = WC3C_BLEND_ONE;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_COLOR:
+      *selector = WC3C_BLEND_SRC_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_INV_SRC_COLOR:
+      *selector = WC3C_BLEND_INV_SRC_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_DST_COLOR:
+      *selector = WC3C_BLEND_DST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_INV_DST_COLOR:
+      *selector = WC3C_BLEND_INV_DST_COLOR;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA:
+      *selector = WC3C_BLEND_SRC_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_INV_SRC_ALPHA:
+      *selector = WC3C_BLEND_INV_SRC_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_DST_ALPHA:
+      *selector = WC3C_BLEND_DST_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_INV_DST_ALPHA:
+      *selector = WC3C_BLEND_INV_DST_ALPHA;
+      return true;
+   case PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE:
+      /* RHEL3's alpha-factor special case maps saturation to GL_ONE. */
+      *selector = alpha ? WC3C_BLEND_ONE :
+                          WC3C_BLEND_SRC_ALPHA_SATURATE;
+      return true;
+   default:
+      /* Constant colour/alpha need 0x63000800; SRC1 needs dual-source
+       * colour, neither of which this milestone exposes. */
+      return false;
+   }
+}
+
+static bool
+wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
+                                  const char *reason)
+{
+   if (!wvr->warned_fragment) {
+      wvr->warned_fragment = true;
+      mesa_logw("wildcat: dropping a native batch: %s\n", reason);
+   }
+   return false;
+}
+
+static bool
+wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
+                            struct wc3c_fragment_state *state)
 {
    const struct pipe_depth_stencil_alpha_state *dsa =
       wvr->softpipe->depth_stencil;
+   const struct pipe_blend_state *blend = wvr->softpipe->blend;
+   const struct pipe_rt_blend_state *rt;
    bool have_depth = wvr->softpipe->framebuffer.zsbuf.texture != NULL;
+   float alpha_ref;
 
-   *function = PIPE_FUNC_ALWAYS;
-   *write = false;
-   *enabled = false;
-   if (!dsa || !have_depth)
-      return;
+   memset(state, 0, sizeof(*state));
+   state->depth_func = PIPE_FUNC_ALWAYS;
+   state->alpha_func = PIPE_FUNC_ALWAYS;
+   state->blend_func = PIPE_BLEND_ADD;
+   state->src_rgb = WC3C_BLEND_ONE;
+   state->dst_rgb = WC3C_BLEND_ZERO;
+   state->src_alpha = WC3C_BLEND_ONE;
+   state->dst_alpha = WC3C_BLEND_ZERO;
 
-   *function = dsa->depth_func;
-   *write = dsa->depth_writemask;
-   *enabled = dsa->depth_enabled;
+   if (dsa) {
+      if (have_depth) {
+         state->depth_func = dsa->depth_func;
+         state->depth_write = dsa->depth_writemask;
+         state->depth_test = dsa->depth_enabled;
+      }
+      state->alpha_func = dsa->alpha_func;
+      state->alpha_test = dsa->alpha_enabled;
+      alpha_ref = dsa->alpha_ref_value;
+      if (!(alpha_ref >= 0.0f))
+         alpha_ref = 0.0f;
+      else if (alpha_ref > 1.0f)
+         alpha_ref = 1.0f;
+      state->alpha_ref = (uint32_t)(alpha_ref * 255.0f + 0.5f);
+   }
+
+   if (state->depth_test && !wvr->cs.depth_supported) {
+      if (!wvr->warned_depth) {
+         wvr->warned_depth = true;
+         mesa_logw("wildcat: kernel has no native depth feature; dropping "
+                   "a depth-tested batch\n");
+      }
+      return false;
+   }
+   if (state->alpha_test && state->alpha_func != PIPE_FUNC_ALWAYS &&
+       !wvr->cs.blend_supported)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "the kernel has no ABI 1.6 alpha-test feature");
+
+   if (!blend)
+      return true;
+   if (blend->logicop_enable)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "color logic operations are not exposed");
+   if (blend->alpha_to_coverage || blend->alpha_to_one ||
+       blend->advanced_blend_func)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "multisample or advanced blending is not exposed");
+   if (blend->independent_blend_enable && blend->max_rt)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "independent multiple-render-target blending is not exposed");
+
+   rt = &blend->rt[0];
+   if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "partial RGB color masks are not exposed");
+
+   state->blend = rt->blend_enable;
+   if (state->blend) {
+      if (rt->rgb_func != rt->alpha_func ||
+          rt->rgb_func > PIPE_BLEND_MAX)
+         return wildcat_vbuf_fragment_unsupported(wvr,
+            "separate RGB/alpha blend equations are not exposed");
+      state->blend_func = rt->rgb_func;
+      if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
+          (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false,
+                                     &state->src_rgb) ||
+           !wildcat_vbuf_blend_factor(rt->rgb_dst_factor, false,
+                                     &state->dst_rgb) ||
+           !wildcat_vbuf_blend_factor(rt->alpha_src_factor, true,
+                                     &state->src_alpha) ||
+           !wildcat_vbuf_blend_factor(rt->alpha_dst_factor, true,
+                                     &state->dst_alpha)))
+         return wildcat_vbuf_fragment_unsupported(wvr,
+            "constant or dual-source blend factors are not exposed");
+   }
+
+   if (state->blend && !wvr->cs.blend_supported)
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "the kernel has no ABI 1.6 blend feature");
+   return true;
 }
 
 static void
@@ -352,9 +492,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    unsigned target_width, target_height, fb_width, fb_height;
    float inv_fb_width, inv_fb_height;
    bool flip_y;
-   bool depth_write, depth_enabled;
-   uint32_t depth_func;
-   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_FLOATS_PER_VERTEX];
+   struct wc3c_fragment_state fragment;
+   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_MAX_FLOATS_PER_VERTEX];
    unsigned emitted = 0;
 
    if (wildcat_trace_enabled()) {
@@ -388,18 +527,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
     * the top of the display; see the file comment. */
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
-   wildcat_vbuf_depth_state(wvr, &depth_func, &depth_write, &depth_enabled);
-   if (depth_enabled && !wvr->cs.depth_supported) {
-      if (!wvr->warned_depth) {
-         wvr->warned_depth = true;
-         mesa_logw("wildcat: kernel has no native depth feature; dropping "
-                   "a depth-tested batch\n");
-      }
+   if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
-   }
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
-                        depth_func, depth_write, depth_enabled))
+                        &fragment))
       return;
 
    while (emitted < nr_indices) {
@@ -411,15 +543,19 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          if (wildcat_cs_submit(&wvr->cs))
             return;
          if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
-                              depth_func, depth_write, depth_enabled))
+                              &fragment))
             return;
          continue;
       }
 
+      const unsigned stride = wvr->cs.rgba_vertices ?
+         WC3C_RGBA_FLOATS_PER_VERTEX : WC3C_FLOATS_PER_VERTEX;
+
       for (unsigned i = 0; i < chunk; i++) {
          wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
                                   inv_fb_height, flip_y,
-                                  &packed[i * WC3C_FLOATS_PER_VERTEX]);
+                                  wvr->cs.rgba_vertices,
+                                  &packed[i * stride]);
       }
       if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
          return;

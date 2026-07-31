@@ -27,7 +27,10 @@
  * this probe do that itself instead of depending on some other program having
  * left a mode behind.
  *
- * Usage: wildcat-triangle-probe [node] [width height] [modeset]
+ * `fragment` enables the AVP-relevant GL_GREATER/reference-zero alpha test and
+ * GL_SRC_ALPHA/GL_ONE additive blend state, with alpha 0.5 vertices.
+ *
+ * Usage: wildcat-triangle-probe [node] [width height] [modeset] [fragment]
  */
 
 #include <errno.h>
@@ -47,6 +50,7 @@
 #include "pipe/p_context.h"
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
+#include "util/blend.h"
 #include "util/u_draw.h"
 #include "util/u_draw_quad.h"
 #include "util/u_inlines.h"
@@ -62,6 +66,7 @@
 
 static unsigned target_width = DEFAULT_WIDTH;
 static unsigned target_height = DEFAULT_HEIGHT;
+static bool fragment_state;
 
 /* Kept for the process lifetime: dropping the framebuffer would disable the
  * CRTC again, and with it the render target. */
@@ -353,6 +358,18 @@ set_fixed_state(struct cso_context *cso)
    struct pipe_viewport_state viewport = {0};
 
    blend.rt[0].colormask = PIPE_MASK_RGBA;
+   if (fragment_state) {
+      blend.rt[0].blend_enable = 1;
+      blend.rt[0].rgb_func = PIPE_BLEND_ADD;
+      blend.rt[0].rgb_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
+      blend.rt[0].rgb_dst_factor = PIPE_BLENDFACTOR_ONE;
+      blend.rt[0].alpha_func = PIPE_BLEND_ADD;
+      blend.rt[0].alpha_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
+      blend.rt[0].alpha_dst_factor = PIPE_BLENDFACTOR_ONE;
+      dsa.alpha_enabled = 1;
+      dsa.alpha_func = PIPE_FUNC_GREATER;
+      dsa.alpha_ref_value = 0.0f;
+   }
    cso_set_blend(cso, &blend);
    cso_set_depth_stencil_alpha(cso, &dsa);
 
@@ -404,6 +421,11 @@ static const float vertices[] = {
    -0.8f, -0.8f, 0.0f, 1.0f,   0.0f, 1.0f, 0.0f, 1.0f,
     0.8f, -0.8f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f, 1.0f,
 };
+static const float fragment_vertices[] = {
+    0.0f,  0.8f, 0.0f, 1.0f,   1.0f, 0.0f, 0.0f, 0.5f,
+   -0.8f, -0.8f, 0.0f, 1.0f,   0.0f, 1.0f, 0.0f, 0.5f,
+    0.8f, -0.8f, 0.0f, 1.0f,   0.0f, 0.0f, 1.0f, 0.5f,
+};
 static const uint16_t indices[] = {0, 1, 2};
 
 static const union pipe_color_union clear_color = {
@@ -417,6 +439,9 @@ static const float clear_rgba[] = {0.05f, 0.10f, 0.20f, 1.0f};
  * Gouraud value at the centre of the surface.
  */
 static const float centre_rgba[] = {0.5f, 0.25f, 0.25f, 1.0f};
+static const float fragment_centre_rgba[] = {
+   0.30f, 0.225f, 0.325f, 1.0f,
+};
 
 static void
 setup_vertex_elements(struct cso_velems_state *velems)
@@ -438,7 +463,8 @@ check_result(struct pipe_context *context, struct pipe_resource *target,
    bool pass;
 
    pass = probe_pixel(context, target, target_width / 2, target_height / 2,
-                      centre_rgba, centre) &&
+                      fragment_state ? fragment_centre_rgba : centre_rgba,
+                      centre) &&
           probe_pixel(context, target, 2, 2, clear_rgba, corner);
 
    printf("%s=%s centre=%.3f,%.3f,%.3f,%.3f corner=%.3f,%.3f,%.3f,%.3f\n",
@@ -464,6 +490,8 @@ draw_triangle(struct pipe_screen *screen, struct pipe_context *context)
    void *vs = NULL;
    bool arrays_pass = false;
    bool indexed_pass = false;
+   const float *draw_vertices =
+      fragment_state ? fragment_vertices : vertices;
 
    target = create_target(screen);
    cso = cso_create_context(context, 0);
@@ -488,7 +516,7 @@ draw_triangle(struct pipe_screen *screen, struct pipe_context *context)
    /* 1. vertex array */
    context->clear(context, PIPE_CLEAR_COLOR0, 0xf, 0xff, NULL,
                   &clear_color, 0, 0);
-   util_draw_user_vertices(cso, &velems, (void *)vertices,
+   util_draw_user_vertices(cso, &velems, (void *)draw_vertices,
                            MESA_PRIM_TRIANGLES, 3);
    context->flush(context, NULL, 0);
    arrays_pass = check_result(context, target, "triangle");
@@ -497,7 +525,7 @@ draw_triangle(struct pipe_screen *screen, struct pipe_context *context)
    context->clear(context, PIPE_CLEAR_COLOR0, 0xf, 0xff, NULL,
                   &clear_color, 0, 0);
    vbuffer.is_user_buffer = true;
-   vbuffer.buffer.user = (void *)vertices;
+   vbuffer.buffer.user = (void *)draw_vertices;
    cso_set_vertex_buffers_and_elements(cso, &velems, 1, true, &vbuffer);
    util_draw_elements(context, (void *)indices, sizeof(indices[0]), 0,
                       MESA_PRIM_TRIANGLES, 0, 3);
@@ -531,6 +559,8 @@ main(int argc, char **argv)
    for (int i = 2; i < argc; i++) {
       if (!strcmp(argv[i], "modeset")) {
          want_modeset = true;
+      } else if (!strcmp(argv[i], "fragment")) {
+         fragment_state = true;
       } else if (i + 1 < argc) {
          target_width = (unsigned)strtoul(argv[i], NULL, 0);
          target_height = (unsigned)strtoul(argv[i + 1], NULL, 0);
@@ -583,6 +613,7 @@ main(int argc, char **argv)
    printf("screen=%s\n", screen->get_name(screen));
    printf("target=%ux%u native=%s\n", target_width, target_height,
           native ? native : "0");
+   printf("fragment=%u\n", fragment_state);
    pass = draw_triangle(screen, context);
 
    /*
