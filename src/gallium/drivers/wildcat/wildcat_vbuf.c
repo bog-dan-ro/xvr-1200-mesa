@@ -55,9 +55,11 @@
 #include "pipe/p_shader_tokens.h"
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
+#include "softpipe/sp_state.h"
 #include "util/blend.h"
 #include "util/log.h"
 #include "util/u_debug.h"
+#include "util/u_inlines.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
@@ -77,8 +79,11 @@ struct wildcat_vbuf_render {
    struct softpipe_context *softpipe;
    bool have_texcoord;
    bool warned_unsupported_tex;
-   /* Last resource uploaded to unit 0, to avoid re-uploading every draw. */
-   const struct pipe_resource *uploaded_tex;
+   bool warned_textured_alpha;
+   /* Last resource uploaded to unit 0, to avoid re-uploading every draw.
+    * A real reference: without one the pointer can dangle and a recycled
+    * allocation would false-hit the compare, keeping the previous image. */
+   struct pipe_resource *uploaded_tex;
    struct wildcat_screen *screen;
    struct wildcat_cs cs;
 
@@ -117,6 +122,7 @@ wildcat_vbuf_render(struct vbuf_render *vbr)
 }
 
 static void wildcat_vbuf_destroy(struct vbuf_render *vbr);
+static void wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr);
 
 /*
  * Recover the backend from a pipe_context.  The draw module owns it — it is
@@ -182,6 +188,16 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    struct draw_context *draw = wvr->softpipe->draw;
    struct vertex_info *vinfo = &wvr->vinfo;
    int slot;
+
+   /*
+    * Decide texturing BEFORE fixing the layout.  The draw module calls this
+    * at prim start and translates every vertex from the layout chosen here;
+    * draw_elements only runs at flush, so a sync deferred until then is one
+    * draw late: the first textured batch would be packed without a texcoord
+    * and emitted in the ST layout with s=t=0 -- every fragment sampling
+    * texel (0,0), the exact silent trap of the configuration-word bug.
+    */
+   wildcat_vbuf_sync_texture(wvr);
 
    /* Position first, then one colour.  That is the whole packed RGB3+XYZ3
     * vertex the primitive packet carries; nothing else is emitted yet. */
@@ -568,14 +584,36 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    unsigned x, y;
    bool bgra;
 
+   /*
+    * The SHADER, not the bound views, says whether texturing is on:
+    * glDisable(GL_TEXTURE_2D) leaves the sampler view bound (Gallium permits
+    * stale bindings the shader never samples), so a view-keyed decision kept
+    * the unit sampling on untextured draws -- observed on hardware as
+    * yellow*cyan (00/ff/00) on the teardown gate.  The fixed-function
+    * fragment program st generates samples unit 0 iff GL texturing is
+    * enabled, so its declared-samplers mask is the authority.  The upload
+    * cache is deliberately kept: the allocation is still resident and a
+    * later re-enable of the same image must not re-upload it.
+    */
+   if (!sp->fs_variant || !(sp->fs_variant->info.samplers_declared & 1)) {
+      wildcat_cs_disable_texture(&wvr->cs);
+      return;
+   }
+
    if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > 0)
       view = sp->sampler_views[MESA_SHADER_FRAGMENT][0];
    if (sp->num_samplers[MESA_SHADER_FRAGMENT] > 0)
       samp = sp->samplers[MESA_SHADER_FRAGMENT][0];
 
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: sync_texture views=%u view=%p tex=%p enabled=%u\n",
+                sp->num_sampler_views[MESA_SHADER_FRAGMENT], (void *)view,
+                (void *)(view ? view->texture : NULL),
+                wvr->cs.texture.enabled);
+
    if (!view || !view->texture || !wvr->cs.texture_supported) {
       wildcat_cs_disable_texture(&wvr->cs);
-      wvr->uploaded_tex = NULL;
+      pipe_resource_reference(&wvr->uploaded_tex, NULL);
       return;
    }
 
@@ -591,7 +629,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
-      wvr->uploaded_tex = NULL;
+      pipe_resource_reference(&wvr->uploaded_tex, NULL);
       return;
    }
 
@@ -603,7 +641,13 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
 
    if (wvr->uploaded_tex == res) {
-      /* Same image; only the sampler selectors can have moved. */
+      /* Same image, still resident.  The live allocation geometry must be
+       * restored -- a disable transition zeroes it, and a configuration
+       * word built from zeros declares a 1x1 texture (the proven silent
+       * trap: every fragment samples texel (0,0)). */
+      wvr->cs.texture.width = wvr->cs.tex_width;
+      wvr->cs.texture.height = wvr->cs.tex_height;
+      wvr->cs.texture.address = wvr->cs.tex_address;
       wvr->cs.texture.min_filter = min_filter;
       wvr->cs.texture.mag_filter = mag_filter;
       wvr->cs.texture.wrap_s = wrap_s;
@@ -616,7 +660,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
                                      0, 0, res->width0, res->height0, &xfer);
    if (!src) {
       wildcat_cs_disable_texture(&wvr->cs);
-      wvr->uploaded_tex = NULL;
+      pipe_resource_reference(&wvr->uploaded_tex, NULL);
       return;
    }
 
@@ -641,14 +685,14 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
                               min_filter, mag_filter, wrap_s, wrap_t)) {
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: cannot upload a %ux%u texture (power-of-two "
-                   "extents up to 2048 only), drawing untextured\n",
+                   "extents, at most 1 MiB of texels), drawing untextured\n",
                    res->width0, res->height0);
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
-      wvr->uploaded_tex = NULL;
+      pipe_resource_reference(&wvr->uploaded_tex, NULL);
    } else {
-      wvr->uploaded_tex = res;
+      pipe_resource_reference(&wvr->uploaded_tex, res);
    }
    free(rgba);
 }
@@ -675,7 +719,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                 wvr->softpipe->draw->viewports[0].scale[1]);
    }
 
-   wildcat_vbuf_sync_texture(wvr);
+   /* Texture state was synced in get_vertex_info, before the draw module
+    * fixed this batch's vertex layout; re-syncing here could flip
+    * cs.texture.enabled after the vertices were already packed. */
 
    if (wvr->prim != MESA_PRIM_TRIANGLES) {
       if (!wvr->warned_unsupported_prim) {
@@ -700,6 +746,24 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
+
+   /*
+    * No ST_RGBA emitter exists yet: the only proven textured vertex is the
+    * 8-float [s,t,r,g,b,x,y,z] under IVA 0x70013400, with no alpha slot.
+    * Emitting a textured draw whose fragment state needs vertex alpha would
+    * pack 9-float vertices into an 8-float packet -- the kernel rejects the
+    * whole submission and prev_enabled desyncs.  Refuse it loudly instead;
+    * the textured+blend vertex layout needs its own RE pass first.
+    */
+   if (wildcat_cs_textured(&wvr->cs) && wc3c_fragment_needs_alpha(&fragment)) {
+      if (!wvr->warned_textured_alpha) {
+         wvr->warned_textured_alpha = true;
+         mesa_logw("wildcat: dropping a textured draw with blend/alpha-test "
+                   "enabled; the textured+alpha vertex layout is not "
+                   "supported yet\n");
+      }
+      return;
+   }
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                         &fragment))
@@ -874,6 +938,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
+   pipe_resource_reference(&wvr->uploaded_tex, NULL);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
    FREE(wvr);

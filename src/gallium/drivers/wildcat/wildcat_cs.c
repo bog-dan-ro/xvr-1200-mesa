@@ -112,14 +112,19 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     */
    if (!wildcat_cs_pot(width) || !wildcat_cs_pot(height))
       return -1;
+   /*
+    * The kernel's TEX_UPLOAD bounce is one 1 MiB buffer holding a 0x100-byte
+    * header, the texels and a 0x200-byte tail (wc_tex_transfer), so a level
+    * whose texels alone reach 1 MiB (512x512 RGBA8) is -E2BIG there.  Refuse
+    * up front: the caller warns and draws untextured instead of discovering
+    * it one failed ioctl later.  The global texture-size cap must NOT be
+    * clamped for this -- FBO colour attachments are never uploaded to the
+    * sampler and legitimately exceed it.
+    */
+   if ((uint64_t)width * height * 4u > (1u << 20) - 0x300u)
+      return -1;
 
-   if (cs->tex_live) {
-      memset(&req, 0, sizeof(req));
-      req.size = sizeof(req);
-      req.op = DRM_WILDCAT_TEX_FREE;
-      drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req);
-      cs->tex_live = false;
-   }
+   wildcat_cs_free_texture(cs);
 
    memset(&req, 0, sizeof(req));
    req.size = sizeof(req);
@@ -130,6 +135,9 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
    cs->tex_live = true;
+   cs->tex_width = width;
+   cs->tex_height = height;
+   cs->tex_address = req.address;
    cs->texture.address = req.address;
 
    req.op = DRM_WILDCAT_TEX_UPLOAD;
@@ -138,8 +146,6 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
 
-   cs->tex_width = width;
-   cs->tex_height = height;
    cs->texture.width = width;
    cs->texture.height = height;
    cs->texture.enabled = 1;
@@ -167,6 +173,30 @@ wildcat_cs_disable_texture(struct wildcat_cs *cs)
    cs->texture.address = 0;
 }
 
+/*
+ * The kernel validates TEX_FREE like every other texture op -- power-of-two
+ * extents included -- so the request must echo the live allocation's real
+ * geometry.  A zeroed request is -EINVAL, the device's single slot stays
+ * live, and every later TEX_ALLOC in this process is -EBUSY.
+ */
+void
+wildcat_cs_free_texture(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_texture req;
+
+   if (!cs->tex_live)
+      return;
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.op = DRM_WILDCAT_TEX_FREE;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = cs->tex_width;
+   req.height = cs->tex_height;
+   req.address = cs->tex_address;
+   drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req);
+   cs->tex_live = false;
+}
+
 bool
 wildcat_cs_textured(const struct wildcat_cs *cs)
 {
@@ -176,6 +206,7 @@ wildcat_cs_textured(const struct wildcat_cs *cs)
 void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
+   wildcat_cs_free_texture(cs);
    if (cs->bo_map) {
       munmap(cs->bo_map, cs->bo_map_size);
       cs->bo_map = NULL;
