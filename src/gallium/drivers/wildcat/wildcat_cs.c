@@ -351,7 +351,9 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
 
-   if (cs->texture.enabled)
+   if (cs->texture.enabled && cs->rgba_vertices)
+      wc3c_emit_triangles_st_rgba(&cs->stream, vertices, n_vertices);
+   else if (cs->texture.enabled)
       wc3c_emit_triangles_st(&cs->stream, vertices, n_vertices);
    else if (cs->rgba_vertices)
       wc3c_emit_triangles_rgba(&cs->stream, vertices, n_vertices);

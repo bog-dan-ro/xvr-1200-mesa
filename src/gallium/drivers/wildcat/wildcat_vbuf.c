@@ -79,7 +79,6 @@ struct wildcat_vbuf_render {
    struct softpipe_context *softpipe;
    bool have_texcoord;
    bool warned_unsupported_tex;
-   bool warned_textured_alpha;
    /* Last resource uploaded to unit 0, to avoid re-uploading every draw.
     * A real reference: without one the pointer can dangle and a recycled
     * allocation would false-hit the compare, keeping the previous image. */
@@ -746,24 +745,6 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
-
-   /*
-    * No ST_RGBA emitter exists yet: the only proven textured vertex is the
-    * 8-float [s,t,r,g,b,x,y,z] under IVA 0x70013400, with no alpha slot.
-    * Emitting a textured draw whose fragment state needs vertex alpha would
-    * pack 9-float vertices into an 8-float packet -- the kernel rejects the
-    * whole submission and prev_enabled desyncs.  Refuse it loudly instead;
-    * the textured+blend vertex layout needs its own RE pass first.
-    */
-   if (wildcat_cs_textured(&wvr->cs) && wc3c_fragment_needs_alpha(&fragment)) {
-      if (!wvr->warned_textured_alpha) {
-         wvr->warned_textured_alpha = true;
-         mesa_logw("wildcat: dropping a textured draw with blend/alpha-test "
-                   "enabled; the textured+alpha vertex layout is not "
-                   "supported yet\n");
-      }
-      return;
-   }
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                         &fragment))
