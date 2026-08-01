@@ -32,7 +32,18 @@ struct wildcat_cs {
    int drm_fd;
    bool depth_supported;
    bool blend_supported;
+   bool texture_supported;
    bool rgba_vertices;
+
+   /*
+    * Texture unit 0.  `texture.enabled` drives the whole textured path: the
+    * ST vertex layout, the sampler bind block and the shared geometry/vertex
+    * mode bits.  `tex_live` tracks the kernel-side DRM_WILDCAT_TEX_ALLOC so a
+    * re-upload can free it first -- the kernel keeps exactly one at a time.
+    */
+   struct wc3c_texture_state texture;
+   bool tex_live;
+   uint32_t tex_width, tex_height;
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -70,10 +81,28 @@ void wildcat_cs_fini(struct wildcat_cs *cs);
 int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                      const struct wc3c_fragment_state *fragment);
 
+/*
+ * Upload one 2D RGBA8 level to texture unit 0 and make it the active texture.
+ * `rgba8` is width*height tightly packed R,G,B,A bytes.  Both extents must be
+ * powers of two: the sampler's configuration register carries only log2 of
+ * each, so a non-power-of-two texture cannot be described to it at all.
+ * Returns 0 on success.
+ */
+int wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width,
+                           uint32_t height, const void *rgba8,
+                           uint32_t min_filter, uint32_t mag_filter,
+                           uint32_t wrap_s, uint32_t wrap_t);
+
+/* Turn texturing off for subsequent draws (keeps the allocation). */
+void wildcat_cs_disable_texture(struct wildcat_cs *cs);
+
+/* True when the next draw will use the ST vertex layout. */
+bool wildcat_cs_textured(const struct wildcat_cs *cs);
+
 /* Append one triangle-list packet of `n_vertices` (a positive multiple of
- * three, at most WC3C_MAX_PRIM_TRI_VERTICES).  The active fragment state
- * selects packed r,g,b,x,y,z or r,g,b,a,x,y,z vertices.  Returns 0 on success,
- * -1 if it does not fit. */
+ * three, at most WC3C_MAX_PRIM_TRI_VERTICES).  The active fragment and texture
+ * state select packed r,g,b,x,y,z / r,g,b,a,x,y,z / s,t,r,g,b,x,y,z vertices.
+ * Returns 0 on success, -1 if it does not fit. */
 int wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                          uint32_t n_vertices);
 
