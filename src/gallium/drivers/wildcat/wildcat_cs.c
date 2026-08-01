@@ -80,10 +80,97 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
    cs->drm_fd = drm_fd;
    cs->depth_supported = features & DRM_WILDCAT_FEATURE_DEPTH;
    cs->blend_supported = features & DRM_WILDCAT_FEATURE_BLEND;
+   cs->texture_supported =
+      (features & DRM_WILDCAT_FEATURE_TEXTURE) &&
+      (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
    cs->stream.entry_capacity = WC3C_MAX_ENTRIES;
+}
+
+static bool
+wildcat_cs_pot(uint32_t v)
+{
+   return v && v <= 2048u && !(v & (v - 1u));
+}
+
+int
+wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+                       const void *rgba8, uint32_t min_filter,
+                       uint32_t mag_filter, uint32_t wrap_s, uint32_t wrap_t)
+{
+   struct drm_wildcat_texture req;
+
+   if (!cs->texture_supported || !rgba8)
+      return -1;
+   /*
+    * The sampler's configuration register carries only log2 of each extent
+    * (findings p3_texcoord_routing_registers_94_113 section 11), so a
+    * non-power-of-two texture is not describable to the hardware on this
+    * path at all -- refuse rather than sample garbage.
+    */
+   if (!wildcat_cs_pot(width) || !wildcat_cs_pot(height))
+      return -1;
+
+   if (cs->tex_live) {
+      memset(&req, 0, sizeof(req));
+      req.size = sizeof(req);
+      req.op = DRM_WILDCAT_TEX_FREE;
+      drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req);
+      cs->tex_live = false;
+   }
+
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.op = DRM_WILDCAT_TEX_ALLOC;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = width;
+   req.height = height;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
+      return -1;
+   cs->tex_live = true;
+   cs->texture.address = req.address;
+
+   req.op = DRM_WILDCAT_TEX_UPLOAD;
+   req.data = (uintptr_t)rgba8;
+   req.data_size = (uint64_t)width * height * 4u;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
+      return -1;
+
+   cs->tex_width = width;
+   cs->tex_height = height;
+   cs->texture.width = width;
+   cs->texture.height = height;
+   cs->texture.enabled = 1;
+   cs->texture.min_filter = min_filter;
+   cs->texture.mag_filter = mag_filter;
+   cs->texture.wrap_s = wrap_s;
+   cs->texture.wrap_t = wrap_t;
+   /*
+    * Gallium has no fixed-function texture environment: the GL state tracker
+    * compiles glTexEnv into the fragment shader, so there is nothing to read
+    * back here.  GL_MODULATE is the GL default and the common case, and it is
+    * what the hardware-proved combine equation encodes.  A REPLACE-selecting
+    * shader will therefore render modulated until the shader is inspected.
+    */
+   cs->texture.env_mode = WC3C_TEXENV_MODULATE;
+   return 0;
+}
+
+void
+wildcat_cs_disable_texture(struct wildcat_cs *cs)
+{
+   cs->texture.enabled = 0;
+   cs->texture.width = 0;
+   cs->texture.height = 0;
+   cs->texture.address = 0;
+}
+
+bool
+wildcat_cs_textured(const struct wildcat_cs *cs)
+{
+   return cs->texture.enabled != 0;
 }
 
 void
@@ -161,7 +248,27 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
 
+   /*
+    * Texturing first: wc3c_emit_texture_state must precede
+    * wc3c_emit_fragment_state, because the kernel arms a "next entry must be
+    * VMODES" requirement when a fragment transition implies a new vertex mode,
+    * so the fragment block has to be the last thing that moves the mode.
+    */
+   if (cs->texture.enabled || cs->texture.prev_enabled) {
+      struct wc3c_fragment_state textured = *fragment;
+
+      textured.texture = cs->texture.enabled;
+      wc3c_emit_texture_state(&cs->stream, &cs->texture, &textured);
+      cs->texture.prev_enabled = cs->texture.enabled;
+      if (cs->stream.failed)
+         return -1;
+   }
+
    if (cs->blend_supported) {
+      struct wc3c_fragment_state textured = *fragment;
+
+      textured.texture = cs->texture.enabled;
+      fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
       return cs->stream.failed ? -1 : 0;
@@ -184,8 +291,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 static uint32_t
 wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
-   const uint32_t stride = cs->rgba_vertices ?
-      WC3C_RGBA_FLOATS_PER_VERTEX : WC3C_FLOATS_PER_VERTEX;
+   const uint32_t stride = cs->texture.enabled ?
+      (cs->rgba_vertices ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
+                           WC3C_ST_FLOATS_PER_VERTEX) :
+      (cs->rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
+                           WC3C_FLOATS_PER_VERTEX);
 
    return 3 + n_vertices * stride;
 }
@@ -210,7 +320,9 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
 
-   if (cs->rgba_vertices)
+   if (cs->texture.enabled)
+      wc3c_emit_triangles_st(&cs->stream, vertices, n_vertices);
+   else if (cs->rgba_vertices)
       wc3c_emit_triangles_rgba(&cs->stream, vertices, n_vertices);
    else
       wc3c_emit_triangles(&cs->stream, vertices, n_vertices);

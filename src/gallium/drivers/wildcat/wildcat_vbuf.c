@@ -75,6 +75,10 @@ struct wildcat_vbuf_render {
    struct vbuf_render base;
 
    struct softpipe_context *softpipe;
+   bool have_texcoord;
+   bool warned_unsupported_tex;
+   /* Last resource uploaded to unit 0, to avoid re-uploading every draw. */
+   const struct pipe_resource *uploaded_tex;
    struct wildcat_screen *screen;
    struct wildcat_cs cs;
 
@@ -194,11 +198,30 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    wvr->have_color = slot >= 0;
    draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
 
+   /*
+    * Texture coordinate 0, only while a sampler view is bound.  The IVA packer
+    * puts the texcoord in the two LEADING floats of the hardware vertex, but
+    * the draw module's layout is ours to choose, so it stays last here and
+    * wildcat_vbuf_pack_vertex moves it to the front.
+    */
+   wvr->have_texcoord = false;
+   if (wildcat_cs_textured(&wvr->cs)) {
+      slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD, 0);
+      if (slot < 0)
+         slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC, 0);
+      if (slot >= 0) {
+         wvr->have_texcoord = true;
+         draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+      }
+   }
+
    draw_compute_vertex_size(vinfo);
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: vertex_info %u attribs, %u dwords, colour %s\n",
+      mesa_logw("wildcat: vertex_info %u attribs, %u dwords, colour %s, "
+                "texcoord %s\n",
                 vinfo->num_attribs, vinfo->size,
-                wvr->have_color ? "present" : "absent");
+                wvr->have_color ? "present" : "absent",
+                wvr->have_texcoord ? "present" : "absent");
    return vinfo;
 }
 
@@ -299,6 +322,22 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/* PIPE_TEX_WRAP_x -> __CGTextureWrapTable code.  Anything the hardware path
+ * does not expose falls back to REPEAT, which is the GL default. */
+static uint32_t
+wildcat_vbuf_wrap(unsigned pipe_wrap)
+{
+   switch (pipe_wrap) {
+   case PIPE_TEX_WRAP_CLAMP:
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
+      return WC3C_TEXWRAP_CLAMP;
+   case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
+      return WC3C_TEXWRAP_CLAMP_TO_EDGE;
+   default:
+      return WC3C_TEXWRAP_REPEAT;
+   }
+}
+
 /* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout. */
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
@@ -309,7 +348,17 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
    const float *v = (const float *)(
       (const uint8_t *)(wvr->vertex_buffer) +
       (size_t)index * wvr->vertex_size);
-   const unsigned position = rgba ? 4 : 3;
+   const bool st = wildcat_cs_textured(&wvr->cs);
+   const unsigned colour = st ? 2 : 0;
+   const unsigned position = colour + (rgba ? 4 : 3);
+
+   if (st) {
+      /* Attribute order in the draw module's vertex is position, colour,
+       * texcoord; the hardware wants s,t first. */
+      out[0] = wvr->have_texcoord ? v[8] : 0.0f;
+      out[1] = wvr->have_texcoord ? v[9] : 0.0f;
+   }
+   out += colour;
 
    if (wvr->have_color) {
       out[0] = v[4];
@@ -327,6 +376,7 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
          out[3] = 1.0f;
    }
 
+   out -= colour;
    out[position] = 2.0f * v[0] * inv_fb_width - 1.0f;
    out[position + 1] =
       flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
@@ -484,6 +534,125 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/*
+ * Publish the bound fragment sampler view to texture unit 0.
+ *
+ * Gallium hands the driver a pipe_resource, and this hardware path needs the
+ * texels in its own memory, so the level-0 image is read back and uploaded via
+ * DRM_WILDCAT_TEX_ALLOC/TEX_UPLOAD.  Only what the hardware can actually be
+ * told about is accepted:
+ *
+ *  - 2D, level 0 only.  There is no mipmap upload path, which is also why the
+ *    mipmap min-filter codes are not exposed.
+ *  - Power-of-two extents.  The sampler's configuration register carries only
+ *    log2 of each extent, so a NPOT texture cannot be described to it at all
+ *    (findings p3_texcoord_routing_registers_94_113 section 11).  AVP's 640x480
+ *    FMV texture is therefore NOT supportable on this path as it stands.
+ *  - 8-bit RGBA or BGRA, which covers what the GL state tracker produces for
+ *    GL_RGBA/GL_UNSIGNED_BYTE.
+ *
+ * Re-upload is keyed on the resource pointer, so a texture whose CONTENTS are
+ * respecified without rebinding will keep the stale image.  That is a known
+ * limitation of this bring-up, not a hardware constraint.
+ */
+static void
+wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   struct pipe_sampler_view *view = NULL;
+   const struct pipe_sampler_state *samp = NULL;
+   struct pipe_resource *res;
+   struct pipe_transfer *xfer = NULL;
+   uint32_t wrap_s, wrap_t, min_filter, mag_filter;
+   uint8_t *rgba, *src;
+   unsigned x, y;
+   bool bgra;
+
+   if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > 0)
+      view = sp->sampler_views[MESA_SHADER_FRAGMENT][0];
+   if (sp->num_samplers[MESA_SHADER_FRAGMENT] > 0)
+      samp = sp->samplers[MESA_SHADER_FRAGMENT][0];
+
+   if (!view || !view->texture || !wvr->cs.texture_supported) {
+      wildcat_cs_disable_texture(&wvr->cs);
+      wvr->uploaded_tex = NULL;
+      return;
+   }
+
+   res = view->texture;
+   bgra = res->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          res->format == PIPE_FORMAT_B8G8R8X8_UNORM;
+   if (res->target != PIPE_TEXTURE_2D ||
+       (res->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+        res->format != PIPE_FORMAT_R8G8B8X8_UNORM && !bgra)) {
+      if (!wvr->warned_unsupported_tex) {
+         mesa_logw("wildcat: sampler view target %u format %u unsupported, "
+                   "drawing untextured\n", res->target, res->format);
+         wvr->warned_unsupported_tex = true;
+      }
+      wildcat_cs_disable_texture(&wvr->cs);
+      wvr->uploaded_tex = NULL;
+      return;
+   }
+
+   wrap_s = wildcat_vbuf_wrap(samp ? samp->wrap_s : PIPE_TEX_WRAP_REPEAT);
+   wrap_t = wildcat_vbuf_wrap(samp ? samp->wrap_t : PIPE_TEX_WRAP_REPEAT);
+   min_filter = (samp && samp->min_img_filter == PIPE_TEX_FILTER_LINEAR) ?
+      WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
+   mag_filter = (samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ?
+      WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
+
+   if (wvr->uploaded_tex == res) {
+      /* Same image; only the sampler selectors can have moved. */
+      wvr->cs.texture.min_filter = min_filter;
+      wvr->cs.texture.mag_filter = mag_filter;
+      wvr->cs.texture.wrap_s = wrap_s;
+      wvr->cs.texture.wrap_t = wrap_t;
+      wvr->cs.texture.enabled = 1;
+      return;
+   }
+
+   src = (uint8_t *)pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ,
+                                     0, 0, res->width0, res->height0, &xfer);
+   if (!src) {
+      wildcat_cs_disable_texture(&wvr->cs);
+      wvr->uploaded_tex = NULL;
+      return;
+   }
+
+   rgba = malloc((size_t)res->width0 * res->height0 * 4u);
+   if (rgba) {
+      for (y = 0; y < res->height0; y++) {
+         const uint8_t *row = src + (size_t)y * xfer->stride;
+         uint8_t *dst = rgba + (size_t)y * res->width0 * 4u;
+
+         for (x = 0; x < res->width0; x++) {
+            dst[x * 4 + 0] = bgra ? row[x * 4 + 2] : row[x * 4 + 0];
+            dst[x * 4 + 1] = row[x * 4 + 1];
+            dst[x * 4 + 2] = bgra ? row[x * 4 + 0] : row[x * 4 + 2];
+            dst[x * 4 + 3] = row[x * 4 + 3];
+         }
+      }
+   }
+   pipe_texture_unmap(&sp->pipe, xfer);
+
+   if (!rgba ||
+       wildcat_cs_set_texture(&wvr->cs, res->width0, res->height0, rgba,
+                              min_filter, mag_filter, wrap_s, wrap_t)) {
+      if (!wvr->warned_unsupported_tex) {
+         mesa_logw("wildcat: cannot upload a %ux%u texture (power-of-two "
+                   "extents up to 2048 only), drawing untextured\n",
+                   res->width0, res->height0);
+         wvr->warned_unsupported_tex = true;
+      }
+      wildcat_cs_disable_texture(&wvr->cs);
+      wvr->uploaded_tex = NULL;
+   } else {
+      wvr->uploaded_tex = res;
+   }
+   free(rgba);
+}
+
 static void
 wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                            const uint16_t *indices, unsigned nr_indices)
@@ -505,6 +674,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                 fb->nr_cbufs,
                 wvr->softpipe->draw->viewports[0].scale[1]);
    }
+
+   wildcat_vbuf_sync_texture(wvr);
 
    if (wvr->prim != MESA_PRIM_TRIANGLES) {
       if (!wvr->warned_unsupported_prim) {
@@ -548,8 +719,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          continue;
       }
 
-      const unsigned stride = wvr->cs.rgba_vertices ?
-         WC3C_RGBA_FLOATS_PER_VERTEX : WC3C_FLOATS_PER_VERTEX;
+      const unsigned stride = wildcat_cs_textured(&wvr->cs) ?
+         (wvr->cs.rgba_vertices ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
+                                  WC3C_ST_FLOATS_PER_VERTEX) :
+         (wvr->cs.rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
+                                  WC3C_FLOATS_PER_VERTEX);
 
       for (unsigned i = 0; i < chunk; i++) {
          wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
