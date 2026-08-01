@@ -43,7 +43,12 @@ struct wildcat_cs {
     */
    struct wc3c_texture_state texture;
    bool tex_live;
+   /* Geometry of the LIVE kernel allocation, kept independently of
+    * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
+    * echo the live allocation's real extents and address or the kernel's
+    * validation rejects it and the single slot is stuck -EBUSY. */
    uint32_t tex_width, tex_height;
+   uint32_t tex_address;
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -95,6 +100,9 @@ int wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width,
 
 /* Turn texturing off for subsequent draws (keeps the allocation). */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);
+
+/* Release the kernel's single texture slot, if this stream owns one. */
+void wildcat_cs_free_texture(struct wildcat_cs *cs);
 
 /* True when the next draw will use the ST vertex layout. */
 bool wildcat_cs_textured(const struct wildcat_cs *cs);
