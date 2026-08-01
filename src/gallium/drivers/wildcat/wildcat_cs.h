@@ -42,6 +42,9 @@ struct wildcat_cs {
     * re-upload can free it first -- the kernel keeps exactly one at a time.
     */
    struct wc3c_texture_state texture;
+   /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
+   struct wc3c_polygon_offset_state poly_offset;
+   bool polygon_offset_supported;
    bool tex_live;
    /* Geometry of the LIVE kernel allocation, kept independently of
     * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
@@ -100,6 +103,10 @@ int wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width,
 
 /* Turn texturing off for subsequent draws (keeps the allocation). */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);
+
+/* Store the GL polygon-offset state; emitted by the next begin. */
+void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
+                                   float factor, float units);
 
 /* Release the kernel's single texture slot, if this stream owns one. */
 void wildcat_cs_free_texture(struct wildcat_cs *cs);
