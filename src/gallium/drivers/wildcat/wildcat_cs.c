@@ -83,6 +83,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
    cs->texture_supported =
       (features & DRM_WILDCAT_FEATURE_TEXTURE) &&
       (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
+   cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -204,6 +205,15 @@ wildcat_cs_textured(const struct wildcat_cs *cs)
 }
 
 void
+wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
+                              float factor, float units)
+{
+   cs->poly_offset.fill_enabled = fill_enabled;
+   cs->poly_offset.factor = factor;
+   cs->poly_offset.units = units;
+}
+
+void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
    wildcat_cs_free_texture(cs);
@@ -291,6 +301,21 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       textured.texture = cs->texture.enabled;
       wc3c_emit_texture_state(&cs->stream, &cs->texture, &textured);
       cs->texture.prev_enabled = cs->texture.enabled;
+      if (cs->stream.failed)
+         return -1;
+   }
+
+   /* After the texture block (whose enable arm rewrites the clip-output
+    * pair) and before the fragment block (which must stay last to move the
+    * vertex mode).  The Cougar offset register persists across submissions,
+    * hence prev_armed and the zeroed disarm form. */
+   if (cs->polygon_offset_supported &&
+       (wc3c_polygon_offset_armed(&cs->poly_offset) ||
+        cs->poly_offset.prev_armed)) {
+      wc3c_emit_polygon_offset_state(&cs->stream, &cs->poly_offset,
+                                     cs->texture.enabled);
+      cs->poly_offset.prev_armed =
+         wc3c_polygon_offset_armed(&cs->poly_offset);
       if (cs->stream.failed)
          return -1;
    }

@@ -746,6 +746,18 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
 
+   /* st passes glPolygonOffset through 1:1 (offset_units = OffsetUnits,
+    * offset_scale = OffsetFactor, offset_tri = OffsetFill); the emitter owns
+    * the hardware conversion.  A kernel without the feature simply renders
+    * without offset -- the draw itself must not be dropped for it. */
+   {
+      const struct pipe_rasterizer_state *rast = wvr->softpipe->rasterizer;
+
+      wildcat_cs_set_polygon_offset(&wvr->cs, rast && rast->offset_tri,
+                                    rast ? rast->offset_scale : 0.0f,
+                                    rast ? rast->offset_units : 0.0f);
+   }
+
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                         &fragment))
       return;
