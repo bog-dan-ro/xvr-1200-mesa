@@ -1321,6 +1321,8 @@ dri3_cpp_for_fourcc(uint32_t format) {
    case DRM_FORMAT_ARGB8888:
    case DRM_FORMAT_ABGR8888:
    case DRM_FORMAT_XBGR8888:
+   /* Byte-reversed siblings of the four above; a big-endian X server's
+    * native depth-24 visual is BGRX8888. Four bytes per pixel either way. */
    case DRM_FORMAT_BGRX8888:
    case DRM_FORMAT_BGRA8888:
    case DRM_FORMAT_RGBX8888:
