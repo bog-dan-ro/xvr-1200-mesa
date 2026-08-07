@@ -61,6 +61,7 @@
 #include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
+#include "util/os_time.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
@@ -153,15 +154,68 @@ static struct {
    unsigned untextured_draws;
    unsigned untextured_oversize;
    unsigned draws_submitted;
+   unsigned frames;
+   unsigned tex_uploads;
+   uint64_t tex_upload_bytes;
+   int64_t tex_upload_ns;	/* the ioctl alone */
+   int64_t tex_sync_ns;	/* the whole path: map, POT pad, swizzle, ioctl */
+   int64_t draw_ns;
+   int64_t swap_ns;
+   int64_t finish_ns;
+   int64_t pack_ns;
+   int64_t outside_ns;
+   int64_t last_frame_end;
+   int64_t wall_ns_start;
 } wildcat_drops;
 
 static void wildcat_report_drops(void)
 {
-   if (!wildcat_drops.drops_prim && !wildcat_drops.drops_framebuffer &&
-       !wildcat_drops.drops_depth && !wildcat_drops.drops_fragment &&
-       !wildcat_drops.drops_scissor && !wildcat_drops.untextured_draws &&
-       !wildcat_drops.untextured_oversize)
+   if (!wildcat_drops.frames && !wildcat_drops.draws_submitted)
       return;
+   {
+      int64_t wall = os_time_get_nano() - wildcat_drops.wall_ns_start;
+
+      mesa_logw("wildcat: %u frames, %u texture uploads (%llu KiB) = %.1f "
+                "uploads/frame; %.1f s in TEX_UPLOAD of %.1f s wall = %.0f%%\n",
+                wildcat_drops.frames, wildcat_drops.tex_uploads,
+                (unsigned long long)(wildcat_drops.tex_upload_bytes >> 10),
+                wildcat_drops.frames ?
+                (double)wildcat_drops.tex_uploads / wildcat_drops.frames : 0.0,
+                wildcat_drops.tex_upload_ns / 1e9, wall / 1e9,
+                wall ? 100.0 * wildcat_drops.tex_upload_ns / wall : 0.0);
+      mesa_logw("wildcat: of %.1f s wall: pack %.1f s (%.0f%%), DRAW %.1f s "
+                "(%.0f%%), SWAP %.1f s (%.0f%%), FINISH %.1f s (%.0f%%), "
+                "TEX %.1f s (%.0f%%)\n", wall / 1e9,
+                wildcat_drops.pack_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.pack_ns / wall : 0.0,
+                wildcat_drops.draw_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.draw_ns / wall : 0.0,
+                wildcat_drops.swap_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.swap_ns / wall : 0.0,
+                wildcat_drops.finish_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.finish_ns / wall : 0.0,
+                wildcat_drops.tex_upload_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.tex_upload_ns / wall : 0.0);
+      {
+         /* The between-flush gap CONTAINS our own draw path, so the app and
+          * state tracker cost is what is left after taking ours out. */
+         int64_t ours = wildcat_drops.tex_sync_ns + wildcat_drops.draw_ns +
+                        wildcat_drops.pack_ns;
+         int64_t app = wildcat_drops.outside_ns - ours;
+
+         mesa_logw("wildcat: between flushes %.1f s (%.0f%%), of which ours "
+                   "%.1f s -- app + state tracker %.1f s (%.0f%%)\n",
+                   wildcat_drops.outside_ns / 1e9,
+                   wall ? 100.0 * wildcat_drops.outside_ns / wall : 0.0,
+                   ours / 1e9, app / 1e9,
+                   wall ? 100.0 * app / wall : 0.0);
+      }
+      mesa_logw("wildcat: texture path TOTAL %.1f s (%.0f%%), of which the "
+                "ioctl is %.1f s -- the rest is CPU map/POT-pad/swizzle\n",
+                wildcat_drops.tex_sync_ns / 1e9,
+                wall ? 100.0 * wildcat_drops.tex_sync_ns / wall : 0.0,
+                wildcat_drops.tex_upload_ns / 1e9);
+   }
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
              "format=%u OVERSIZE=%u\n",
@@ -254,7 +308,12 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
     * and emitted in the ST layout with s=t=0 -- every fragment sampling
     * texel (0,0), the exact silent trap of the configuration-word bug.
     */
-   wildcat_vbuf_sync_texture(wvr);
+   {
+      int64_t t0 = os_time_get_nano();
+
+      wildcat_vbuf_sync_texture(wvr);
+      wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
+   }
 
    /* Position first, then one colour.  That is the whole packed RGB3+XYZ3
     * vertex the primitive packet carries; nothing else is emitted yet. */
@@ -874,9 +933,14 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    }
    pipe_texture_unmap(&sp->pipe, xfer);
 
-   if (!rgba ||
-       wildcat_cs_set_texture(&wvr->cs, pot_w, pot_h, rgba,
-                              min_filter, mag_filter, wrap_s, wrap_t)) {
+   wildcat_drops.tex_uploads++;
+   wildcat_drops.tex_upload_bytes += (uint64_t)pot_w * pot_h * 4u;
+   int64_t upload_t0 = os_time_get_nano();
+   int upload_rc = rgba ?
+      wildcat_cs_set_texture(&wvr->cs, pot_w, pot_h, rgba,
+                             min_filter, mag_filter, wrap_s, wrap_t) : -1;
+   wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
+   if (upload_rc) {
       wildcat_drops.untextured_oversize++;
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
@@ -992,19 +1056,26 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          (wvr->cs.rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
                                   WC3C_FLOATS_PER_VERTEX);
 
+      int64_t pack_t0 = os_time_get_nano();
       for (unsigned i = 0; i < chunk; i++) {
          wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
                                   inv_fb_height, flip_y,
                                   wvr->cs.rgba_vertices,
                                   &packed[i * stride]);
       }
+      wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
       if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
          return;
       wildcat_drops.draws_submitted++;
       emitted += chunk;
    }
 
-   wildcat_cs_submit(&wvr->cs);
+   {
+      int64_t t0 = os_time_get_nano();
+
+      wildcat_cs_submit(&wvr->cs);
+      wildcat_drops.draw_ns += os_time_get_nano() - t0;
+   }
 }
 
 static void
@@ -1274,7 +1345,16 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 
    wvr->fallback_flush(pipe, fence, flags);
    if (flags & PIPE_FLUSH_END_OF_FRAME) {
-      wildcat_cs_swap(&wvr->cs);
+      if (wildcat_drops.last_frame_end)
+         wildcat_drops.outside_ns +=
+            os_time_get_nano() - wildcat_drops.last_frame_end;
+      wildcat_drops.frames++;
+      {
+         int64_t t0 = os_time_get_nano();
+
+         wildcat_cs_swap(&wvr->cs);
+         wildcat_drops.swap_ns += os_time_get_nano() - t0;
+      }
       /*
        * Ask for double buffering here, and only here.
        *
@@ -1291,8 +1371,14 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
        */
       wildcat_cs_set_double_buffer(&wvr->cs,
                                    wildcat_vbuf_fb_is_scanout(wvr));
+      wildcat_drops.last_frame_end = os_time_get_nano();
    } else {
-      wildcat_cs_finish(&wvr->cs);
+      {
+         int64_t t0 = os_time_get_nano();
+
+         wildcat_cs_finish(&wvr->cs);
+         wildcat_drops.finish_ns += os_time_get_nano() - t0;
+      }
    }
 }
 
@@ -1327,6 +1413,7 @@ wildcat_vbuf_install(struct pipe_context *context)
 
       if (!drop_report_registered) {
          drop_report_registered = true;
+         wildcat_drops.wall_ns_start = os_time_get_nano();
          atexit(wildcat_report_drops);
       }
    }
