@@ -51,6 +51,10 @@ struct wildcat_cs {
     * drm_wildcat_get_info.  Not a constant: it is the size of the kernel's
     * DMA bounce buffer and it has already changed once. */
    uint32_t max_texture_bytes;
+   /* Per-client double buffering (ABI 1.14). */
+   bool double_buffer_supported;
+   bool double_buffered;
+   bool warned_double_buffer;
    bool tex_live;
    /* Geometry of the LIVE kernel allocation, kept independently of
     * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
@@ -151,6 +155,9 @@ int wildcat_cs_finish(struct wildcat_cs *cs);
 /* DRM_WILDCAT_SUBMIT_SWAP plus DRM_WILDCAT_WAIT_RENDER: present the completed
  * draw image and select the next hidden draw image.  Returns 0 on success. */
 int wildcat_cs_swap(struct wildcat_cs *cs);
+
+/* Per-client double buffering; best effort, see wildcat_cs.c. */
+int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
 
 /* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits, `xrgb`
  * is canonical XRGB8888, and `depth` is UNORM32.  Color-only falls back to
