@@ -301,6 +301,28 @@ loader_open_render_node_platform_devices(const char * const drivers[],
    return result;
 }
 
+/*
+ * Whether this device renders on its primary node and exposes no render node,
+ * which makes "no render node" not mean "display-only" for it.
+ *
+ * Wildcat is such a device on purpose: its command submission ioctl is DRM
+ * master only, so the kernel leaves DRIVER_RENDER off and there is no render
+ * node to find.  A client therefore renders on the same master primary fd it
+ * used for its modeset.
+ */
+bool
+loader_device_renders_on_primary_node(int fd)
+{
+   drmVersionPtr version = drmGetVersion(fd);
+   bool ret;
+
+   if (!version)
+      return false;
+   ret = version->name && !strcmp(version->name, "wildcat");
+   drmFreeVersion(version);
+   return ret;
+}
+
 bool
 loader_is_device_render_capable(int fd)
 {
