@@ -81,6 +81,12 @@ struct wildcat_cs {
 
    /* Work has been submitted whose fragments have not been drained yet. */
    bool render_pending;
+
+   /* SWAP split into its two ioctls; see wildcat_cs_swap. */
+   int64_t swap_ioctl_t0;
+   int64_t swap_submit_ns;
+   int64_t swap_wait_ns;
+   unsigned swap_count;
 };
 
 /*
