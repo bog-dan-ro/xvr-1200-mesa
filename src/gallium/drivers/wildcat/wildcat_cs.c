@@ -94,6 +94,12 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
+   /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
+    * texture at address 0 and answers a second ALLOC with -EBUSY, so the
+    * resident set above has to collapse to a single slot there. */
+   cs->tex_pool_bytes = info->tex_pool_bytes;
+   cs->multi_texture_supported =
+      info->abi_major == 1 && info->abi_minor >= 15 && info->tex_pool_bytes;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -106,15 +112,10 @@ wildcat_cs_pot(uint32_t v)
    return v && v <= 2048u && !(v & (v - 1u));
 }
 
-int
-wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
-                       const void *rgba8, uint32_t min_filter,
-                       uint32_t mag_filter, uint32_t wrap_s, uint32_t wrap_t)
+bool
+wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
+                          uint32_t height)
 {
-   struct drm_wildcat_texture req;
-
-   if (!cs->texture_supported || !rgba8)
-      return -1;
    /*
     * The sampler's configuration register carries only log2 of each extent
     * (findings p3_texcoord_routing_registers_94_113 section 11), so a
@@ -122,7 +123,7 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * path at all -- refuse rather than sample garbage.
     */
    if (!wildcat_cs_pot(width) || !wildcat_cs_pot(height))
-      return -1;
+      return false;
    /*
     * The kernel's TEX_UPLOAD bounce holds a 0x100-byte header, the texels and
     * a 0x200-byte tail (wc_tex_transfer), so anything past what it advertises
@@ -131,10 +132,20 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * texture-size cap must NOT be clamped for this -- FBO colour attachments
     * are never uploaded to the sampler and legitimately exceed it.
     */
-   if ((uint64_t)width * height * 4u > cs->max_texture_bytes)
-      return -1;
+   return (uint64_t)width * height * 4u <= cs->max_texture_bytes;
+}
 
-   wildcat_cs_free_texture(cs);
+int
+wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+                     uint32_t *out_address)
+{
+   struct drm_wildcat_texture req;
+
+   if (!cs->texture_supported ||
+       !wildcat_cs_tex_uploadable(cs, width, height)) {
+      errno = EINVAL;
+      return -1;
+   }
 
    memset(&req, 0, sizeof(req));
    req.size = sizeof(req);
@@ -144,18 +155,62 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    req.height = height;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
-   cs->tex_live = true;
-   cs->tex_width = width;
-   cs->tex_height = height;
-   cs->tex_address = req.address;
-   cs->texture.address = req.address;
+   *out_address = req.address;
+   return 0;
+}
 
+int
+wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address, uint32_t width,
+                      uint32_t height, const void *rgba8)
+{
+   struct drm_wildcat_texture req;
+
+   if (!rgba8) {
+      errno = EINVAL;
+      return -1;
+   }
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = width;
+   req.height = height;
+   req.address = address;
    req.data = (uintptr_t)rgba8;
    req.data_size = (uint64_t)width * height * 4u;
-   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
-      return -1;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
+}
 
+/*
+ * The kernel validates TEX_FREE like every other texture op -- power-of-two
+ * extents included -- so the request must echo the allocation's real geometry.
+ * A zeroed request is -EINVAL and the blocks stay allocated for the life of the
+ * file, which on a full pool means every later TEX_ALLOC is -ENOSPC.
+ */
+void
+wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t address, uint32_t width,
+                    uint32_t height)
+{
+   struct drm_wildcat_texture req;
+
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.op = DRM_WILDCAT_TEX_FREE;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = width;
+   req.height = height;
+   req.address = address;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
+      mesa_logw("wildcat: TEX_FREE %#x %ux%u failed: %s\n", address, width,
+                height, strerror(errno));
+}
+
+void
+wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t address, uint32_t width,
+                        uint32_t height, uint32_t min_filter,
+                        uint32_t mag_filter, uint32_t wrap_s, uint32_t wrap_t)
+{
+   cs->texture.address = address;
    cs->texture.width = width;
    cs->texture.height = height;
    cs->texture.enabled = 1;
@@ -171,7 +226,6 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * shader will therefore render modulated until the shader is inspected.
     */
    cs->texture.env_mode = WC3C_TEXENV_MODULATE;
-   return 0;
 }
 
 void
@@ -181,30 +235,6 @@ wildcat_cs_disable_texture(struct wildcat_cs *cs)
    cs->texture.width = 0;
    cs->texture.height = 0;
    cs->texture.address = 0;
-}
-
-/*
- * The kernel validates TEX_FREE like every other texture op -- power-of-two
- * extents included -- so the request must echo the live allocation's real
- * geometry.  A zeroed request is -EINVAL, the device's single slot stays
- * live, and every later TEX_ALLOC in this process is -EBUSY.
- */
-void
-wildcat_cs_free_texture(struct wildcat_cs *cs)
-{
-   struct drm_wildcat_texture req;
-
-   if (!cs->tex_live)
-      return;
-   memset(&req, 0, sizeof(req));
-   req.size = sizeof(req);
-   req.op = DRM_WILDCAT_TEX_FREE;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
-   req.width = cs->tex_width;
-   req.height = cs->tex_height;
-   req.address = cs->tex_address;
-   drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req);
-   cs->tex_live = false;
 }
 
 bool
@@ -243,10 +273,16 @@ wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
    cs->poly_offset.units = units;
 }
 
+/*
+ * Texture allocations are deliberately NOT released here: the resident set is
+ * owned by wildcat_vbuf.c, which frees it in its own teardown, and the kernel
+ * releases everything a closing file still holds in any case (wildcat_postclose
+ * -> wc_tex_release_file), which is what covers a client that exits without
+ * tearing its GL context down -- ioquake3 does exactly that.
+ */
 void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
-   wildcat_cs_free_texture(cs);
    if (cs->bo_map) {
       munmap(cs->bo_map, cs->bo_map_size);
       cs->bo_map = NULL;

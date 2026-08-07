@@ -38,8 +38,13 @@ struct wildcat_cs {
    /*
     * Texture unit 0.  `texture.enabled` drives the whole textured path: the
     * ST vertex layout, the sampler bind block and the shared geometry/vertex
-    * mode bits.  `tex_live` tracks the kernel-side DRM_WILDCAT_TEX_ALLOC so a
-    * re-upload can free it first -- the kernel keeps exactly one at a time.
+    * mode bits.
+    *
+    * Which texture-memory allocation the sampler points at is
+    * `texture.address`, and since ABI 1.15 several allocations can be live at
+    * once, so this layer no longer owns "the" texture.  The resident set and
+    * its eviction policy live in wildcat_vbuf.c, which is the layer that knows
+    * a pipe_resource from a texel.
     */
    struct wc3c_texture_state texture;
    /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
@@ -55,13 +60,10 @@ struct wildcat_cs {
    bool double_buffer_supported;
    bool double_buffered;
    bool warned_double_buffer;
-   bool tex_live;
-   /* Geometry of the LIVE kernel allocation, kept independently of
-    * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
-    * echo the live allocation's real extents and address or the kernel's
-    * validation rejects it and the single slot is stuck -EBUSY. */
-   uint32_t tex_width, tex_height;
-   uint32_t tex_address;
+   /* Bytes of texture memory the kernel will hand out (ABI 1.15); 0 means the
+    * kernel is older and only one texture can be live, at address 0. */
+   uint64_t tex_pool_bytes;
+   bool multi_texture_supported;
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -101,18 +103,37 @@ int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                      const struct wc3c_fragment_state *fragment);
 
 /*
- * Upload one 2D RGBA8 level to texture unit 0 and make it the active texture.
- * `rgba8` is width*height tightly packed R,G,B,A bytes.  Both extents must be
- * powers of two: the sampler's configuration register carries only log2 of
- * each, so a non-power-of-two texture cannot be described to it at all.
- * Returns 0 on success.
+ * Texture memory (ABI 1.15).  Three thin wrappers over DRM_WILDCAT_TEXTURE and
+ * one sampler bind, so the resident set and its eviction policy can live in the
+ * Gallium-aware layer above.
+ *
+ * Both extents must be powers of two: the sampler's configuration register
+ * carries only log2 of each, so a non-power-of-two texture cannot be described
+ * to it at all.  `wildcat_cs_tex_alloc` returns 0 and fills `*out_address` on
+ * success; ENOSPC (which the caller must distinguish, so errno is left set)
+ * means the pool is full and something has to be freed.
  */
-int wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width,
-                           uint32_t height, const void *rgba8,
-                           uint32_t min_filter, uint32_t mag_filter,
-                           uint32_t wrap_s, uint32_t wrap_t);
+int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+                         uint32_t *out_address);
+int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address,
+                          uint32_t width, uint32_t height, const void *rgba8);
+void wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t address,
+                         uint32_t width, uint32_t height);
 
-/* Turn texturing off for subsequent draws (keeps the allocation). */
+/* Largest texture this path can carry, in texels each way, given the kernel's
+ * upload bounce.  Refusing up front is what lets the caller warn and draw
+ * untextured instead of discovering it one failed ioctl later. */
+bool wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
+                               uint32_t height);
+
+/* Point texture unit 0 at an allocation `wildcat_cs_tex_alloc` returned and
+ * apply the GL sampler state for the next draws. */
+void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t address,
+                             uint32_t width, uint32_t height,
+                             uint32_t min_filter, uint32_t mag_filter,
+                             uint32_t wrap_s, uint32_t wrap_t);
+
+/* Turn texturing off for subsequent draws (keeps every allocation). */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);
 
 /* Store the GL polygon-offset state; emitted by the next begin. */
@@ -127,9 +148,6 @@ void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
 int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, void *dst,
                         uint32_t stride);
-
-/* Release the kernel's single texture slot, if this stream owns one. */
-void wildcat_cs_free_texture(struct wildcat_cs *cs);
 
 /* True when the next draw will use the ST vertex layout. */
 bool wildcat_cs_textured(const struct wildcat_cs *cs);
