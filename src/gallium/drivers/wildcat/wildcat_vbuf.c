@@ -854,20 +854,36 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    wvr->fallback_clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
                        scissor_state, color, depth, stencil);
 
+   /* Falling back to the software clear alone is silent and looks exactly
+    * like a permission or hardware failure from outside; say which gate
+    * rejected it. */
+#define WILDCAT_CLEAR_SKIP(reason)                                            \
+   do {                                                                       \
+      if (wildcat_trace_enabled())                                            \
+         mesa_logw("wildcat: typed CLEAR skipped (%s); buffers 0x%x\n",       \
+                   (reason), buffers);                                        \
+      return;                                                                 \
+   } while (0)
+
    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
-       (buffers & ~(PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
-       scissor_state || !softpipe_check_render_cond(wvr->softpipe))
-      return;
+       (buffers & ~(PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)))
+      WILDCAT_CLEAR_SKIP("not a plain colour and/or depth clear");
+   if (scissor_state)
+      WILDCAT_CLEAR_SKIP("scissored");
+   if (!softpipe_check_render_cond(wvr->softpipe))
+      WILDCAT_CLEAR_SKIP("render condition");
    if ((buffers & PIPE_CLEAR_COLOR0) &&
        (color_clear_mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
-      return;
+      WILDCAT_CLEAR_SKIP("partial colour mask");
+   if ((buffers & PIPE_CLEAR_DEPTH) && !wvr->cs.depth_supported)
+      WILDCAT_CLEAR_SKIP("kernel has no depth feature");
    if ((buffers & PIPE_CLEAR_DEPTH) &&
-       (!wvr->cs.depth_supported ||
-        !wvr->softpipe->framebuffer.zsbuf.texture))
-      return;
+       !wvr->softpipe->framebuffer.zsbuf.texture)
+      WILDCAT_CLEAR_SKIP("depth requested but the framebuffer has no zsbuf");
    if (!wildcat_vbuf_target(wvr, &target_width, &target_height, &fb_width,
                             &fb_height))
-      return;
+      WILDCAT_CLEAR_SKIP("no usable render target");
+#undef WILDCAT_CLEAR_SKIP
 
    if (buffers & PIPE_CLEAR_COLOR0) {
       /* Canonical XRGB8888, which is what the CLEAR op takes. */
