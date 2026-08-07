@@ -47,6 +47,10 @@ struct wildcat_cs {
    bool polygon_offset_supported;
    bool readback_supported;
    bool scissor_supported;
+   /* Largest TEX_UPLOAD texel payload the kernel will take, from
+    * drm_wildcat_get_info.  Not a constant: it is the size of the kernel's
+    * DMA bounce buffer and it has already changed once. */
+   uint32_t max_texture_bytes;
    bool tex_live;
    /* Geometry of the LIVE kernel allocation, kept independently of
     * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
@@ -81,7 +85,8 @@ struct wildcat_cs {
  */
 bool wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height);
 
-void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features);
+void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
+                     const struct drm_wildcat_get_info *info);
 void wildcat_cs_fini(struct wildcat_cs *cs);
 
 /* Reset the stream and emit the shared state block for a `width`x`height`
