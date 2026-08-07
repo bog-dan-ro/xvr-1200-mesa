@@ -350,6 +350,21 @@ wildcat_vbuf_set_primitive(struct vbuf_render *vbr, enum mesa_prim prim)
  * module's window coordinates refer to.  Returns false when the batch must not
  * be emitted.
  */
+/*
+ * Is the bound GL framebuffer exactly the scanout?  Cheap and side-effect
+ * free, unlike wildcat_vbuf_target(), which warns and counts drops.
+ */
+static bool
+wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   unsigned sw, sh;
+
+   if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
+      return false;
+   return fb->width == sw && fb->height == sh;
+}
+
 static bool
 wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
                     unsigned *target_width, unsigned *target_height,
@@ -1258,10 +1273,27 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                 wvr->cs.render_pending ? "pending" : "already drained");
 
    wvr->fallback_flush(pipe, fence, flags);
-   if (flags & PIPE_FLUSH_END_OF_FRAME)
+   if (flags & PIPE_FLUSH_END_OF_FRAME) {
       wildcat_cs_swap(&wvr->cs);
-   else
+      /*
+       * Ask for double buffering here, and only here.
+       *
+       * Only a client that reaches END_OF_FRAME is swapping, and a client
+       * that never swaps must NOT be double-buffered -- it would render
+       * into the hidden image forever and show nothing.  Requesting it
+       * after the swap rather than before also matters: enabling makes the
+       * next DRAW target the hidden image, so doing it first would make
+       * this frame's swap present an IMAGE1 that was never drawn.
+       *
+       * Only when the framebuffer IS the scanout: that is the
+       * fullscreen-exclusive case the kernel can alternate images for.
+       * The call is idempotent, so this costs an ioctl once, not per frame.
+       */
+      wildcat_cs_set_double_buffer(&wvr->cs,
+                                   wildcat_vbuf_fb_is_scanout(wvr));
+   } else {
       wildcat_cs_finish(&wvr->cs);
+   }
 }
 
 static void
