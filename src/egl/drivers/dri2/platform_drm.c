@@ -604,6 +604,16 @@ get_fd_render_gpu_drm(struct gbm_dri_device *gbm_dri, int fd_display_gpu)
    if (loader_is_device_render_capable(fd_display_gpu))
       return fd_display_gpu;
 
+   /*
+    * A device that renders on its primary node has no render node to find, so
+    * the inference above does not hold for it.  Returning the display fd is
+    * also what happens in practice either way: the screen this display goes on
+    * to use is gbm_dri->screen, which gbm_create_device() already built on
+    * fd_display_gpu.
+    */
+   if (loader_device_renders_on_primary_node(fd_display_gpu))
+      return fd_display_gpu;
+
    /* Display-only device, so return a compatible render-only device. */
    return dri_query_compatible_render_only_device_fd(fd_display_gpu);
 }
