@@ -84,6 +84,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
       (features & DRM_WILDCAT_FEATURE_TEXTURE) &&
       (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
+   cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -202,6 +203,27 @@ bool
 wildcat_cs_textured(const struct wildcat_cs *cs)
 {
    return cs->texture.enabled != 0;
+}
+
+int
+wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+                    uint32_t width, uint32_t height, void *dst,
+                    uint32_t stride)
+{
+   struct drm_wildcat_readback req;
+
+   if (!cs->readback_supported || !dst || !width || !height)
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.x = x;
+   req.y = y;
+   req.width = width;
+   req.height = height;
+   req.stride = stride;
+   req.data = (uintptr_t)dst;
+   req.data_size = (uint64_t)stride * height;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_READBACK, &req) ? -1 : 0;
 }
 
 void

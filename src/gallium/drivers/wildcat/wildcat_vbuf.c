@@ -79,6 +79,7 @@ struct wildcat_vbuf_render {
    struct softpipe_context *softpipe;
    bool have_texcoord;
    bool warned_unsupported_tex;
+   bool warned_readback;
    /* Texcoord scale onto the uploaded power-of-two image; 1.0 when the
     * texture is already POT and normalized. */
    float tex_s_scale;
@@ -94,6 +95,15 @@ struct wildcat_vbuf_render {
     * software path stays available for a future per-draw fallback. */
    struct draw_stage *fallback_stage;
 
+   /* True when the last emitted draw flipped y; the readback has to undo
+    * exactly what the draw did. */
+   bool last_flip_y;
+
+   void *(*fallback_texture_map)(struct pipe_context *pipe,
+                                 struct pipe_resource *resource,
+                                 unsigned level, unsigned usage,
+                                 const struct pipe_box *box,
+                                 struct pipe_transfer **out_transfer);
    void (*fallback_flush)(struct pipe_context *pipe,
                           struct pipe_fence_handle **fence, unsigned flags);
    void (*fallback_clear)(struct pipe_context *pipe, unsigned buffers,
@@ -777,6 +787,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
     * the top of the display; see the file comment. */
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
+   wvr->last_flip_y = flip_y;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
 
@@ -949,6 +960,121 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
  * PIPE_FLUSH_END_OF_FRAME, which uses the kernel's ordered zero-copy SWAP
  * instead.  Draining per draw call would make every draw a glFinish.
  */
+/*
+ * glReadPixels.  st takes the direct fallback on this driver (softpipe
+ * reports no blit-based transfer mode), so it simply maps the renderbuffer's
+ * own resource -- which the hardware never writes, since the backend replaces
+ * softpipe's rasterize stage.  Left alone, glReadPixels returns whatever the
+ * software path last put there, which for a hardware-rendered frame is the
+ * clear colour.
+ *
+ * Filling that resource from the render target on a read map is the fix, and
+ * it is exact only when the GL framebuffer IS the scanout: the kernel binds
+ * the whole scanout as the target and the backend renders GL's NDC across all
+ * of it, so a smaller framebuffer is drawn scaled and cannot be recovered
+ * pixel-for-pixel.  That case is left to the software copy rather than
+ * answered approximately.
+ */
+static void
+wildcat_readback_into_map(struct wildcat_vbuf_render *wvr,
+                          struct pipe_resource *resource, unsigned level,
+                          const struct pipe_box *box,
+                          struct pipe_transfer *transfer, void *ptr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   unsigned scanout_width, scanout_height;
+   uint8_t *rows = ptr;
+   uint32_t *line;
+   unsigned i;
+   bool bgra;
+
+   if (!wvr->cs.readback_supported || level || !box || !transfer || !ptr)
+      return;
+   if (!fb->nr_cbufs || fb->cbufs[0].texture != resource)
+      return;
+   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
+      return;
+   if (fb->width != scanout_width || fb->height != scanout_height) {
+      if (!wvr->warned_readback) {
+         wvr->warned_readback = true;
+         mesa_logw("wildcat: not reading back a %ux%u framebuffer; the "
+                   "hardware target is the %ux%u scanout, so the mapping is "
+                   "not pixel-exact -- glReadPixels returns software "
+                   "content\n", fb->width, fb->height,
+                   scanout_width, scanout_height);
+      }
+      return;
+   }
+   if (box->x + box->width > scanout_width ||
+       box->y + box->height > scanout_height)
+      return;
+
+   /* The ioctl speaks canonical XRGB8888 words; the resource wants its own
+    * channel bytes.  Anything not covered here keeps the software content
+    * rather than being filled with a guess. */
+   bgra = resource->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          resource->format == PIPE_FORMAT_B8G8R8X8_UNORM;
+   if (!bgra && resource->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+       resource->format != PIPE_FORMAT_R8G8B8X8_UNORM) {
+      if (!wvr->warned_readback) {
+         wvr->warned_readback = true;
+         mesa_logw("wildcat: no readback for colour-buffer format %u\n",
+                   resource->format);
+      }
+      return;
+   }
+
+   line = malloc((size_t)box->width * 4);
+   if (!line)
+      return;
+   for (i = 0; i < box->height; i++) {
+      /* The kernel counts rows from the top of the scanout; whether the
+       * resource's row 0 is that same row depends on the orientation the
+       * draw used, so undo exactly that. */
+      unsigned src_y = wvr->last_flip_y ? box->y + i
+                                        : scanout_height - 1 - (box->y + i);
+      uint8_t *dst = rows + (size_t)i * transfer->stride;
+      unsigned x;
+
+      if (wildcat_cs_readback(&wvr->cs, box->x, src_y, box->width, 1,
+                              line, box->width * 4)) {
+         free(line);
+         return;
+      }
+      for (x = 0; x < box->width; x++) {
+         uint32_t p = line[x];
+         uint8_t r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
+
+         dst[x * 4 + 0] = bgra ? b : r;
+         dst[x * 4 + 1] = g;
+         dst[x * 4 + 2] = bgra ? r : b;
+         dst[x * 4 + 3] = 0xff;
+      }
+   }
+   free(line);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: read back %ux%u at %u,%u (format %u, %s)\n",
+                box->width, box->height, box->x, box->y, resource->format,
+                wvr->last_flip_y ? "same-row" : "y-mirrored");
+}
+
+static void *
+wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
+                    unsigned level, unsigned usage, const struct pipe_box *box,
+                    struct pipe_transfer **out_transfer)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   void *ptr;
+
+   if (!wvr)
+      return NULL;
+   ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
+                                   out_transfer);
+   if (ptr && (usage & PIPE_MAP_READ))
+      wildcat_readback_into_map(wvr, resource, level, box, *out_transfer, ptr);
+   return ptr;
+}
+
 static void
 wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
               unsigned flags)
@@ -1052,6 +1178,8 @@ wildcat_vbuf_install(struct pipe_context *context)
    draw_set_rasterize_stage(softpipe->draw, stage);
    draw_set_render(softpipe->draw, &wvr->base);
 
+   wvr->fallback_texture_map = context->texture_map;
+   context->texture_map = wildcat_texture_map;
    wvr->fallback_flush = context->flush;
    context->flush = wildcat_flush;
    wvr->fallback_clear = context->clear;
