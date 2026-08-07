@@ -56,6 +56,11 @@ loader_open_render_node_platform_devices(const char * const drivers[],
 bool
 loader_is_device_render_capable(int fd);
 
+/* True for a device that renders on its primary node and exposes no render
+ * node, so that the absence of one must not be read as "display-only". */
+bool
+loader_device_renders_on_primary_node(int fd);
+
 char *
 loader_get_render_node(dev_t device);
 
