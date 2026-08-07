@@ -92,6 +92,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
+   cs->double_buffer_supported =
+      info->abi_major == 1 && info->abi_minor >= 14;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -530,6 +532,48 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    if (ret)
       mesa_logw("wildcat: WAIT|RENDER failed: %s\n", strerror(errno));
    return ret;
+}
+
+/*
+ * Ask the kernel for double buffering, for this client only.
+ *
+ * Single-buffered, a fullscreen GL client renders into the live scanout and
+ * you watch each frame assemble itself -- unusable, not merely torn.  The
+ * kernel owns the choice because the 2D path and the FBO probes need it OFF
+ * (they address IMAGE0 directly), so it is a per-client request with
+ * release-on-close rather than a global mode.
+ *
+ * Best effort: -EOPNOTSUPP simply means this kernel or this target cannot do
+ * it, and single-buffered rendering is still correct, just uglier.
+ */
+int
+wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
+{
+   struct drm_wildcat_submit submit = {0};
+   int ret;
+
+   if (!cs->double_buffer_supported || cs->double_buffered == enable)
+      return 0;
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
+   submit.flags = enable ? DRM_WILDCAT_DOUBLE_BUFFER_ENABLE : 0;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      /* Say it once: a kernel that cannot do this is not an error, and a
+       * per-frame warning would bury everything else. */
+      if (!cs->warned_double_buffer) {
+         cs->warned_double_buffer = true;
+         mesa_logw("wildcat: double buffering unavailable (%s); rendering "
+                   "single-buffered\n", strerror(errno));
+      }
+      cs->double_buffer_supported = false;
+      return ret;
+   }
+   cs->double_buffered = enable;
+   return 0;
 }
 
 int
