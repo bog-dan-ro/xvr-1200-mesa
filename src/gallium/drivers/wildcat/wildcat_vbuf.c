@@ -46,6 +46,7 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "draw/draw_context.h"
 #include "draw/draw_pipe.h"
@@ -126,7 +127,50 @@ struct wildcat_vbuf_render {
    bool warned_framebuffer;
    bool warned_depth;
    bool warned_fragment;
+
 };
+
+/*
+ * Drop accounting.
+ *
+ * Every "unsupported" warning in this file fires ONCE, so the log reads the
+ * same whether one draw was lost or ten thousand were.  That is not a
+ * cosmetic nit -- it is the difference between a correct frame and a frame
+ * with things missing from it, and it hid exactly that during the ioquake3
+ * bring-up.
+ *
+ * File-static and reported from atexit(), not per-context and reported from
+ * destroy: wildcat_vbuf_destroy() is not reached on a normal client exit
+ * (ioquake3 quits without tearing its GL context down), so a report there
+ * never printed.
+ */
+static struct {
+   unsigned drops_prim;
+   unsigned drops_framebuffer;
+   unsigned drops_depth;
+   unsigned drops_fragment;
+   unsigned drops_scissor;
+   unsigned untextured_draws;
+   unsigned untextured_oversize;
+   unsigned draws_submitted;
+} wildcat_drops;
+
+static void wildcat_report_drops(void)
+{
+   if (!wildcat_drops.drops_prim && !wildcat_drops.drops_framebuffer &&
+       !wildcat_drops.drops_depth && !wildcat_drops.drops_fragment &&
+       !wildcat_drops.drops_scissor && !wildcat_drops.untextured_draws &&
+       !wildcat_drops.untextured_oversize)
+      return;
+   mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
+             "depth=%u fragment=%u scissor=%u; drawn-untextured: "
+             "format=%u OVERSIZE=%u\n",
+             wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
+             wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
+             wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
+             wildcat_drops.untextured_draws,
+             wildcat_drops.untextured_oversize);
+}
 
 static inline struct wildcat_vbuf_render *
 wildcat_vbuf_render(struct vbuf_render *vbr)
@@ -315,6 +359,7 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
    unsigned scanout_width, scanout_height;
 
    if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height)) {
+      wildcat_drops.drops_framebuffer++;
       if (!wvr->warned_framebuffer) {
          wvr->warned_framebuffer = true;
          mesa_logw("wildcat: no CRTC is scanning out, so there is no render "
@@ -466,9 +511,11 @@ static bool
 wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
                                   const char *reason)
 {
+   wildcat_drops.drops_fragment++;
    if (!wvr->warned_fragment) {
       wvr->warned_fragment = true;
-      mesa_logw("wildcat: dropping a native batch: %s\n", reason);
+      mesa_logw("wildcat: dropping a native batch: %s (further drops are "
+                "counted, not logged)\n", reason);
    }
    return false;
 }
@@ -515,6 +562,7 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
    maxy = MIN2(sc->maxy, fb_height);
    if (minx >= maxx || miny >= maxy) {
       /* GL says an empty scissor discards everything. */
+      wildcat_drops.drops_scissor++;
       return false;
    }
 
@@ -535,8 +583,10 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
       x1 = target_width;
    if (y1 > target_height)
       y1 = target_height;
-   if (x0 >= x1 || y0 >= y1)
+   if (x0 >= x1 || y0 >= y1) {
+      wildcat_drops.drops_scissor++;
       return false;
+   }
    x1--;
    y1--;
 
@@ -593,6 +643,7 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    }
 
    if (state->depth_test && !wvr->cs.depth_supported) {
+      wildcat_drops.drops_depth++;
       if (!wvr->warned_depth) {
          wvr->warned_depth = true;
          mesa_logw("wildcat: kernel has no native depth feature; dropping "
@@ -619,9 +670,16 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
          "independent multiple-render-target blending is not exposed");
 
    rt = &blend->rt[0];
-   if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
-      return wildcat_vbuf_fragment_unsupported(wvr,
-         "partial RGB color masks are not exposed");
+   if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB) {
+      char why[80];
+
+      snprintf(why, sizeof(why),
+               "partial RGB color mask 0x%x (R=%d G=%d B=%d A=%d)",
+               rt->colormask, !!(rt->colormask & PIPE_MASK_R),
+               !!(rt->colormask & PIPE_MASK_G), !!(rt->colormask & PIPE_MASK_B),
+               !!(rt->colormask & PIPE_MASK_A));
+      return wildcat_vbuf_fragment_unsupported(wvr, why);
+   }
 
    state->blend = rt->blend_enable;
    if (state->blend) {
@@ -729,9 +787,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    if ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_RECT) ||
        (res->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
         res->format != PIPE_FORMAT_R8G8B8X8_UNORM && !bgra)) {
+      wildcat_drops.untextured_draws++;
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: sampler view target %u format %u unsupported, "
-                   "drawing untextured\n", res->target, res->format);
+                   "drawing untextured (further ones are counted, not "
+                   "logged)\n", res->target, res->format);
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
@@ -802,9 +862,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    if (!rgba ||
        wildcat_cs_set_texture(&wvr->cs, pot_w, pot_h, rgba,
                               min_filter, mag_filter, wrap_s, wrap_t)) {
+      wildcat_drops.untextured_oversize++;
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
-                   "%ux%u; at most 1 MiB of texels), drawing untextured\n",
+                   "%ux%u; at most 1 MiB of texels), drawing untextured "
+                   "(further ones are counted, not logged)\n",
                    res->width0, res->height0, pot_w, pot_h);
          wvr->warned_unsupported_tex = true;
       }
@@ -850,6 +912,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * cs.texture.enabled after the vertices were already packed. */
 
    if (wvr->prim != MESA_PRIM_TRIANGLES) {
+      wildcat_drops.drops_prim++;
       if (!wvr->warned_unsupported_prim) {
          wvr->warned_unsupported_prim = true;
          mesa_logw("wildcat: dropping a %s batch; only triangle lists are "
@@ -921,6 +984,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       }
       if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
          return;
+      wildcat_drops.draws_submitted++;
       emitted += chunk;
    }
 
@@ -1224,6 +1288,15 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    if (wildcat_native_mode() == WILDCAT_NATIVE_OFF)
       return;
+
+   {
+      static bool drop_report_registered;
+
+      if (!drop_report_registered) {
+         drop_report_registered = true;
+         atexit(wildcat_report_drops);
+      }
+   }
 
    screen = wildcat_screen_from_pipe(context->screen);
    if (screen->drm_fd < 0) {
