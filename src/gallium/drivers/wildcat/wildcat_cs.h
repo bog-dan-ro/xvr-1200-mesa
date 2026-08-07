@@ -45,6 +45,7 @@ struct wildcat_cs {
    /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
    struct wc3c_polygon_offset_state poly_offset;
    bool polygon_offset_supported;
+   bool readback_supported;
    bool tex_live;
    /* Geometry of the LIVE kernel allocation, kept independently of
     * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
@@ -107,6 +108,15 @@ void wildcat_cs_disable_texture(struct wildcat_cs *cs);
 /* Store the GL polygon-offset state; emitted by the next begin. */
 void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
                                    float factor, float units);
+
+/*
+ * Copy a rectangle of the render target into `dst` as canonical XRGB8888,
+ * `stride` bytes per row, rows top-first.  Returns 0 on success.  The caller
+ * must have drained its own rendering first (wildcat_cs_finish).
+ */
+int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+                        uint32_t width, uint32_t height, void *dst,
+                        uint32_t stride);
 
 /* Release the kernel's single texture slot, if this stream owns one. */
 void wildcat_cs_free_texture(struct wildcat_cs *cs);
