@@ -57,6 +57,10 @@
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
 #include "softpipe/sp_state.h"
+/* softpipe_resource(): its `timestamp` field is the write counter the resident
+ * texture cache keys on.  Softpipe bumps it in transfer_unmap for every
+ * PIPE_MAP_WRITE and uses it for the same purpose -- expiring its tile caches. */
+#include "softpipe/sp_texture.h"
 #include "util/blend.h"
 #include "util/log.h"
 #include "util/u_debug.h"
@@ -75,6 +79,61 @@
  * well inside WILDCAT_CS_MAX_WORDS and the kernel's 64-entry budget. */
 #define WILDCAT_MAX_BATCH_INDICES (6 * WC3C_MAX_PRIM_TRI_VERTICES)
 
+/*
+ * Resident textures (ABI 1.15).
+ *
+ * The single kernel texture slot meant essentially every draw re-uploaded:
+ * ioquake3 managed 70.7 uploads for 92 draws per frame, 267 MiB over 71 frames,
+ * and the CPU half of that -- mapping the image, padding it to a power of two
+ * and swizzling BGRA -- cost as much again as the ioctl
+ * (findings/phase7_dri/ioq3_perf_breakdown_2026-08-07.md).  Keeping the working
+ * set resident removes both halves, because a hit does no work at all beyond
+ * pointing the sampler at an address it already holds.
+ *
+ * The slot count has to cover the whole working set, not the per-frame count.
+ * At 256 slots an OpenArena map measured 87% hits and 113 evictions, and those
+ * evictions cannot have come from the pool -- the entire run uploaded 15 MB
+ * against a 64 MB pool -- so they were all slot-table pressure, i.e. the map
+ * uses more than 256 distinct textures.  1024 covers it; the pool is then the
+ * binding constraint again, which is the right one to be bound by, and
+ * ENOSPC-driven eviction handles it.
+ *
+ * Kept equal to the kernel's WC_TEX_MAX_ALLOCS so neither side is the silent
+ * limit.
+ */
+#define WILDCAT_TEX_CACHE_SLOTS 1024
+
+struct wildcat_tex_entry {
+   /*
+    * A real reference, for the same reason the single-slot cache held one: the
+    * pointer is the identity, so without a reference a freed-and-recycled
+    * pipe_resource would false-hit and keep the previous image.  Holding one
+    * pins the softpipe copy, but a slot only exists while it holds texture
+    * memory, so what is pinned is bounded by the pool rather than by anything
+    * the app can grow.
+    */
+   struct pipe_resource *res;
+   /*
+    * softpipe_resource::timestamp when these texels were uploaded.  Softpipe
+    * bumps it in transfer_unmap for any PIPE_MAP_WRITE (sp_texture.c:414) and
+    * uses it for exactly this purpose itself -- expiring its tile caches
+    * (sp_state_derived.c:320).  u_default_texture_subdata goes through
+    * transfer_map/unmap, so glTexImage2D and glTexSubImage2D both bump it.
+    *
+    * Without this a resident texture whose CONTENTS were respecified would keep
+    * the stale image forever.  That was a known limitation of the single-slot
+    * cache; with residency it would be a visible bug, because the very thing a
+    * cinematic does is re-specify one texture every frame.
+    */
+   unsigned generation;
+   uint32_t address;
+   uint32_t width, height;	/* padded POT extents == the allocation */
+   /* Texcoord scale onto the padded image, recovered on a hit so the scale
+    * follows the texture rather than the last upload. */
+   float s_scale, t_scale;
+   uint64_t last_use;		/* LRU clock stamp */
+};
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
@@ -86,10 +145,9 @@ struct wildcat_vbuf_render {
     * texture is already POT and normalized. */
    float tex_s_scale;
    float tex_t_scale;
-   /* Last resource uploaded to unit 0, to avoid re-uploading every draw.
-    * A real reference: without one the pointer can dangle and a recycled
-    * allocation would false-hit the compare, keeping the previous image. */
-   struct pipe_resource *uploaded_tex;
+   /* The resident set.  See struct wildcat_tex_entry. */
+   struct wildcat_tex_entry tex_cache[WILDCAT_TEX_CACHE_SLOTS];
+   uint64_t tex_clock;
    struct wildcat_screen *screen;
    struct wildcat_cs cs;
 
@@ -156,6 +214,9 @@ static struct {
    unsigned draws_submitted;
    unsigned frames;
    unsigned tex_uploads;
+   unsigned tex_hits;		/* resident, unchanged: no work at all */
+   unsigned tex_evictions;
+   unsigned tex_resident_failures;
    uint64_t tex_upload_bytes;
    int64_t tex_upload_ns;	/* the ioctl alone */
    int64_t tex_sync_ns;	/* the whole path: map, POT pad, swizzle, ioctl */
@@ -215,6 +276,19 @@ static void wildcat_report_drops(void)
                 wildcat_drops.tex_sync_ns / 1e9,
                 wall ? 100.0 * wildcat_drops.tex_sync_ns / wall : 0.0,
                 wildcat_drops.tex_upload_ns / 1e9);
+      {
+         /* A hit is the whole point: it does no map, no swizzle and no ioctl.
+          * Evictions being non-zero while the hit rate is high means the pool
+          * is the binding constraint, not the slot count. */
+         unsigned looks = wildcat_drops.tex_hits + wildcat_drops.tex_uploads;
+
+         mesa_logw("wildcat: texture residency: %u hits, %u uploads (%.0f%% "
+                   "hit), %u evictions, %u not-resident\n",
+                   wildcat_drops.tex_hits, wildcat_drops.tex_uploads,
+                   looks ? 100.0 * wildcat_drops.tex_hits / looks : 0.0,
+                   wildcat_drops.tex_evictions,
+                   wildcat_drops.tex_resident_failures);
+      }
    }
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
@@ -781,6 +855,150 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/* ---- the resident texture set -------------------------------------------- */
+
+/*
+ * How many slots to actually use, so the residency win can be measured against
+ * the code that produces it rather than against a different build.
+ * WILDCAT_TEX_SLOTS=1 reproduces the pre-1.15 single-slot behaviour (every bind
+ * of a different texture re-uploads), which is the A/B baseline.
+ */
+static unsigned
+wildcat_tex_slots(void)
+{
+   static int cached = -1;
+
+   if (cached < 0) {
+      int n = debug_get_num_option("WILDCAT_TEX_SLOTS",
+                                   WILDCAT_TEX_CACHE_SLOTS);
+
+      cached = CLAMP(n, 1, (int)WILDCAT_TEX_CACHE_SLOTS);
+   }
+   return (unsigned)cached;
+}
+
+static struct wildcat_tex_entry *
+wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
+                      const struct pipe_resource *res)
+{
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++)
+      if (wvr->tex_cache[i].res == res)
+         return &wvr->tex_cache[i];
+   return NULL;
+}
+
+static void
+wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
+                      struct wildcat_tex_entry *e)
+{
+   wildcat_cs_tex_free(&wvr->cs, e->address, e->width, e->height);
+   pipe_resource_reference(&e->res, NULL);
+   memset(e, 0, sizeof(*e));
+}
+
+/* Free the least recently used slot.  Returns false when there is nothing to
+ * free, which is the caller's signal to stop retrying. */
+static bool
+wildcat_vbuf_tex_evict(struct wildcat_vbuf_render *wvr)
+{
+   struct wildcat_tex_entry *victim = NULL;
+
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
+      struct wildcat_tex_entry *e = &wvr->tex_cache[i];
+
+      if (e->res && (!victim || e->last_use < victim->last_use))
+         victim = e;
+   }
+   if (!victim)
+      return false;
+   wildcat_vbuf_tex_drop(wvr, victim);
+   wildcat_drops.tex_evictions++;
+   return true;
+}
+
+static void
+wildcat_vbuf_tex_release_all(struct wildcat_vbuf_render *wvr)
+{
+   for (unsigned i = 0; i < WILDCAT_TEX_CACHE_SLOTS; i++)
+      if (wvr->tex_cache[i].res)
+         wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
+}
+
+/*
+ * Make `res` resident at `pot_w`x`pot_h` and upload `rgba`.
+ *
+ * Reuses the allocation when the resource is already resident: a pipe_resource's
+ * extents are immutable, so a generation mismatch always means "same geometry,
+ * new texels" and the blocks can be written in place.  That is the cinematic
+ * case, and it costs no allocator traffic at all.
+ *
+ * Returns the entry, or NULL when the texture could not be made resident (the
+ * caller then draws untextured).
+ */
+static struct wildcat_tex_entry *
+wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
+                        struct pipe_resource *res, unsigned generation,
+                        unsigned pot_w, unsigned pot_h, const void *rgba,
+                        float s_scale, float t_scale)
+{
+   struct wildcat_tex_entry *e = wildcat_vbuf_tex_find(wvr, res);
+   uint32_t address;
+
+   if (e) {
+      if (wildcat_cs_tex_upload(&wvr->cs, e->address, e->width, e->height,
+                                rgba)) {
+         wildcat_vbuf_tex_drop(wvr, e);
+         return NULL;
+      }
+      e->generation = generation;
+      e->s_scale = s_scale;
+      e->t_scale = t_scale;
+      e->last_use = ++wvr->tex_clock;
+      return e;
+   }
+
+   /* A free slot, or the LRU one.  On a pre-1.15 kernel there is exactly one
+    * texture-memory allocation available, so the first ALLOC after the table
+    * fills fails and the eviction loop below collapses the cache to one entry --
+    * the old behaviour, without a separate code path for it. */
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++)
+      if (!wvr->tex_cache[i].res) {
+         e = &wvr->tex_cache[i];
+         break;
+      }
+   if (!e) {
+      if (!wildcat_vbuf_tex_evict(wvr))
+         return NULL;
+      e = wildcat_vbuf_tex_find(wvr, NULL);
+      assert(e);
+   }
+
+   /* The pool can be full even with slots free; give the allocator room by
+    * evicting until it takes, or until there is nothing left to evict. */
+   while (wildcat_cs_tex_alloc(&wvr->cs, pot_w, pot_h, &address)) {
+      if (errno != ENOSPC || !wildcat_vbuf_tex_evict(wvr))
+         return NULL;
+      /* Evicting may have taken the slot this entry pointed at. */
+      e = wildcat_vbuf_tex_find(wvr, NULL);
+      if (!e)
+         return NULL;
+   }
+   if (wildcat_cs_tex_upload(&wvr->cs, address, pot_w, pot_h, rgba)) {
+      wildcat_cs_tex_free(&wvr->cs, address, pot_w, pot_h);
+      return NULL;
+   }
+
+   pipe_resource_reference(&e->res, res);
+   e->generation = generation;
+   e->address = address;
+   e->width = pot_w;
+   e->height = pot_h;
+   e->s_scale = s_scale;
+   e->t_scale = t_scale;
+   e->last_use = ++wvr->tex_clock;
+   return e;
+}
+
 /*
  * Publish the bound fragment sampler view to texture unit 0.
  *
@@ -793,14 +1011,15 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
  *    mipmap min-filter codes are not exposed.
  *  - Power-of-two extents.  The sampler's configuration register carries only
  *    log2 of each extent, so a NPOT texture cannot be described to it at all
- *    (findings p3_texcoord_routing_registers_94_113 section 11).  AVP's 640x480
- *    FMV texture is therefore NOT supportable on this path as it stands.
+ *    (findings p3_texcoord_routing_registers_94_113 section 11).  A NPOT image
+ *    is uploaded into the next power of two with its edges replicated, and the
+ *    texcoords are scaled to match.
  *  - 8-bit RGBA or BGRA, which covers what the GL state tracker produces for
  *    GL_RGBA/GL_UNSIGNED_BYTE.
  *
- * Re-upload is keyed on the resource pointer, so a texture whose CONTENTS are
- * respecified without rebinding will keep the stale image.  That is a known
- * limitation of this bring-up, not a hardware constraint.
+ * Since ABI 1.15 the uploaded texture stays resident, keyed on the resource
+ * pointer AND on softpipe's own write timestamp, so re-binding it costs nothing
+ * and respecifying its texels re-uploads it.
  */
 static void
 wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
@@ -810,9 +1029,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    const struct pipe_sampler_state *samp = NULL;
    struct pipe_resource *res;
    struct pipe_transfer *xfer = NULL;
+   struct wildcat_tex_entry *entry;
    uint32_t wrap_s, wrap_t, min_filter, mag_filter;
    uint8_t *rgba, *src;
-   unsigned x, y, pot_w, pot_h;
+   unsigned x, y, pot_w, pot_h, generation;
+   float s_scale, t_scale;
    bool bgra;
 
    /*
@@ -844,7 +1065,6 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
 
    if (!view || !view->texture || !wvr->cs.texture_supported) {
       wildcat_cs_disable_texture(&wvr->cs);
-      pipe_resource_reference(&wvr->uploaded_tex, NULL);
       return;
    }
 
@@ -869,7 +1089,6 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
-      pipe_resource_reference(&wvr->uploaded_tex, NULL);
       return;
    }
 
@@ -880,30 +1099,6 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    mag_filter = (samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
 
-   if (wvr->uploaded_tex == res) {
-      /* Same image, still resident.  The live allocation geometry must be
-       * restored -- a disable transition zeroes it, and a configuration
-       * word built from zeros declares a 1x1 texture (the proven silent
-       * trap: every fragment samples texel (0,0)). */
-      wvr->cs.texture.width = wvr->cs.tex_width;
-      wvr->cs.texture.height = wvr->cs.tex_height;
-      wvr->cs.texture.address = wvr->cs.tex_address;
-      wvr->cs.texture.min_filter = min_filter;
-      wvr->cs.texture.mag_filter = mag_filter;
-      wvr->cs.texture.wrap_s = wrap_s;
-      wvr->cs.texture.wrap_t = wrap_t;
-      wvr->cs.texture.enabled = 1;
-      return;
-   }
-
-   src = (uint8_t *)pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ,
-                                     0, 0, res->width0, res->height0, &xfer);
-   if (!src) {
-      wildcat_cs_disable_texture(&wvr->cs);
-      pipe_resource_reference(&wvr->uploaded_tex, NULL);
-      return;
-   }
-
    /*
     * The sampler's configuration register carries only log2 of each extent,
     * so a non-power-of-two image cannot be described to it.  Upload it into
@@ -913,6 +1108,48 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
     */
    pot_w = util_next_power_of_two(res->width0);
    pot_h = util_next_power_of_two(res->height0);
+   generation = softpipe_resource(res)->timestamp;
+
+   entry = wildcat_vbuf_tex_find(wvr, res);
+   if (entry && entry->generation == generation) {
+      /*
+       * Resident and unchanged: no map, no swizzle, no ioctl.  The allocation
+       * geometry has to be re-published because a disable transition zeroes it,
+       * and a configuration word built from zeros declares a 1x1 texture -- the
+       * proven silent trap where every fragment samples texel (0,0).
+       */
+      entry->last_use = ++wvr->tex_clock;
+      wildcat_cs_bind_texture(&wvr->cs, entry->address, entry->width,
+                              entry->height, min_filter, mag_filter, wrap_s,
+                              wrap_t);
+      wvr->tex_s_scale = entry->s_scale;
+      wvr->tex_t_scale = entry->t_scale;
+      wildcat_drops.tex_hits++;
+      return;
+   }
+
+   /* Refuse before doing the CPU work, not after: an oversize texture cannot
+    * become resident whatever we pad and swizzle. */
+   if (!wildcat_cs_tex_uploadable(&wvr->cs, pot_w, pot_h)) {
+      wildcat_drops.untextured_oversize++;
+      if (!wvr->warned_unsupported_tex) {
+         mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
+                   "%ux%u; at most %u bytes of texels), drawing untextured "
+                   "(further ones are counted, not logged)\n",
+                   res->width0, res->height0, pot_w, pot_h,
+                   wvr->cs.max_texture_bytes);
+         wvr->warned_unsupported_tex = true;
+      }
+      wildcat_cs_disable_texture(&wvr->cs);
+      return;
+   }
+
+   src = (uint8_t *)pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ,
+                                     0, 0, res->width0, res->height0, &xfer);
+   if (!src) {
+      wildcat_cs_disable_texture(&wvr->cs);
+      return;
+   }
 
    rgba = malloc((size_t)pot_w * pot_h * 4u);
    if (rgba) {
@@ -933,36 +1170,37 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    }
    pipe_texture_unmap(&sp->pipe, xfer);
 
+   /* A RECT texture's coordinates are in texels, a 2D texture's are normalized
+    * over its own extent; both must end up normalized over the padded image. */
+   s_scale = res->target == PIPE_TEXTURE_RECT ?
+      1.0f / (float)pot_w : (float)res->width0 / (float)pot_w;
+   t_scale = res->target == PIPE_TEXTURE_RECT ?
+      1.0f / (float)pot_h : (float)res->height0 / (float)pot_h;
+
    wildcat_drops.tex_uploads++;
    wildcat_drops.tex_upload_bytes += (uint64_t)pot_w * pot_h * 4u;
    int64_t upload_t0 = os_time_get_nano();
-   int upload_rc = rgba ?
-      wildcat_cs_set_texture(&wvr->cs, pot_w, pot_h, rgba,
-                             min_filter, mag_filter, wrap_s, wrap_t) : -1;
+   entry = rgba ? wildcat_vbuf_tex_upload(wvr, res, generation, pot_w, pot_h,
+                                          rgba, s_scale, t_scale) : NULL;
    wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
-   if (upload_rc) {
-      wildcat_drops.untextured_oversize++;
+   free(rgba);
+
+   if (!entry) {
+      wildcat_drops.tex_resident_failures++;
       if (!wvr->warned_unsupported_tex) {
-         mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
-                   "%ux%u; at most %u bytes of texels), drawing untextured "
-                   "(further ones are counted, not logged)\n",
-                   res->width0, res->height0, pot_w, pot_h,
-                   wvr->cs.max_texture_bytes);
+         mesa_logw("wildcat: could not make a %ux%u texture resident (padded to "
+                   "%ux%u): %s -- drawing untextured (further ones are "
+                   "counted, not logged)\n", res->width0, res->height0,
+                   pot_w, pot_h, rgba ? strerror(errno) : "out of memory");
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
-      pipe_resource_reference(&wvr->uploaded_tex, NULL);
-   } else {
-      /* A RECT texture's coordinates are in texels, a 2D texture's are
-       * normalized over its own extent; both must end up normalized over
-       * the padded image. */
-      wvr->tex_s_scale = res->target == PIPE_TEXTURE_RECT ?
-         1.0f / (float)pot_w : (float)res->width0 / (float)pot_w;
-      wvr->tex_t_scale = res->target == PIPE_TEXTURE_RECT ?
-         1.0f / (float)pot_h : (float)res->height0 / (float)pot_h;
-      pipe_resource_reference(&wvr->uploaded_tex, res);
+      return;
    }
-   free(rgba);
+   wildcat_cs_bind_texture(&wvr->cs, entry->address, entry->width, entry->height,
+                           min_filter, mag_filter, wrap_s, wrap_t);
+   wvr->tex_s_scale = s_scale;
+   wvr->tex_t_scale = t_scale;
 }
 
 static void
@@ -1391,7 +1629,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
-   pipe_resource_reference(&wvr->uploaded_tex, NULL);
+   wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
    FREE(wvr);
