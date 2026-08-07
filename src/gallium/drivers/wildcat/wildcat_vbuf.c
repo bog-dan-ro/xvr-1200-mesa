@@ -227,6 +227,10 @@ static struct {
    int64_t outside_ns;
    int64_t last_frame_end;
    int64_t wall_ns_start;
+   /* SWAP split into its two ioctls, copied out of the cs at report time. */
+   unsigned swap_count;
+   int64_t swap_submit_ns;
+   int64_t swap_wait_ns;
 } wildcat_drops;
 
 static void wildcat_report_drops(void)
@@ -289,6 +293,16 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_evictions,
                    wildcat_drops.tex_resident_failures);
       }
+      if (wildcat_drops.swap_count)
+         mesa_logw("wildcat: SWAP split over %u swaps: SUBMIT_SWAP %.1f s "
+                   "(%.1f ms each), WAIT|RENDER %.1f s (%.1f ms each)\n",
+                   wildcat_drops.swap_count,
+                   wildcat_drops.swap_submit_ns / 1e9,
+                   wildcat_drops.swap_submit_ns / 1e6 /
+                   wildcat_drops.swap_count,
+                   wildcat_drops.swap_wait_ns / 1e9,
+                   wildcat_drops.swap_wait_ns / 1e6 /
+                   wildcat_drops.swap_count);
    }
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
@@ -1592,6 +1606,11 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 
          wildcat_cs_swap(&wvr->cs);
          wildcat_drops.swap_ns += os_time_get_nano() - t0;
+         /* The cs owns the split because it owns the two ioctls; the report
+          * lives here, so mirror it rather than reach across at atexit time. */
+         wildcat_drops.swap_count = wvr->cs.swap_count;
+         wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
+         wildcat_drops.swap_wait_ns = wvr->cs.swap_wait_ns;
       }
       /*
        * Ask for double buffering here, and only here.

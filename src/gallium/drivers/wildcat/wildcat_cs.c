@@ -14,6 +14,7 @@
 #include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_math.h"
+#include "util/os_time.h"
 
 #include "wildcat_cs.h"
 
@@ -623,7 +624,13 @@ wildcat_cs_swap(struct wildcat_cs *cs)
 
    submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_SWAP;
+   /* Split, because the kernel's own accounting for these two ioctls came to
+    * 0.3 s against the 6.4 s measured here -- so which of the two the client
+    * actually sits in is the question, and it cannot be answered from inside
+    * either handler. */
+   cs->swap_ioctl_t0 = os_time_get_nano();
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   cs->swap_submit_ns += os_time_get_nano() - cs->swap_ioctl_t0;
    if (ret) {
       mesa_logw("wildcat: SUBMIT/SWAP failed: %s\n", strerror(errno));
       return ret;
@@ -631,7 +638,10 @@ wildcat_cs_swap(struct wildcat_cs *cs)
    cs->last_render_seq = submit.out_sequence;
    cs->render_pending = false;
 
+   cs->swap_ioctl_t0 = os_time_get_nano();
    ret = wildcat_cs_wait(cs, submit.out_sequence, true);
+   cs->swap_wait_ns += os_time_get_nano() - cs->swap_ioctl_t0;
+   cs->swap_count++;
    if (ret)
       mesa_logw("wildcat: WAIT|RENDER after SWAP failed: %s\n",
                 strerror(errno));
