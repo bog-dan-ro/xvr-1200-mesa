@@ -74,10 +74,16 @@ wildcat_cs_submit_disabled(void)
 }
 
 void
-wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
+wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
+                const struct drm_wildcat_get_info *info)
 {
+   uint64_t features = info->features;
+
    memset(cs, 0, sizeof(*cs));
    cs->drm_fd = drm_fd;
+   /* Zero from a pre-1.13 kernel, whose bounce was 1 MiB. */
+   cs->max_texture_bytes = info->max_texture_bytes ?
+      info->max_texture_bytes : (1u << 20) - 0x300u;
    cs->depth_supported = features & DRM_WILDCAT_FEATURE_DEPTH;
    cs->blend_supported = features & DRM_WILDCAT_FEATURE_BLEND;
    cs->texture_supported =
@@ -116,15 +122,14 @@ wildcat_cs_set_texture(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (!wildcat_cs_pot(width) || !wildcat_cs_pot(height))
       return -1;
    /*
-    * The kernel's TEX_UPLOAD bounce is one 1 MiB buffer holding a 0x100-byte
-    * header, the texels and a 0x200-byte tail (wc_tex_transfer), so a level
-    * whose texels alone reach 1 MiB (512x512 RGBA8) is -E2BIG there.  Refuse
-    * up front: the caller warns and draws untextured instead of discovering
-    * it one failed ioctl later.  The global texture-size cap must NOT be
-    * clamped for this -- FBO colour attachments are never uploaded to the
-    * sampler and legitimately exceed it.
+    * The kernel's TEX_UPLOAD bounce holds a 0x100-byte header, the texels and
+    * a 0x200-byte tail (wc_tex_transfer), so anything past what it advertises
+    * is -E2BIG there.  Refuse up front: the caller warns and draws untextured
+    * instead of discovering it one failed ioctl later.  The global
+    * texture-size cap must NOT be clamped for this -- FBO colour attachments
+    * are never uploaded to the sampler and legitimately exceed it.
     */
-   if ((uint64_t)width * height * 4u > (1u << 20) - 0x300u)
+   if ((uint64_t)width * height * 4u > cs->max_texture_bytes)
       return -1;
 
    wildcat_cs_free_texture(cs);

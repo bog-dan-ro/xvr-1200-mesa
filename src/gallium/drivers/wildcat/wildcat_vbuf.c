@@ -865,9 +865,10 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       wildcat_drops.untextured_oversize++;
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
-                   "%ux%u; at most 1 MiB of texels), drawing untextured "
+                   "%ux%u; at most %u bytes of texels), drawing untextured "
                    "(further ones are counted, not logged)\n",
-                   res->width0, res->height0, pot_w, pot_h);
+                   res->width0, res->height0, pot_w, pot_h,
+                   wvr->cs.max_texture_bytes);
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
@@ -1325,7 +1326,7 @@ wildcat_vbuf_install(struct pipe_context *context)
     * (0,0) -- the exact failure mode the configuration-word bug had. */
    wvr->tex_s_scale = 1.0f;
    wvr->tex_t_scale = 1.0f;
-   wildcat_cs_init(&wvr->cs, screen->drm_fd, screen->drm_info.features);
+   wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
    wvr->base.max_vertex_buffer_bytes =
