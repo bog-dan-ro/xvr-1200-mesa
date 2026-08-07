@@ -447,6 +447,26 @@ static const struct dri2_format_mapping dri2_format_table[] = {
         PIPE_FORMAT_X8B8G8R8_UNORM, 1, },
       { DRM_FORMAT_BGR888,        __DRI_IMAGE_FORMAT_BGR888,
         PIPE_FORMAT_R8G8B8_UNORM, 1, },
+      /*
+       * The byte-reversed siblings of the four 8888 entries above.  A
+       * big-endian X server's native depth-24 visual is one of these: pixels
+       * sit in memory as X,R,G,B, which is array PIPE_FORMAT_X8R8G8B8_UNORM
+       * and fourcc BGRX8888, and loader_pipe_format_to_fourcc() already maps
+       * the pair that way.  Without these rows dri2_get_mapping_by_format()
+       * finds nothing and every DRI3 colour buffer allocation fails.
+       *
+       * Both columns name the *array* format deliberately: unlike the packed
+       * PIPE_FORMAT_xxxx8888 aliases used above, an array format denotes the
+       * same byte order on either endianness, which is what a fourcc means.
+       */
+      { DRM_FORMAT_BGRX8888,      PIPE_FORMAT_X8R8G8B8_UNORM,
+        PIPE_FORMAT_X8R8G8B8_UNORM, 1, },
+      { DRM_FORMAT_BGRA8888,      PIPE_FORMAT_A8R8G8B8_UNORM,
+        PIPE_FORMAT_A8R8G8B8_UNORM, 1, },
+      { DRM_FORMAT_RGBX8888,      PIPE_FORMAT_X8B8G8R8_UNORM,
+        PIPE_FORMAT_X8B8G8R8_UNORM, 1, },
+      { DRM_FORMAT_RGBA8888,      PIPE_FORMAT_A8B8G8R8_UNORM,
+        PIPE_FORMAT_A8B8G8R8_UNORM, 1, },
       { DRM_FORMAT_ARGB1555,      __DRI_IMAGE_FORMAT_ARGB1555,
         PIPE_FORMAT_B5G5R5A1_UNORM, 1, },
       { DRM_FORMAT_ABGR1555,      __DRI_IMAGE_FORMAT_ABGR1555,
