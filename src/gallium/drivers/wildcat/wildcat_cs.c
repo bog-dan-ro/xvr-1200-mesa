@@ -85,6 +85,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd, uint64_t features)
       (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
+   cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;

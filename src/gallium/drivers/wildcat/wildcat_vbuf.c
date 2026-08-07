@@ -473,6 +473,89 @@ wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
    return false;
 }
 
+/*
+ * GL_SCISSOR_TEST -> the hardware's bank-0x63 scissor register pair.
+ *
+ * The rectangle has to make the same journey the vertices make.  We keep the
+ * hardware viewport in its full-surface form and normalize window coordinates
+ * onto the whole target (see the file comment), so a scissor rectangle given in
+ * framebuffer coordinates has to be scaled by target/framebuffer and, when the
+ * framebuffer is a window, flipped -- device y is bottom-origin, which is what
+ * the vendor's positive viewport y scale and raw glimViewportY prove
+ * (__CGValidateGeometry@000fc48a; findings scissor_call_chain_2026-08-07.md).
+ *
+ * pipe_scissor_state arrives already in framebuffer space with maxx/maxy
+ * exclusive: st_atom_scissor.c:89-93 does the GL-to-framebuffer flip itself,
+ * under exactly the condition that makes viewports[0].scale[1] negative.  So
+ * `flip_y` here is the same flag the vertex packer uses, and applying it twice
+ * -- or not at all -- is the way to get this subtly wrong.
+ *
+ * Returns false for an empty rectangle, which must drop the draw rather than
+ * arm an inverted region.
+ */
+static bool
+wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
+                     struct wc3c_fragment_state *state,
+                     unsigned target_width, unsigned target_height,
+                     unsigned fb_width, unsigned fb_height, bool flip_y)
+{
+   const struct pipe_rasterizer_state *rast = wvr->softpipe->rasterizer;
+   const struct pipe_scissor_state *sc;
+   unsigned minx, miny, maxx, maxy;
+   unsigned x0, y0, x1, y1;
+
+   state->scissor = 0;
+   if (!rast || !rast->scissor || !fb_width || !fb_height)
+      return true;
+
+   sc = &wvr->softpipe->scissors[0];
+   minx = MIN2(sc->minx, fb_width);
+   maxx = MIN2(sc->maxx, fb_width);
+   miny = MIN2(sc->miny, fb_height);
+   maxy = MIN2(sc->maxy, fb_height);
+   if (minx >= maxx || miny >= maxy) {
+      /* GL says an empty scissor discards everything. */
+      return false;
+   }
+
+   /* Framebuffer rows -> bottom-origin device rows. */
+   if (flip_y) {
+      unsigned t = fb_height - maxy;
+
+      maxy = fb_height - miny;
+      miny = t;
+   }
+
+   /* Scale onto the target, then convert to inclusive corners. */
+   x0 = minx * target_width / fb_width;
+   y0 = miny * target_height / fb_height;
+   x1 = maxx * target_width / fb_width;
+   y1 = maxy * target_height / fb_height;
+   if (x1 > target_width)
+      x1 = target_width;
+   if (y1 > target_height)
+      y1 = target_height;
+   if (x0 >= x1 || y0 >= y1)
+      return false;
+   x1--;
+   y1--;
+
+   if (!wvr->cs.scissor_supported) {
+      /* A full-target rectangle needs no hardware help; anything smaller
+       * would render outside where GL asked, so drop it instead. */
+      if (x0 == 0 && y0 == 0 && x1 == target_width - 1 &&
+          y1 == target_height - 1)
+         return true;
+      return wildcat_vbuf_fragment_unsupported(wvr,
+         "the kernel has no ABI 1.12 scissor feature");
+   }
+
+   state->scissor = 1;
+   state->scissor_min = (y0 << 16) | (x0 & 0xffff);
+   state->scissor_max = (y1 << 16) | (x1 & 0xffff);
+   return true;
+}
+
 static bool
 wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                             struct wc3c_fragment_state *state)
@@ -790,6 +873,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    wvr->last_flip_y = flip_y;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
+   if (!wildcat_vbuf_scissor(wvr, &fragment, target_width, target_height,
+                             fb_width, fb_height, flip_y))
+      return;
 
    /* st passes glPolygonOffset through 1:1 (offset_units = OffsetUnits,
     * offset_scale = OffsetFactor, offset_tri = OffsetFill); the emitter owns
@@ -913,8 +999,6 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
        (buffers & ~(PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)))
       WILDCAT_CLEAR_SKIP("not a plain colour and/or depth clear");
-   if (scissor_state)
-      WILDCAT_CLEAR_SKIP("scissored");
    if (!softpipe_check_render_cond(wvr->softpipe))
       WILDCAT_CLEAR_SKIP("render condition");
    if ((buffers & PIPE_CLEAR_COLOR0) &&
@@ -928,6 +1012,23 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if (!wildcat_vbuf_target(wvr, &target_width, &target_height, &fb_width,
                             &fb_height))
       WILDCAT_CLEAR_SKIP("no usable render target");
+   /*
+    * The typed CLEAR always covers the whole target, so a scissor is only
+    * harmless when it covers the whole framebuffer -- which under option A is
+    * the whole target.  That is the case ioquake3 actually produces: it leaves
+    * GL_SCISSOR_TEST on for the entire frame and sets the scissor to the
+    * viewport, so a fullscreen view scissors to everything.
+    *
+    * A genuine sub-rectangle clear stays software-only.  The vendor does it
+    * through a different mechanism entirely -- a kernel clear request carrying
+    * the rectangle (__TCClearFlush@0013b427 -> ICDClear@00010dd4), not the
+    * bank-0x63 register pair that scissors draws -- and that path is not
+    * decompiled, so it is deliberately not implemented here.
+    */
+   if (scissor_state &&
+       (scissor_state->minx > 0 || scissor_state->miny > 0 ||
+        scissor_state->maxx < fb_width || scissor_state->maxy < fb_height))
+      WILDCAT_CLEAR_SKIP("scissored to a sub-rectangle");
 #undef WILDCAT_CLEAR_SKIP
 
    if (buffers & PIPE_CLEAR_COLOR0) {

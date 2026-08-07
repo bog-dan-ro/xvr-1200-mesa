@@ -46,6 +46,7 @@ struct wildcat_cs {
    struct wc3c_polygon_offset_state poly_offset;
    bool polygon_offset_supported;
    bool readback_supported;
+   bool scissor_supported;
    bool tex_live;
    /* Geometry of the LIVE kernel allocation, kept independently of
     * `texture` (which wildcat_cs_disable_texture clears): TEX_FREE must
