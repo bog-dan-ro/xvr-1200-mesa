@@ -79,6 +79,10 @@ struct wildcat_vbuf_render {
    struct softpipe_context *softpipe;
    bool have_texcoord;
    bool warned_unsupported_tex;
+   /* Texcoord scale onto the uploaded power-of-two image; 1.0 when the
+    * texture is already POT and normalized. */
+   float tex_s_scale;
+   float tex_t_scale;
    /* Last resource uploaded to unit 0, to avoid re-uploading every draw.
     * A real reference: without one the pointer can dangle and a recycled
     * allocation would false-hit the compare, keeping the previous image. */
@@ -369,9 +373,12 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
 
    if (st) {
       /* Attribute order in the draw module's vertex is position, colour,
-       * texcoord; the hardware wants s,t first. */
-      out[0] = wvr->have_texcoord ? v[8] : 0.0f;
-      out[1] = wvr->have_texcoord ? v[9] : 0.0f;
+       * texcoord; the hardware wants s,t first.  The scale maps GL's
+       * coordinate space onto the power-of-two texture actually uploaded:
+       * w/pot_w for a normalized 2D texture, 1/pot_w for a RECT one, whose
+       * coordinates arrive in texels (see wildcat_vbuf_sync_texture). */
+      out[0] = wvr->have_texcoord ? v[8] * wvr->tex_s_scale : 0.0f;
+      out[1] = wvr->have_texcoord ? v[9] * wvr->tex_t_scale : 0.0f;
    }
    out += colour;
 
@@ -580,7 +587,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    struct pipe_transfer *xfer = NULL;
    uint32_t wrap_s, wrap_t, min_filter, mag_filter;
    uint8_t *rgba, *src;
-   unsigned x, y;
+   unsigned x, y, pot_w, pot_h;
    bool bgra;
 
    /*
@@ -619,7 +626,14 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    res = view->texture;
    bgra = res->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
           res->format == PIPE_FORMAT_B8G8R8X8_UNORM;
-   if (res->target != PIPE_TEXTURE_2D ||
+   /*
+    * PIPE_TEXTURE_RECT matters because it is what glDrawPixels lands on:
+    * st stages the image in a texture of st->internal_target, which is RECT
+    * whenever the screen reports npot_textures = false (st_context.c), and
+    * its coordinates then arrive in texels rather than normalized.  Both
+    * differences are absorbed by the POT padding and texcoord scale below.
+    */
+   if ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_RECT) ||
        (res->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
         res->format != PIPE_FORMAT_R8G8B8X8_UNORM && !bgra)) {
       if (!wvr->warned_unsupported_tex) {
@@ -663,34 +677,54 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       return;
    }
 
-   rgba = malloc((size_t)res->width0 * res->height0 * 4u);
-   if (rgba) {
-      for (y = 0; y < res->height0; y++) {
-         const uint8_t *row = src + (size_t)y * xfer->stride;
-         uint8_t *dst = rgba + (size_t)y * res->width0 * 4u;
+   /*
+    * The sampler's configuration register carries only log2 of each extent,
+    * so a non-power-of-two image cannot be described to it.  Upload it into
+    * the next power of two instead and scale the texcoords to match: the
+    * image occupies the top-left corner, and the padding is edge-replicated
+    * so a LINEAR tap exactly on the last texel does not blend in gaps.
+    */
+   pot_w = util_next_power_of_two(res->width0);
+   pot_h = util_next_power_of_two(res->height0);
 
-         for (x = 0; x < res->width0; x++) {
-            dst[x * 4 + 0] = bgra ? row[x * 4 + 2] : row[x * 4 + 0];
-            dst[x * 4 + 1] = row[x * 4 + 1];
-            dst[x * 4 + 2] = bgra ? row[x * 4 + 0] : row[x * 4 + 2];
-            dst[x * 4 + 3] = row[x * 4 + 3];
+   rgba = malloc((size_t)pot_w * pot_h * 4u);
+   if (rgba) {
+      for (y = 0; y < pot_h; y++) {
+         unsigned src_y = MIN2(y, res->height0 - 1);
+         const uint8_t *row = src + (size_t)src_y * xfer->stride;
+         uint8_t *dst = rgba + (size_t)y * pot_w * 4u;
+
+         for (x = 0; x < pot_w; x++) {
+            unsigned sx = MIN2(x, res->width0 - 1);
+
+            dst[x * 4 + 0] = bgra ? row[sx * 4 + 2] : row[sx * 4 + 0];
+            dst[x * 4 + 1] = row[sx * 4 + 1];
+            dst[x * 4 + 2] = bgra ? row[sx * 4 + 0] : row[sx * 4 + 2];
+            dst[x * 4 + 3] = row[sx * 4 + 3];
          }
       }
    }
    pipe_texture_unmap(&sp->pipe, xfer);
 
    if (!rgba ||
-       wildcat_cs_set_texture(&wvr->cs, res->width0, res->height0, rgba,
+       wildcat_cs_set_texture(&wvr->cs, pot_w, pot_h, rgba,
                               min_filter, mag_filter, wrap_s, wrap_t)) {
       if (!wvr->warned_unsupported_tex) {
-         mesa_logw("wildcat: cannot upload a %ux%u texture (power-of-two "
-                   "extents, at most 1 MiB of texels), drawing untextured\n",
-                   res->width0, res->height0);
+         mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
+                   "%ux%u; at most 1 MiB of texels), drawing untextured\n",
+                   res->width0, res->height0, pot_w, pot_h);
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
       pipe_resource_reference(&wvr->uploaded_tex, NULL);
    } else {
+      /* A RECT texture's coordinates are in texels, a 2D texture's are
+       * normalized over its own extent; both must end up normalized over
+       * the padded image. */
+      wvr->tex_s_scale = res->target == PIPE_TEXTURE_RECT ?
+         1.0f / (float)pot_w : (float)res->width0 / (float)pot_w;
+      wvr->tex_t_scale = res->target == PIPE_TEXTURE_RECT ?
+         1.0f / (float)pot_h : (float)res->height0 / (float)pot_h;
       pipe_resource_reference(&wvr->uploaded_tex, res);
    }
    free(rgba);
@@ -986,6 +1020,11 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->softpipe = softpipe;
    wvr->screen = screen;
+   /* Never leave these zero: the packer multiplies every texcoord by them,
+    * so a zeroed scale would silently collapse the whole image to texel
+    * (0,0) -- the exact failure mode the configuration-word bug had. */
+   wvr->tex_s_scale = 1.0f;
+   wvr->tex_t_scale = 1.0f;
    wildcat_cs_init(&wvr->cs, screen->drm_fd, screen->drm_info.features);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
