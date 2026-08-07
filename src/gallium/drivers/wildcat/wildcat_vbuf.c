@@ -367,6 +367,19 @@ wildcat_trace_enabled(void)
    return cached != 0;
 }
 
+/* Which frame to dump per-batch summaries for; -1 (the default) is none.
+ * Bounded to one frame on purpose: a menu frame is ~34 batches, a whole run is
+ * thousands, and the point is to read them. */
+static int
+wildcat_trace_frame(void)
+{
+   static int cached = -2;
+
+   if (cached == -2)
+      cached = debug_get_num_option("WILDCAT_TRACE_FRAME", -1);
+   return cached;
+}
+
 static bool
 wildcat_vbuf_need_pipeline(const struct vbuf_render *vbr,
                            const struct pipe_rasterizer_state *rasterizer,
@@ -1316,6 +1329,45 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                                   &packed[i * stride]);
       }
       wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+      /*
+       * WILDCAT_TRACE_FRAME=N: one line per emitted batch of frame N, in the
+       * packed hardware layout.  A fullscreen background quad is unmistakable
+       * here -- NDC -1..1 both ways, s,t spanning 0..1 -- so this answers "is
+       * it submitted, and with what" without a working screenshot path.
+       */
+      if (wildcat_trace_frame() == (int)wildcat_drops.frames) {
+         float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
+         float smin = 1e30f, smax = -1e30f, tmin = 1e30f, tmax = -1e30f;
+         /* Packed layout: [s,t] then r,g,b[,a] then x,y,z. */
+         const unsigned tex = wildcat_cs_textured(&wvr->cs) ? 2 : 0;
+         const unsigned pos = stride - 3;
+
+         for (unsigned i = 0; i < chunk; i++) {
+            const float *v = &packed[i * stride];
+
+            xmin = MIN2(xmin, v[pos]);     xmax = MAX2(xmax, v[pos]);
+            ymin = MIN2(ymin, v[pos + 1]); ymax = MAX2(ymax, v[pos + 1]);
+            if (tex) {
+               smin = MIN2(smin, v[0]); smax = MAX2(smax, v[0]);
+               tmin = MIN2(tmin, v[1]); tmax = MAX2(tmax, v[1]);
+            }
+         }
+         mesa_logw("wildcat: frame %u batch %u: %u verts x[%.3f %.3f] "
+                   "y[%.3f %.3f] rgb[%.2f %.2f %.2f] a=%.2f tex=%d %ux%u@%#x "
+                   "s[%.3f %.3f] t[%.3f %.3f] blend=%d %d/%d func=%d "
+                   "atest=%d/%d depth=%d/%d/%d\n",
+                   wildcat_drops.frames, wildcat_drops.draws_submitted, chunk,
+                   xmin, xmax, ymin, ymax,
+                   packed[tex], packed[tex + 1], packed[tex + 2],
+                   wvr->cs.rgba_vertices ? packed[tex + 3] : 1.0f,
+                   wvr->cs.texture.enabled, wvr->cs.texture.width,
+                   wvr->cs.texture.height, wvr->cs.texture.address,
+                   smin, smax, tmin, tmax,
+                   fragment.blend, fragment.src_rgb, fragment.dst_rgb,
+                   fragment.blend_func, fragment.alpha_test,
+                   fragment.alpha_func, fragment.depth_test,
+                   fragment.depth_write, fragment.depth_func);
+      }
       if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
          return;
       wildcat_drops.draws_submitted++;
