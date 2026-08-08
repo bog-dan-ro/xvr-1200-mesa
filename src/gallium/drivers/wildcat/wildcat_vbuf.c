@@ -871,7 +871,29 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
          "independent multiple-render-target blending is not exposed");
 
    rt = &blend->rt[0];
-   if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB) {
+   if (!(rt->colormask & PIPE_MASK_RGBA)) {
+      /*
+       * Every channel masked off is not a partial mask -- it is GL's
+       * depth-only draw, and it is exactly what st's clear_with_quad() binds
+       * for a *scissored* glClear(GL_DEPTH_BUFFER_BIT).  ioquake3 leaves
+       * GL_SCISSOR_TEST on for the whole frame (tr_init.c:870) and clears
+       * depth once per view (tr_backend.c:442), so st takes the quad path
+       * (st_cb_clear.c:445-451) and the clear arrives here as a draw.
+       * Refusing it meant the depth buffer was never cleared at all -- 2538
+       * dropped quads in a 55 s menu run -- which is what made the menu's 3D
+       * logo model fail its own LEQUAL test against the 2D background's z.
+       *
+       * No colour write-mask register is in evidence, so express it on the
+       * already-proven blend path instead: ZERO*src + ONE*dst is bit-exact
+       * dst for unorm, so the colour buffer is untouched while the depth test
+       * and depth write run normally.  The application's own blend state is
+       * irrelevant here precisely because no colour is written.
+       */
+      state->blend = 1;
+      state->blend_func = PIPE_BLEND_ADD;
+      state->src_rgb = state->src_alpha = WC3C_BLEND_ZERO;
+      state->dst_rgb = state->dst_alpha = WC3C_BLEND_ONE;
+   } else if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB) {
       char why[80];
 
       snprintf(why, sizeof(why),
@@ -880,26 +902,26 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                !!(rt->colormask & PIPE_MASK_G), !!(rt->colormask & PIPE_MASK_B),
                !!(rt->colormask & PIPE_MASK_A));
       return wildcat_vbuf_fragment_unsupported(wvr, why);
-   }
-
-   state->blend = rt->blend_enable;
-   if (state->blend) {
-      if (rt->rgb_func != rt->alpha_func ||
-          rt->rgb_func > PIPE_BLEND_MAX)
-         return wildcat_vbuf_fragment_unsupported(wvr,
-            "separate RGB/alpha blend equations are not exposed");
-      state->blend_func = rt->rgb_func;
-      if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
-          (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false,
-                                     &state->src_rgb) ||
-           !wildcat_vbuf_blend_factor(rt->rgb_dst_factor, false,
-                                     &state->dst_rgb) ||
-           !wildcat_vbuf_blend_factor(rt->alpha_src_factor, true,
-                                     &state->src_alpha) ||
-           !wildcat_vbuf_blend_factor(rt->alpha_dst_factor, true,
-                                     &state->dst_alpha)))
-         return wildcat_vbuf_fragment_unsupported(wvr,
-            "constant or dual-source blend factors are not exposed");
+   } else {
+      state->blend = rt->blend_enable;
+      if (state->blend) {
+         if (rt->rgb_func != rt->alpha_func ||
+             rt->rgb_func > PIPE_BLEND_MAX)
+            return wildcat_vbuf_fragment_unsupported(wvr,
+               "separate RGB/alpha blend equations are not exposed");
+         state->blend_func = rt->rgb_func;
+         if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
+             (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false,
+                                        &state->src_rgb) ||
+              !wildcat_vbuf_blend_factor(rt->rgb_dst_factor, false,
+                                        &state->dst_rgb) ||
+              !wildcat_vbuf_blend_factor(rt->alpha_src_factor, true,
+                                        &state->src_alpha) ||
+              !wildcat_vbuf_blend_factor(rt->alpha_dst_factor, true,
+                                        &state->dst_alpha)))
+            return wildcat_vbuf_fragment_unsupported(wvr,
+               "constant or dual-source blend factors are not exposed");
+      }
    }
 
    if (state->blend && !wvr->cs.blend_supported)
@@ -1522,6 +1544,15 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
 
    if (!wvr)
       return;
+
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: CLEAR entry buffers %#x depth %.4f scissor %s "
+                "[%u %u %u %u]\n", buffers, depth,
+                scissor_state ? "yes" : "no",
+                scissor_state ? scissor_state->minx : 0,
+                scissor_state ? scissor_state->miny : 0,
+                scissor_state ? scissor_state->maxx : 0,
+                scissor_state ? scissor_state->maxy : 0);
 
    wvr->fallback_clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
                        scissor_state, color, depth, stencil);
