@@ -406,6 +406,21 @@ wildcat_trace_frame(void)
    return cached;
 }
 
+/*
+ * How many consecutive frames WILDCAT_TRACE_FRAME dumps.  One frame cannot
+ * answer "does this batch appear every frame or every other frame?", which is
+ * exactly the question when content lands in only one of two buffers.
+ */
+static int
+wildcat_trace_nframes(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = MAX2(1, (int)debug_get_num_option("WILDCAT_TRACE_NFRAMES", 1));
+   return cached;
+}
+
 static bool
 wildcat_vbuf_need_pipeline(const struct vbuf_render *vbr,
                            const struct pipe_rasterizer_state *rasterizer,
@@ -1441,7 +1456,10 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
        * here -- NDC -1..1 both ways, s,t spanning 0..1 -- so this answers "is
        * it submitted, and with what" without a working screenshot path.
        */
-      if (wildcat_trace_frame() == (int)wildcat_drops.frames) {
+      if (wildcat_trace_frame() >= 0 &&
+          (int)wildcat_drops.frames >= wildcat_trace_frame() &&
+          (int)wildcat_drops.frames <
+             wildcat_trace_frame() + wildcat_trace_nframes()) {
          float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
          float zmin = 1e30f, zmax = -1e30f;
          float smin = 1e30f, smax = -1e30f, tmin = 1e30f, tmax = -1e30f;
