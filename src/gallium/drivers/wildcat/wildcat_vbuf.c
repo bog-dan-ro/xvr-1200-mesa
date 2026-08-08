@@ -367,6 +367,32 @@ wildcat_trace_enabled(void)
    return cached != 0;
 }
 
+/*
+ * WILDCAT_FORCE: bisect a draw's effective state, to find which piece of it is
+ * what makes something invisible.  Comma-free single keywords:
+ *   nodepth  - force depth_test off
+ *   noblend  - force blend off (opaque)
+ *   nowrap   - force GL_CLAMP_TO_EDGE on both axes
+ * Diagnostic only; it deliberately renders the WRONG image.
+ */
+static const char *
+wildcat_force(void)
+{
+   static const char *cached = (const char *)1;
+
+   if (cached == (const char *)1)
+      cached = debug_get_option("WILDCAT_FORCE", NULL);
+   return cached;
+}
+
+static bool
+wildcat_forced(const char *what)
+{
+   const char *f = wildcat_force();
+
+   return f && strstr(f, what);
+}
+
 /* Which frame to dump per-batch summaries for; -1 (the default) is none.
  * Bounded to one frame on purpose: a menu frame is ~34 batches, a whole run is
  * thousands, and the point is to read them. */
@@ -879,6 +905,25 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    if (state->blend && !wvr->cs.blend_supported)
       return wildcat_vbuf_fragment_unsupported(wvr,
          "the kernel has no ABI 1.6 blend feature");
+   /* Diagnostic overrides; see wildcat_force(). */
+   if (wildcat_forced("nodepth"))
+      state->depth_test = state->depth_write = 0;
+   if (wildcat_forced("nodepthwrite"))
+      state->depth_write = 0;
+   if (wildcat_forced("specdepth") && !state->depth_test)
+      state->depth_write = 0;
+   {
+      /* WILDCAT_DEPTH_FUNC=N replaces every compare, to tell "the depths
+       * differ" from "this compare is encoded wrong". */
+      static int forced_func = -2;
+
+      if (forced_func == -2)
+         forced_func = debug_get_num_option("WILDCAT_DEPTH_FUNC", -1);
+      if (forced_func >= 0 && forced_func <= 7 && state->depth_test)
+         state->depth_func = forced_func;
+   }
+   if (wildcat_forced("noblend"))
+      state->blend = 0;
    return true;
 }
 
@@ -962,6 +1007,39 @@ wildcat_vbuf_tex_release_all(struct wildcat_vbuf_render *wvr)
  * Returns the entry, or NULL when the texture could not be made resident (the
  * caller then draws untextured).
  */
+/*
+ * WILDCAT_TEX_DUMP=1: write every uploaded texture out as a PPM.
+ *
+ * "The counters only prove the upload was accepted, not that it was correct" was
+ * a standing gap in the missing-menu-background investigation, and there was no
+ * way to look at a texture at all.  This is that way: the file is the exact
+ * padded RGBA buffer being handed to TEX_UPLOAD, named by upload index, padded
+ * extents and texture-memory address, so a dump can be matched against a batch
+ * in the WILDCAT_TRACE_FRAME output.
+ */
+static void
+wildcat_vbuf_tex_dump(unsigned index, unsigned w, unsigned h, uint32_t address,
+                      const uint8_t *rgba)
+{
+   static int enabled = -1;
+   char path[128];
+   FILE *f;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WILDCAT_TEX_DUMP", false);
+   if (!enabled)
+      return;
+   snprintf(path, sizeof(path), "/tmp/wctex_%03u_%ux%u_%08x.ppm", index, w, h,
+            address);
+   f = fopen(path, "wb");
+   if (!f)
+      return;
+   fprintf(f, "P6\n%u %u\n255\n", w, h);
+   for (unsigned i = 0; i < w * h; i++)
+      fwrite(&rgba[i * 4], 1, 3, f);
+   fclose(f);
+}
+
 static struct wildcat_tex_entry *
 wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         struct pipe_resource *res, unsigned generation,
@@ -977,6 +1055,8 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
          wildcat_vbuf_tex_drop(wvr, e);
          return NULL;
       }
+      wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width, e->height,
+                            e->address, rgba);
       e->generation = generation;
       e->s_scale = s_scale;
       e->t_scale = t_scale;
@@ -1015,6 +1095,8 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
       return NULL;
    }
 
+   wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h, address,
+                         rgba);
    pipe_resource_reference(&e->res, res);
    e->generation = generation;
    e->address = address;
@@ -1121,6 +1203,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
 
    wrap_s = wildcat_vbuf_wrap(samp ? samp->wrap_s : PIPE_TEX_WRAP_REPEAT);
    wrap_t = wildcat_vbuf_wrap(samp ? samp->wrap_t : PIPE_TEX_WRAP_REPEAT);
+   if (wildcat_forced("nowrap"))
+      wrap_s = wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
    min_filter = (samp && samp->min_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
    mag_filter = (samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ?
@@ -1337,6 +1421,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
        */
       if (wildcat_trace_frame() == (int)wildcat_drops.frames) {
          float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
+         float zmin = 1e30f, zmax = -1e30f;
          float smin = 1e30f, smax = -1e30f, tmin = 1e30f, tmax = -1e30f;
          /* Packed layout: [s,t] then r,g,b[,a] then x,y,z. */
          const unsigned tex = wildcat_cs_textured(&wvr->cs) ? 2 : 0;
@@ -1347,17 +1432,18 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
             xmin = MIN2(xmin, v[pos]);     xmax = MAX2(xmax, v[pos]);
             ymin = MIN2(ymin, v[pos + 1]); ymax = MAX2(ymax, v[pos + 1]);
+            zmin = MIN2(zmin, v[pos + 2]); zmax = MAX2(zmax, v[pos + 2]);
             if (tex) {
                smin = MIN2(smin, v[0]); smax = MAX2(smax, v[0]);
                tmin = MIN2(tmin, v[1]); tmax = MAX2(tmax, v[1]);
             }
          }
          mesa_logw("wildcat: frame %u batch %u: %u verts x[%.3f %.3f] "
-                   "y[%.3f %.3f] rgb[%.2f %.2f %.2f] a=%.2f tex=%d %ux%u@%#x "
+                   "y[%.3f %.3f] z[%.4f %.4f] rgb[%.2f %.2f %.2f] a=%.2f tex=%d %ux%u@%#x "
                    "s[%.3f %.3f] t[%.3f %.3f] blend=%d %d/%d func=%d "
                    "atest=%d/%d depth=%d/%d/%d\n",
                    wildcat_drops.frames, wildcat_drops.draws_submitted, chunk,
-                   xmin, xmax, ymin, ymax,
+                   xmin, xmax, ymin, ymax, zmin, zmax,
                    packed[tex], packed[tex + 1], packed[tex + 2],
                    wvr->cs.rgba_vertices ? packed[tex + 3] : 1.0f,
                    wvr->cs.texture.enabled, wvr->cs.texture.width,
