@@ -175,6 +175,10 @@ struct wildcat_vbuf_render {
 
    struct vertex_info vinfo;
    bool have_color;
+   /* The constant colour to use when there is no COLOR varying; see
+    * wildcat_vbuf_vertex_info().  White until proven otherwise. */
+   float flat_color[4];
+   bool warned_flat_color;
 
    enum mesa_prim prim;
    unsigned vertex_size;   /**< bytes, as the draw module emits them */
@@ -210,6 +214,8 @@ static struct {
    unsigned drops_fragment;
    unsigned drops_scissor;
    unsigned untextured_draws;
+   /* No COLOR varying and the constant colour could not be identified. */
+   unsigned flat_color_unknown;
    unsigned untextured_oversize;
    unsigned draws_submitted;
    unsigned frames;
@@ -490,6 +496,45 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    }
 
    draw_compute_vertex_size(vinfo);
+
+   /*
+    * Where the colour goes when it is NOT a vertex attribute.
+    *
+    * glColor4f() with no colour array is a CONSTANT attribute, and Mesa folds
+    * it into the fragment shader's constant buffer rather than emitting a
+    * COLOR varying -- so draw_find_shader_output() above finds nothing.  This
+    * path used to substitute opaque white, on the reasoning that white is GL's
+    * default current colour.  It is, but only until the application calls
+    * glColor4f: after that, white is simply the wrong colour.
+    *
+    * Quake II's damage flash (R_PolyBlend) is exactly this shape -- untextured,
+    * blended, fullscreen, colour from glColor4f -- and it rendered as an opaque
+    * WHITE screen instead of a red tint.
+    *
+    * Only a lone vec4 is claimed as the colour.  A bigger constant buffer means
+    * the fixed-function fragment state put something else in there too, and
+    * which vec4 is the colour is then not proven -- so keep white and count it
+    * rather than pick one and be silently wrong.
+    */
+   wvr->flat_color[0] = wvr->flat_color[1] = 1.0f;
+   wvr->flat_color[2] = wvr->flat_color[3] = 1.0f;
+   if (!wvr->have_color) {
+      const struct tgsi_exec_consts_info *ci =
+         &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+
+      if (ci->ptr && ci->size == 4 * sizeof(float)) {
+         memcpy(wvr->flat_color, ci->ptr, 4 * sizeof(float));
+      } else {
+         wildcat_drops.flat_color_unknown++;
+         if (!wvr->warned_flat_color) {
+            wvr->warned_flat_color = true;
+            mesa_logw("wildcat: no colour attribute and no lone vec4 constant "
+                      "(ptr %p, %u bytes) -- drawing white (further ones are "
+                      "counted, not logged)\n",
+                      (const void *)ci->ptr, ci->size);
+         }
+      }
+   }
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: vertex_info %u attribs, %u dwords, colour %s, "
                 "texcoord %s\n",
@@ -660,13 +705,13 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
       if (rgba)
          out[3] = v[7];
    } else {
-      /* The draw module zero-fills a missing attribute; white is the GL
-       * default current colour, so do not emit black geometry. */
-      out[0] = 1.0f;
-      out[1] = 1.0f;
-      out[2] = 1.0f;
+      /* No COLOR varying: the constant colour captured in vertex_info (see
+       * there).  Defaults to white when it could not be identified. */
+      out[0] = wvr->flat_color[0];
+      out[1] = wvr->flat_color[1];
+      out[2] = wvr->flat_color[2];
       if (rgba)
-         out[3] = 1.0f;
+         out[3] = wvr->flat_color[3];
    }
 
    out -= colour;
