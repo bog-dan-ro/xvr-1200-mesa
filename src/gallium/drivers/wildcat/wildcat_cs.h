@@ -123,6 +123,20 @@ int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                      const struct wc3c_fragment_state *fragment);
 
 /*
+ * Direct host-order primitive payload construction.
+ *
+ * `wildcat_cs_triangle_payload` returns the future payload region without
+ * advancing the stream, so a failed vertex fetch leaves no half-open entry.
+ * Fill exactly the active layout's words for `n_vertices`, then call
+ * `wildcat_cs_commit_triangle_payload` with the same count.  The commit emits
+ * the ordinary framing around those bytes and deliberately performs no copy.
+ */
+uint32_t *wildcat_cs_triangle_payload(struct wildcat_cs *cs,
+                                      uint32_t n_vertices);
+int wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
+                                       uint32_t n_vertices);
+
+/*
  * Texture memory (ABI 1.15).  Three thin wrappers over DRM_WILDCAT_TEXTURE and
  * one sampler bind, so the resident set and its eviction policy can live in the
  * Gallium-aware layer above.
