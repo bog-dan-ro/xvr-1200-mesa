@@ -800,12 +800,27 @@ wildcat_vbuf_wrap(unsigned pipe_wrap)
    }
 }
 
+/* Store/load a float's representation in the host-order uint32_t stream
+ * without violating C's effective-type aliasing rules.  fui/uif are Mesa's
+ * established union-based bitcasts and compile to ordinary word accesses. */
+static inline void
+wildcat_pack_float(uint32_t *dst, float value)
+{
+   *dst = fui(value);
+}
+
+static inline float
+wildcat_packed_float(const uint32_t *src)
+{
+   return uif(*src);
+}
+
 /* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout. */
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
                          unsigned index, float inv_fb_width,
                          float inv_fb_height, bool flip_y, bool rgba,
-                         float *out)
+                         uint32_t *out)
 {
    const float *v = (const float *)(
       (const uint8_t *)(wvr->vertex_buffer) +
@@ -820,33 +835,36 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
        * coordinate space onto the power-of-two texture actually uploaded:
        * w/pot_w for a normalized 2D texture, 1/pot_w for a RECT one, whose
        * coordinates arrive in texels (see wildcat_vbuf_sync_texture). */
-      out[0] = wvr->have_texcoord ? v[8] * wvr->tex_s_scale : 0.0f;
-      out[1] = wvr->have_texcoord ? v[9] * wvr->tex_t_scale : 0.0f;
+      wildcat_pack_float(&out[0], wvr->have_texcoord ?
+                         v[8] * wvr->tex_s_scale : 0.0f);
+      wildcat_pack_float(&out[1], wvr->have_texcoord ?
+                         v[9] * wvr->tex_t_scale : 0.0f);
    }
    out += colour;
 
    if (wvr->have_color) {
-      out[0] = v[4];
-      out[1] = v[5];
-      out[2] = v[6];
+      wildcat_pack_float(&out[0], v[4]);
+      wildcat_pack_float(&out[1], v[5]);
+      wildcat_pack_float(&out[2], v[6]);
       if (rgba)
-         out[3] = v[7];
+         wildcat_pack_float(&out[3], v[7]);
    } else {
       /* No COLOR varying: the constant colour captured in vertex_info (see
        * there).  Defaults to white when it could not be identified. */
-      out[0] = wvr->flat_color[0];
-      out[1] = wvr->flat_color[1];
-      out[2] = wvr->flat_color[2];
+      wildcat_pack_float(&out[0], wvr->flat_color[0]);
+      wildcat_pack_float(&out[1], wvr->flat_color[1]);
+      wildcat_pack_float(&out[2], wvr->flat_color[2]);
       if (rgba)
-         out[3] = wvr->flat_color[3];
+         wildcat_pack_float(&out[3], wvr->flat_color[3]);
    }
 
    out -= colour;
-   out[position] = 2.0f * v[0] * inv_fb_width - 1.0f;
-   out[position + 1] =
-      flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
-             : 2.0f * v[1] * inv_fb_height - 1.0f;
-   out[position + 2] = 2.0f * v[2] - 1.0f;
+   wildcat_pack_float(&out[position],
+                      2.0f * v[0] * inv_fb_width - 1.0f);
+   wildcat_pack_float(&out[position + 1],
+                      flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
+                             : 2.0f * v[1] * inv_fb_height - 1.0f);
+   wildcat_pack_float(&out[position + 2], 2.0f * v[2] - 1.0f);
 }
 
 static bool
@@ -1532,7 +1550,6 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    float inv_fb_width, inv_fb_height;
    bool flip_y;
    struct wc3c_fragment_state fragment;
-   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_MAX_FLOATS_PER_VERTEX];
    unsigned emitted = 0;
 
    if (wildcat_trace_enabled()) {
@@ -1622,6 +1639,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                                   WC3C_ST_FLOATS_PER_VERTEX) :
          (wvr->cs.rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
                                   WC3C_FLOATS_PER_VERTEX);
+      uint32_t *packed =
+         wildcat_cs_triangle_payload(&wvr->cs, chunk);
+
+      if (!packed)
+         return;
 
       int64_t pack_t0 = os_time_get_nano();
       for (unsigned i = 0; i < chunk; i++) {
@@ -1649,14 +1671,20 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          const unsigned pos = stride - 3;
 
          for (unsigned i = 0; i < chunk; i++) {
-            const float *v = &packed[i * stride];
+            const uint32_t *v = &packed[i * stride];
+            float x = wildcat_packed_float(&v[pos]);
+            float y = wildcat_packed_float(&v[pos + 1]);
+            float z = wildcat_packed_float(&v[pos + 2]);
 
-            xmin = MIN2(xmin, v[pos]);     xmax = MAX2(xmax, v[pos]);
-            ymin = MIN2(ymin, v[pos + 1]); ymax = MAX2(ymax, v[pos + 1]);
-            zmin = MIN2(zmin, v[pos + 2]); zmax = MAX2(zmax, v[pos + 2]);
+            xmin = MIN2(xmin, x); xmax = MAX2(xmax, x);
+            ymin = MIN2(ymin, y); ymax = MAX2(ymax, y);
+            zmin = MIN2(zmin, z); zmax = MAX2(zmax, z);
             if (tex) {
-               smin = MIN2(smin, v[0]); smax = MAX2(smax, v[0]);
-               tmin = MIN2(tmin, v[1]); tmax = MAX2(tmax, v[1]);
+               float s = wildcat_packed_float(&v[0]);
+               float t = wildcat_packed_float(&v[1]);
+
+               smin = MIN2(smin, s); smax = MAX2(smax, s);
+               tmin = MIN2(tmin, t); tmax = MAX2(tmax, t);
             }
          }
          mesa_logw("wildcat: frame %u batch %u: %u verts x[%.3f %.3f] "
@@ -1665,8 +1693,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                    "atest=%d/%d depth=%d/%d/%d\n",
                    wildcat_drops.frames, wildcat_drops.draws_submitted, chunk,
                    xmin, xmax, ymin, ymax, zmin, zmax,
-                   packed[tex], packed[tex + 1], packed[tex + 2],
-                   wvr->cs.rgba_vertices ? packed[tex + 3] : 1.0f,
+                   wildcat_packed_float(&packed[tex]),
+                   wildcat_packed_float(&packed[tex + 1]),
+                   wildcat_packed_float(&packed[tex + 2]),
+                   wvr->cs.rgba_vertices ?
+                      wildcat_packed_float(&packed[tex + 3]) : 1.0f,
                    wvr->cs.texture.enabled, wvr->cs.texture.width,
                    wvr->cs.texture.height, wvr->cs.texture.address,
                    smin, smax, tmin, tmax,
@@ -1675,7 +1706,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                    fragment.alpha_func, fragment.depth_test,
                    fragment.depth_write, fragment.depth_func);
       }
-      if (wildcat_cs_triangles(&wvr->cs, packed, chunk))
+      if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk))
          return;
       wildcat_drops.draws_submitted++;
       emitted += chunk;
@@ -2135,7 +2166,6 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc_hwtl_attr pos_attr, col_attr, tex_attr;
    unsigned target_width, target_height, fb_width, fb_height;
    struct wc3c_fragment_state fragment;
-   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_MAX_FLOATS_PER_VERTEX];
    float hw[16], ascale[3], aoffset[3], flat[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
    const void *idx = NULL;
    unsigned nin, ntris, emitted = 0, stride = 0, max_index = UINT_MAX, i, j;
@@ -2483,6 +2513,11 @@ probed:
                                   WC3C_ST_FLOATS_PER_VERTEX)
                         : (rgba ? WC3C_RGBA_FLOATS_PER_VERTEX :
                                   WC3C_FLOATS_PER_VERTEX);
+      uint32_t *packed =
+         wildcat_cs_triangle_payload(&wvr->cs, chunk * 3u);
+
+      if (!packed)
+         return true;
 
       pack_t0 = os_time_get_nano();
       for (t = 0; t < chunk; t++) {
@@ -2490,7 +2525,7 @@ probed:
 
          wc_hwtl_triangle(info->mode, emitted + t, seq);
          for (c = 0; c < 3; c++, n++) {
-            float *o = &packed[n * stride];
+            uint32_t *o = &packed[n * stride];
             unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
                                                draw_one->index_bias, seq[c]),
                                max_index);
@@ -2499,17 +2534,22 @@ probed:
 
             if (textured) {
                if (tex_slot < 0) {
-                  o[0] = o[1] = 0.0f;
+                  wildcat_pack_float(&o[0], 0.0f);
+                  wildcat_pack_float(&o[1], 0.0f);
                } else {
                   if (!wc_hwtl_fetch(&tex_attr, vi, in))
                      goto unsupported_format;
                   if (tex_is_passthrough) {
-                     o[0] = in[0] * wvr->tex_s_scale;
-                     o[1] = in[1] * wvr->tex_t_scale;
+                     wildcat_pack_float(&o[0],
+                                        in[0] * wvr->tex_s_scale);
+                     wildcat_pack_float(&o[1],
+                                        in[1] * wvr->tex_t_scale);
                   } else {
                      wc_hwtl_apply(&tex, in, v);
-                     o[0] = v[0] * wvr->tex_s_scale;
-                     o[1] = v[1] * wvr->tex_t_scale;
+                     wildcat_pack_float(&o[0],
+                                        v[0] * wvr->tex_s_scale);
+                     wildcat_pack_float(&o[1],
+                                        v[1] * wvr->tex_t_scale);
                   }
                }
                base = 2;
@@ -2530,22 +2570,23 @@ probed:
                   for (i = 0; i < 4; i++)
                      v[i] = SATURATE(v[i]);
             }
-            o[base + 0] = v[0];
-            o[base + 1] = v[1];
-            o[base + 2] = v[2];
+            wildcat_pack_float(&o[base + 0], v[0]);
+            wildcat_pack_float(&o[base + 1], v[1]);
+            wildcat_pack_float(&o[base + 2], v[2]);
             if (rgba)
-               o[base + 3] = v[3];
+               wildcat_pack_float(&o[base + 3], v[3]);
 
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
                goto unsupported_format;
-            o[stride - 3] = in[0];
-            o[stride - 2] = in[1];
-            o[stride - 1] = pos_is_2d ? 0.0f : in[2];
+            wildcat_pack_float(&o[stride - 3], in[0]);
+            wildcat_pack_float(&o[stride - 2], in[1]);
+            wildcat_pack_float(&o[stride - 1],
+                               pos_is_2d ? 0.0f : in[2]);
          }
       }
       wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
 
-      if (wildcat_cs_triangles(&wvr->cs, packed, chunk * 3u))
+      if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk * 3u))
          return true;
       wildcat_drops.draws_submitted++;
       wildcat_drops.hwtl_triangles += chunk;
@@ -2563,10 +2604,9 @@ probed:
 
 unsupported_format:
    /*
-    * Reached only from inside the packing loop, so part of this draw may
-    * already be in the open stream.  Close it rather than leave a half-built
-    * primitive behind, and report the whole draw as dropped: silently emitting
-    * the prefix would be worse than either alternative.
+    * The current reserved payload did not advance the stream.  Earlier chunks
+    * of this draw may already be committed, so submit that valid prefix and
+    * report the whole draw as dropped rather than leave state pending.
     */
    wildcat_cs_submit(&wvr->cs);
    wildcat_drops.hwtl_bad_format++;

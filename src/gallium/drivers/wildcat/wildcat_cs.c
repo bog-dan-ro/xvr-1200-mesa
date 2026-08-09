@@ -489,6 +489,17 @@ wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices)
    return cs->stream.count + need <= cs->stream.capacity;
 }
 
+uint32_t *
+wildcat_cs_triangle_payload(struct wildcat_cs *cs, uint32_t n_vertices)
+{
+   if (!wildcat_cs_room_for(cs, n_vertices))
+      return NULL;
+
+   /* Two framing words precede the packed vertices.  Do not advance count:
+    * an attribute decoder may still decline the draw while filling this area. */
+   return &cs->words[cs->stream.count + 2];
+}
+
 int
 wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                      uint32_t n_vertices)
@@ -505,6 +516,18 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                               wc3c_cull_exec_function(&cs->cull,
                                                       cs->texture.enabled));
    return cs->stream.failed ? -1 : 0;
+}
+
+int
+wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
+                                   uint32_t n_vertices)
+{
+   uint32_t *payload = wildcat_cs_triangle_payload(cs, n_vertices);
+
+   if (!payload)
+      return -1;
+   return wildcat_cs_triangles(cs, (const float *)(const void *)payload,
+                               n_vertices);
 }
 
 static void
