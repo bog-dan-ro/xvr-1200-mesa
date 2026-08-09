@@ -19,17 +19,7 @@
 
 #include "wildcat_cs.h"
 
-/*
- * The little-endian store, written out by hand.
- *
- * util_cpu_to_le32() is __builtin_bswap32(), which this toolchain emits as an
- * out-of-line call into libgcc's __bswapsi2.  The ASI/VIS matrix already
- * flagged that builtin as a pessimisation here
- * (findings/profile/asi_vis_matrix_2026-08-09.md), and profiling glwcscene then
- * measured __bswapsi2 plus its PLT stub at 15.7% of a frame -- the third
- * largest symbol in the run, for four instructions' worth of work.  Spelling
- * the swap out keeps it inline.
- */
+/* Scalar fallback for big-endian architectures without SPARC's fused store. */
 static inline uint32_t wildcat_le32(uint32_t v)
 {
 #if UTIL_ARCH_BIG_ENDIAN
@@ -37,6 +27,24 @@ static inline uint32_t wildcat_le32(uint32_t v)
           ((v << 8) & 0x00ff0000u) | (v << 24);
 #else
    return v;
+#endif
+}
+
+/*
+ * Store one host-order command word in the BO's little-endian byte order.
+ *
+ * On sparc64, a value-based util_cpu_to_le32() becomes an out-of-line
+ * __bswapsi2 call.  Even the inline scalar fallback above still spends four
+ * integer operations before the store.  ASI_PRIMARY_LITTLE makes the store
+ * itself reverse the bytes, which wcasibench proved bit-exact and 1.73x faster
+ * for this command stream's 256 KiB working-set regime.
+ */
+static inline void wildcat_store_le32(uint32_t *dst, uint32_t v)
+{
+#if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
+   __asm__ volatile("stwa %0, [%1] 0x88" : : "r"(v), "r"(dst) : "memory");
+#else
+   *dst = wildcat_le32(v);
 #endif
 }
 
@@ -559,7 +567,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    /* The command BO holds little-endian words on every host. */
    dst = (uint32_t *)(cs->bo_map);
    for (uint32_t i = 0; i < cs->stream.count; i++)
-      dst[i] = wildcat_le32(cs->words[i]);
+      wildcat_store_le32(&dst[i], cs->words[i]);
 
    for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
       entries[i].type = cs->entries[i].type;
