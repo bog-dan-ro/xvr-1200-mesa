@@ -13,10 +13,32 @@
 
 #include "util/log.h"
 #include "util/u_debug.h"
+#include "util/u_endian.h"
 #include "util/u_math.h"
 #include "util/os_time.h"
 
 #include "wildcat_cs.h"
+
+/*
+ * The little-endian store, written out by hand.
+ *
+ * util_cpu_to_le32() is __builtin_bswap32(), which this toolchain emits as an
+ * out-of-line call into libgcc's __bswapsi2.  The ASI/VIS matrix already
+ * flagged that builtin as a pessimisation here
+ * (findings/profile/asi_vis_matrix_2026-08-09.md), and profiling glwcscene then
+ * measured __bswapsi2 plus its PLT stub at 15.7% of a frame -- the third
+ * largest symbol in the run, for four instructions' worth of work.  Spelling
+ * the swap out keeps it inline.
+ */
+static inline uint32_t wildcat_le32(uint32_t v)
+{
+#if UTIL_ARCH_BIG_ENDIAN
+   return (v >> 24) | ((v >> 8) & 0x0000ff00u) |
+          ((v << 8) & 0x00ff0000u) | (v << 24);
+#else
+   return v;
+#endif
+}
 
 bool
 wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height)
@@ -91,6 +113,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_TEXTURE) &&
       (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
+   cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
    cs->double_buffer_supported =
@@ -343,6 +366,26 @@ destroy:
    return false;
 }
 
+void
+wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m)
+{
+   if (m) {
+      memcpy(cs->transform, m, sizeof(cs->transform));
+      cs->transform_valid = true;
+   } else {
+      cs->transform_valid = false;
+   }
+}
+
+void
+wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
+                    bool front_ccw)
+{
+   cs->cull.enabled = enabled;
+   cs->cull.cull_front = cull_front;
+   cs->cull.front_ccw = front_ccw;
+}
+
 int
 wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                  const struct wc3c_fragment_state *fragment)
@@ -351,7 +394,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 
    if (!fragment)
       return -1;
-   if (wc3c_emit_state_block(&cs->stream, width, height))
+   if (wc3c_emit_state_block_hw(&cs->stream, width, height,
+                                cs->transform_valid ? cs->transform : NULL,
+                                &cs->cull))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
@@ -443,14 +488,14 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
 
-   if (cs->texture.enabled && cs->rgba_vertices)
-      wc3c_emit_triangles_st_rgba(&cs->stream, vertices, n_vertices);
-   else if (cs->texture.enabled)
-      wc3c_emit_triangles_st(&cs->stream, vertices, n_vertices);
-   else if (cs->rgba_vertices)
-      wc3c_emit_triangles_rgba(&cs->stream, vertices, n_vertices);
-   else
-      wc3c_emit_triangles(&cs->stream, vertices, n_vertices);
+   /* The cull state picks the execution function as well as the three cull
+    * packets: __TC3VertexFunctionTable[8] = 0x1a and [0xc] = 0x1b against
+    * [0] = [4] = 0x10.  Culling with a pre-1.16 kernel would be rejected by
+    * the validator, so it is refused above this layer. */
+   wc3c_emit_triangles_layout(&cs->stream, vertices, n_vertices,
+                              cs->texture.enabled, cs->rgba_vertices,
+                              wc3c_cull_exec_function(&cs->cull,
+                                                      cs->texture.enabled));
    return cs->stream.failed ? -1 : 0;
 }
 
@@ -514,7 +559,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    /* The command BO holds little-endian words on every host. */
    dst = (uint32_t *)(cs->bo_map);
    for (uint32_t i = 0; i < cs->stream.count; i++)
-      dst[i] = util_cpu_to_le32(cs->words[i]);
+      dst[i] = wildcat_le32(cs->words[i]);
 
    for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
       entries[i].type = cs->entries[i].type;
