@@ -119,6 +119,14 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->compute = false;
    caps->npot_textures = false;
 
+   /*
+    * The vendor driver exposes OpenGL 1.3 and does not advertise ARB_shadow.
+    * Mesa uses texture-shadow support as the gate for both GL 1.4 and 1.5,
+    * so do not inherit softpipe's implementation before those versions have
+    * been audited for Wildcat.
+    */
+   caps->texture_shadow_map = false;
+
    wildcat_resource_screen_init(screen);
    wildcat_fence_screen_init(screen);
 

@@ -49,7 +49,7 @@ path can be exercised without touching the engine.  The dump is checked by
 
 Use a dedicated build directory so an existing Mesa configuration is not
 overwritten.  The only user-visible 3D API currently claimed by Wildcat is
-desktop OpenGL 1.x compatibility; the bootstrap is capped at OpenGL 1.5.
+desktop OpenGL 1.x compatibility; the bootstrap is capped at OpenGL 1.3.
 This preset enables X11/GLX plus EGL/GBM for desktop-GL and direct DRM/KMS
 testing, while excluding shader, GLES, compute, video, Wayland, and Vulkan
 frontends:

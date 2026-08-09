@@ -45,6 +45,8 @@
  * IMAGE0).  So clip +y is up on screen either way, which is what GL means.
  */
 
+#include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -53,6 +55,9 @@
 #include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
+/* draw_vs.h defines struct draw_vertex_shader, whose run_linear() is what the
+ * hardware-T&L matrix probe evaluates.  See the HWTL section below. */
+#include "draw/draw_vs.h"
 #include "pipe/p_shader_tokens.h"
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
@@ -102,6 +107,64 @@
  * limit.
  */
 #define WILDCAT_TEX_CACHE_SLOTS 1024
+
+/*
+ * Hardware-T&L probe geometry.  Fixed-function GL 1.x uses position, colour,
+ * normal and up to two texture coordinates, so eight inputs is generous; bail
+ * out beyond it rather than grow the probe.  The probe set is one all-zero
+ * vertex for the constant term, four per input for that input's columns, and
+ * then TWO sets of pseudo-random vertices that verify the recovered map.
+ *
+ * Two sets, because the shader runner clamps COLOR and BCOLOR outputs to [0,1]
+ * when pipe_rasterizer_state::clamp_vertex_color is set -- which it is for a
+ * compatibility context, GL_CLAMP_VERTEX_COLOR defaulting to GL_TRUE.  A check
+ * vertex outside [0,1] would then be compared against a saturated result and
+ * every colour would look non-affine.  So colour is verified with inputs inside
+ * [0,1], where the clamp cannot fire for a passthrough or a constant, and
+ * position and texture coordinates keep the wider, stricter set.
+ */
+#define WC_HWTL_MAX_IN		8u
+#define WC_HWTL_MAX_OUT		16u
+#define WC_HWTL_CHECKS		3u
+#define WC_HWTL_CHECK_SETS	2u
+#define WC_HWTL_NPROBE		(1u + 4u * WC_HWTL_MAX_IN + \
+				 WC_HWTL_CHECK_SETS * WC_HWTL_CHECKS)
+
+/*
+ * Memoised probe result.
+ *
+ * The recovered maps depend on exactly two things: the bound vertex shader and
+ * the constant buffer it reads.  Nothing else -- not the vertex elements (the
+ * maps are from shader INPUTS), not the viewport (folded in afterwards), not
+ * the cull state.  So hashing the constant buffer and comparing the shader
+ * pointer is a complete key, and an in-place rewrite of the constants is caught
+ * because the hash is recomputed from the live bytes every draw.
+ *
+ * Worth doing: the ioquake3 profile with hardware T&L showed the TGSI
+ * interpreter still at ~12% of the frame, entirely from probing 19 vertices per
+ * draw at 136 draws per frame.  Consecutive draws in a view share a matrix, so
+ * most of those probes are recomputing an answer we already had.
+ */
+struct wc_hwtl_cache {
+   bool valid;
+   const void *vs;
+   const void *cptr;
+   unsigned csize;
+   uint32_t chash;
+   bool clamp;
+   unsigned nin;
+   int pos_slot, col_slot, tex_slot;
+};
+
+/* One vertex-shader output, as a function of the vertex-shader inputs. */
+struct wc_hwtl_slot {
+   bool present;
+   bool linear;		/* false: constant, and only `bias` matters */
+   unsigned src;	/* input slot, when linear */
+   float a[4][4];	/* out[i] = sum_j a[i][j] * in[src][j] + bias[i] */
+   float bias[4];
+};
+
 
 struct wildcat_tex_entry {
    /*
@@ -172,6 +235,24 @@ struct wildcat_vbuf_render {
                           const struct pipe_scissor_state *scissor_state,
                           const union pipe_color_union *color, double depth,
                           unsigned stencil);
+   void (*fallback_draw_vbo)(struct pipe_context *pipe,
+                             const struct pipe_draw_info *info,
+                             unsigned drawid_offset,
+                             const struct pipe_draw_indirect_info *indirect,
+                             const struct pipe_draw_start_count_bias *draws,
+                             unsigned num_draws);
+
+   /*
+    * Hardware-T&L probe scratch.  Kept with the context rather than on the
+    * stack: it is 14 KB and the probe runs once per draw.  See the HWTL
+    * section for the layout of the probe set.
+    */
+   float hwtl_in[WC_HWTL_NPROBE][WC_HWTL_MAX_IN][4];
+   float hwtl_out[WC_HWTL_NPROBE][WC_HWTL_MAX_OUT][4];
+   struct wc_hwtl_cache hwtl_cache;
+   struct wc_hwtl_slot hwtl_pos, hwtl_col, hwtl_tex;
+   bool warned_hwtl;
+   bool warned_hwtl_format;
 
    struct vertex_info vinfo;
    bool have_color;
@@ -223,6 +304,15 @@ static struct {
    unsigned tex_hits;		/* resident, unchanged: no work at all */
    unsigned tex_evictions;
    unsigned tex_resident_failures;
+   /* Hardware T&L: draws the geometry engine transformed, the triangles in
+    * them, and the two ways a draw can decline it. */
+   unsigned hwtl_draws;
+   unsigned hwtl_triangles;
+   unsigned hwtl_fallbacks;
+   unsigned hwtl_bad_format;
+   /* Vertex-shader probes actually run, against those a cached result served. */
+   unsigned hwtl_probes;
+   unsigned hwtl_probe_hits;
    uint64_t tex_upload_bytes;
    int64_t tex_upload_ns;	/* the ioctl alone */
    int64_t tex_sync_ns;	/* the whole path: map, POT pad, swizzle, ioctl */
@@ -310,6 +400,16 @@ static void wildcat_report_drops(void)
                    wildcat_drops.swap_wait_ns / 1e6 /
                    wildcat_drops.swap_count);
    }
+   mesa_logw("wildcat: hardware T&L: %u draws (%u triangles) on the geometry "
+             "engine, %u fell back to the draw module, %u dropped for an "
+             "undecodable vertex format; %u shader probes run, %u served "
+             "from the cache (%.0f%% hit)\n",
+             wildcat_drops.hwtl_draws, wildcat_drops.hwtl_triangles,
+             wildcat_drops.hwtl_fallbacks, wildcat_drops.hwtl_bad_format,
+             wildcat_drops.hwtl_probes, wildcat_drops.hwtl_probe_hits,
+             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) ?
+             100.0 * wildcat_drops.hwtl_probe_hits /
+             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) : 0.0);
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
              "format=%u OVERSIZE=%u\n",
@@ -459,6 +559,50 @@ wildcat_vbuf_need_pipeline(const struct vbuf_render *vbr,
    return true;
 }
 
+/*
+ * Where the colour goes when it is NOT a vertex attribute.
+ *
+ * glColor4f() with no colour array is a CONSTANT attribute, and Mesa folds it
+ * into the fragment shader's constant buffer rather than emitting a COLOR
+ * varying -- so the shader has no colour output at all.  This path used to
+ * substitute opaque white, on the reasoning that white is GL's default current
+ * colour.  It is, but only until the application calls glColor4f: after that,
+ * white is simply the wrong colour.
+ *
+ * Quake II's damage flash (R_PolyBlend) is exactly this shape -- untextured,
+ * blended, fullscreen, colour from glColor4f -- and it rendered as an opaque
+ * WHITE screen instead of a red tint.
+ *
+ * Only a lone vec4 is claimed as the colour.  A bigger constant buffer means
+ * the fixed-function fragment state put something else in there too, and which
+ * vec4 is the colour is then not proven -- so keep white and count it rather
+ * than pick one and be silently wrong.
+ */
+static void
+wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
+{
+   const struct tgsi_exec_consts_info *ci;
+
+   wvr->flat_color[0] = wvr->flat_color[1] = 1.0f;
+   wvr->flat_color[2] = wvr->flat_color[3] = 1.0f;
+   if (have_color)
+      return;
+
+   ci = &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   if (ci->ptr && ci->size == 4 * sizeof(float)) {
+      memcpy(wvr->flat_color, ci->ptr, 4 * sizeof(float));
+      return;
+   }
+   wildcat_drops.flat_color_unknown++;
+   if (!wvr->warned_flat_color) {
+      wvr->warned_flat_color = true;
+      mesa_logw("wildcat: no colour attribute and no lone vec4 constant "
+                "(ptr %p, %u bytes) -- drawing white (further ones are "
+                "counted, not logged)\n",
+                (const void *)ci->ptr, ci->size);
+   }
+}
+
 static const struct vertex_info *
 wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
 {
@@ -516,44 +660,8 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
 
    draw_compute_vertex_size(vinfo);
 
-   /*
-    * Where the colour goes when it is NOT a vertex attribute.
-    *
-    * glColor4f() with no colour array is a CONSTANT attribute, and Mesa folds
-    * it into the fragment shader's constant buffer rather than emitting a
-    * COLOR varying -- so draw_find_shader_output() above finds nothing.  This
-    * path used to substitute opaque white, on the reasoning that white is GL's
-    * default current colour.  It is, but only until the application calls
-    * glColor4f: after that, white is simply the wrong colour.
-    *
-    * Quake II's damage flash (R_PolyBlend) is exactly this shape -- untextured,
-    * blended, fullscreen, colour from glColor4f -- and it rendered as an opaque
-    * WHITE screen instead of a red tint.
-    *
-    * Only a lone vec4 is claimed as the colour.  A bigger constant buffer means
-    * the fixed-function fragment state put something else in there too, and
-    * which vec4 is the colour is then not proven -- so keep white and count it
-    * rather than pick one and be silently wrong.
-    */
-   wvr->flat_color[0] = wvr->flat_color[1] = 1.0f;
-   wvr->flat_color[2] = wvr->flat_color[3] = 1.0f;
-   if (!wvr->have_color) {
-      const struct tgsi_exec_consts_info *ci =
-         &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
-
-      if (ci->ptr && ci->size == 4 * sizeof(float)) {
-         memcpy(wvr->flat_color, ci->ptr, 4 * sizeof(float));
-      } else {
-         wildcat_drops.flat_color_unknown++;
-         if (!wvr->warned_flat_color) {
-            wvr->warned_flat_color = true;
-            mesa_logw("wildcat: no colour attribute and no lone vec4 constant "
-                      "(ptr %p, %u bytes) -- drawing white (further ones are "
-                      "counted, not logged)\n",
-                      (const void *)ci->ptr, ci->size);
-         }
-      }
-   }
+   /* Constant colour, when the shader has no COLOR varying; see there. */
+   wildcat_vbuf_flat_color(wvr, wvr->have_color);
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: vertex_info %u attribs, %u dwords, colour %s, "
                 "texcoord %s\n",
@@ -1482,6 +1590,15 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                                     rast ? rast->offset_units : 0.0f);
    }
 
+   /*
+    * The draw module already transformed, clipped, culled and viewport-mapped
+    * these vertices, so the geometry engine must do none of it.  Both are
+    * sticky in the command stream, and a hardware-T&L draw may have set them,
+    * so restore them here rather than assume.
+    */
+   wildcat_cs_set_transform(&wvr->cs, NULL);
+   wildcat_cs_set_cull(&wvr->cs, false, false, true);
+
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                         &fragment))
       return;
@@ -1593,6 +1710,908 @@ wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
       wildcat_vbuf_draw_elements(&wvr->base, indices, chunk);
       emitted += chunk;
    }
+}
+
+/* ========================================================== hardware T&L ==
+ *
+ * pipe_context::draw_vbo, taking the transform off the CPU.
+ *
+ * Everything above this line goes through the draw module, which runs the
+ * vertex shader in the TGSI bytecode interpreter -- 27.6% of an ioquake3 frame
+ * (findings/profile/profile_2026-08-09.md) -- clips, culls, divides and viewport
+ * maps, and hands us window coordinates we convert back to NDC.  The geometry
+ * engine does all of that in hardware and has done all along; the driver simply
+ * fed it an identity matrix.  What is now proved on hardware:
+ *
+ *   - execution function 0x10 applies the 0x1d000010 matrix, row-major for a
+ *     column vector, and the hardware performs the perspective divide
+ *     (tests/probe/wc3dmvp.c);
+ *   - the cull packets plus execution function 0x1a implement GL backface
+ *     culling with GL's own winding convention, and the geometry engine clips
+ *     against the near plane exactly where GL says -- a triangle with one vertex
+ *     behind the eye came back PIXEL-IDENTICAL to the CPU-clipped reference
+ *     (tests/probe/wc3dcull.c).
+ *
+ * The remaining problem is a Gallium one: the driver is handed an opaque TGSI
+ * vertex shader, not a matrix.  So we RECOVER the matrix by running the shader
+ * on a basis of probe vertices and then VERIFY the result on further probe
+ * vertices.  If the shader is affine in exactly one input -- which every
+ * fixed-function GL 1.x transform is -- the recovery is exact and the
+ * verification proves it; if it is not, the verification fails and the draw goes
+ * back through the draw module unchanged.  Nothing here assumes a particular
+ * instruction selection, constant-buffer layout or Mesa version.
+ *
+ * WILDCAT_HWTL=0 disables the whole path, which is what makes an A/B a single
+ * build.
+ */
+
+/* Where one attribute lives in the vertex buffers. */
+struct wc_hwtl_attr {
+   const uint8_t *base;
+   unsigned stride;
+   enum pipe_format format;
+   /* Highest vertex index whose whole element is inside the buffer.  A user
+    * buffer has no declared size -- softpipe hands the draw module ~0 for one
+    * too -- so it stays UINT_MAX and the caller is no less careful than the
+    * software path. */
+   unsigned max_index;
+};
+
+static bool
+wildcat_hwtl_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_HWTL", true) ? 1 : 0;
+   return cached != 0;
+}
+
+/*
+ * Deterministic, and never 0 or 1 -- a check vertex must not accidentally
+ * coincide with a basis vertex.  Set 0 spreads over several magnitudes and both
+ * signs; set 1 stays strictly inside (0,1) for the clamped colour outputs.
+ */
+static float
+wc_hwtl_check_value(unsigned set, unsigned v, unsigned k, unsigned j)
+{
+   static const float wide[12] = {
+      0.37f, -0.61f, 2.13f, -0.29f, 1.07f, -1.93f,
+      0.53f, -0.17f, 3.31f, -0.71f, 0.83f, -2.47f,
+   };
+   static const float unit[12] = {
+      0.37f, 0.61f, 0.13f, 0.79f, 0.07f, 0.93f,
+      0.53f, 0.17f, 0.31f, 0.71f, 0.83f, 0.47f,
+   };
+   unsigned i = (v * 7u + k * 4u + j) % 12u;
+
+   if (set)
+      return unit[i];
+   return wide[i] * (1.0f + 0.25f * (float)v);
+}
+
+/*
+ * Run the bound vertex shader on the probe set and recover, for `slot`, the
+ * affine map from the inputs.  Returns false when the output is not affine in
+ * at most one input, or when the recovered map does not reproduce the shader on
+ * the check vertices.
+ */
+static bool
+wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
+                unsigned slot, unsigned check_set, struct wc_hwtl_slot *out)
+{
+   float ak[WC_HWTL_MAX_IN][4][4];
+   const float *bias = wvr->hwtl_out[0][slot];
+   unsigned k, i, j, v, nonzero = 0, last = 0;
+
+   for (i = 0; i < 4; i++)
+      out->bias[i] = bias[i];
+
+   for (k = 0; k < nin; k++) {
+      bool any = false;
+
+      for (j = 0; j < 4; j++) {
+         const float *o = wvr->hwtl_out[1u + k * 4u + j][slot];
+
+         for (i = 0; i < 4; i++) {
+            ak[k][i][j] = o[i] - bias[i];
+            if (ak[k][i][j] != 0.0f)
+               any = true;
+         }
+      }
+      if (any) {
+         nonzero++;
+         last = k;
+      }
+   }
+   if (nonzero > 1)
+      return false;
+
+   /*
+    * Verify.  This is what turns "the shader looked like a transform" into
+    * "the recovered matrix reproduces the shader": a shader with a divide, a
+    * normalise or any lighting term fails here and falls back.
+    */
+   for (v = 0; v < WC_HWTL_CHECKS; v++) {
+      const unsigned pv = 1u + 4u * nin + check_set * WC_HWTL_CHECKS + v;
+      const float *o = wvr->hwtl_out[pv][slot];
+
+      for (i = 0; i < 4; i++) {
+         float pred = bias[i], scale = fabsf(bias[i]);
+
+         for (k = 0; k < nin; k++)
+            for (j = 0; j < 4; j++) {
+               float term = ak[k][i][j] * wvr->hwtl_in[pv][k][j];
+
+               pred += term;
+               scale += fabsf(term);
+            }
+         if (!(fabsf(pred - o[i]) <= 1e-4f * (scale + 1.0f)))
+            return false;
+      }
+   }
+
+   out->present = true;
+   out->linear = nonzero != 0;
+   out->src = last;
+   if (out->linear)
+      memcpy(out->a, ak[last], sizeof(out->a));
+   else
+      memset(out->a, 0, sizeof(out->a));
+   return true;
+}
+
+/* FNV-1a over the constant buffer.  Bounded: a fixed-function vertex program's
+ * parameter list is a handful of vec4s, and anything larger is not this
+ * driver's shape, so it simply does not get memoised. */
+#define WC_HWTL_MAX_CONST_BYTES 4096u
+
+static uint32_t
+wc_hwtl_hash(const void *p, unsigned n)
+{
+   const uint8_t *b = p;
+   uint32_t h = 2166136261u;
+   unsigned i;
+
+   for (i = 0; i < n; i++) {
+      h ^= b[i];
+      h *= 16777619u;
+   }
+   return h;
+}
+
+/*
+ * Run the probe set through the bound vertex shader.  Returns the number of
+ * shader inputs, or 0 when the shader cannot be probed at all.
+ */
+static unsigned
+wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
+{
+   struct draw_context *draw = wvr->softpipe->draw;
+   struct draw_vertex_shader *dvs = draw ? draw->vs.vertex_shader : NULL;
+   unsigned nin, nout, np, k, j, v;
+
+   if (!dvs || !dvs->run_linear || !dvs->prepare)
+      return 0;
+   /* vs_exec_run_linear is the interpreter back end and asserts the JIT is
+    * not in use; with a JIT there would be nothing to gain here anyway. */
+   if (draw->llvm)
+      return 0;
+   nin = dvs->info.num_inputs;
+   nout = dvs->info.num_outputs;
+   if (!nin || nin > WC_HWTL_MAX_IN || !nout || nout > WC_HWTL_MAX_OUT)
+      return 0;
+   if (dvs->info.uses_instanceid || dvs->info.uses_vertexid ||
+       dvs->info.uses_vertexid_nobase || dvs->info.uses_basevertex)
+      return 0;
+
+   np = 1u + 4u * nin + WC_HWTL_CHECK_SETS * WC_HWTL_CHECKS;
+   memset(wvr->hwtl_in, 0, (size_t)np * sizeof(wvr->hwtl_in[0]));
+   for (k = 0; k < nin; k++)
+      for (j = 0; j < 4; j++)
+         wvr->hwtl_in[1u + k * 4u + j][k][j] = 1.0f;
+   for (v = 0; v < WC_HWTL_CHECK_SETS * WC_HWTL_CHECKS; v++)
+      for (k = 0; k < nin; k++)
+         for (j = 0; j < 4; j++)
+            wvr->hwtl_in[1u + 4u * nin + v][k][j] =
+               wc_hwtl_check_value(v / WC_HWTL_CHECKS, v % WC_HWTL_CHECKS, k, j);
+
+   dvs->prepare(dvs, draw);
+   dvs->run_linear(dvs, (const float (*)[4])wvr->hwtl_in[0],
+                   (float (*)[4])wvr->hwtl_out[0],
+                   draw->pt.user.constants[MESA_SHADER_VERTEX], np,
+                   sizeof(wvr->hwtl_in[0]), sizeof(wvr->hwtl_out[0]), NULL);
+
+   /* A shader that produced a NaN or an infinity on the all-zero vertex would
+    * make every comparison below succeed vacuously. */
+   for (v = 0; v < np; v++)
+      for (k = 0; k < nout; k++)
+         for (j = 0; j < 4; j++)
+            if (!isfinite(wvr->hwtl_out[v][k][j]))
+               return 0;
+   return nin;
+}
+
+/* Read one attribute of one vertex as four floats.  Returns false for a format
+ * this path does not decode; the caller then falls back rather than guess. */
+static bool
+wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
+{
+   const uint8_t *p = a->base + (size_t)index * a->stride;
+
+   out[0] = out[1] = out[2] = 0.0f;
+   out[3] = 1.0f;
+   switch (a->format) {
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+      memcpy(out, p, 4 * sizeof(float));
+      return true;
+   case PIPE_FORMAT_R32G32B32_FLOAT:
+      memcpy(out, p, 3 * sizeof(float));
+      return true;
+   case PIPE_FORMAT_R32G32_FLOAT:
+      memcpy(out, p, 2 * sizeof(float));
+      return true;
+   case PIPE_FORMAT_R32_FLOAT:
+      memcpy(out, p, sizeof(float));
+      return true;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+      out[0] = p[0] * (1.0f / 255.0f);
+      out[1] = p[1] * (1.0f / 255.0f);
+      out[2] = p[2] * (1.0f / 255.0f);
+      out[3] = p[3] * (1.0f / 255.0f);
+      return true;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+      out[0] = p[2] * (1.0f / 255.0f);
+      out[1] = p[1] * (1.0f / 255.0f);
+      out[2] = p[0] * (1.0f / 255.0f);
+      out[3] = p[3] * (1.0f / 255.0f);
+      return true;
+   case PIPE_FORMAT_R8G8B8_UNORM:
+      out[0] = p[0] * (1.0f / 255.0f);
+      out[1] = p[1] * (1.0f / 255.0f);
+      out[2] = p[2] * (1.0f / 255.0f);
+      return true;
+   default:
+      return false;
+   }
+}
+
+/* Bytes wc_hwtl_fetch() reads; 0 for a format it does not decode. */
+static unsigned
+wc_hwtl_format_size(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:	return 16;
+   case PIPE_FORMAT_R32G32B32_FLOAT:	return 12;
+   case PIPE_FORMAT_R32G32_FLOAT:	return 8;
+   case PIPE_FORMAT_R32_FLOAT:		return 4;
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:	return 4;
+   case PIPE_FORMAT_R8G8B8_UNORM:	return 3;
+   default:				return 0;
+   }
+}
+
+/* The IVA carries three position floats and nothing else, so only these two
+ * formats can be handed to the geometry engine unchanged. */
+static bool
+wc_hwtl_position_format(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_R32G32B32_FLOAT || f == PIPE_FORMAT_R32G32_FLOAT;
+}
+
+static void
+wc_hwtl_apply(const struct wc_hwtl_slot *s, const float in[4], float out[4])
+{
+   unsigned i;
+
+   for (i = 0; i < 4; i++)
+      out[i] = s->bias[i] + s->a[i][0] * in[0] + s->a[i][1] * in[1] +
+               s->a[i][2] * in[2] + s->a[i][3] * in[3];
+}
+
+static bool
+wc_hwtl_is_identity(const struct wc_hwtl_slot *s)
+{
+   unsigned i, j;
+
+   for (i = 0; i < 4; i++) {
+      if (s->bias[i] != 0.0f)
+         return false;
+      for (j = 0; j < 4; j++)
+         if (s->a[i][j] != (i == j ? 1.0f : 0.0f))
+            return false;
+   }
+   return true;
+}
+
+/* Sequence positions of the three corners of triangle `tri` of `mode`. */
+static void
+wc_hwtl_triangle(enum mesa_prim mode, unsigned tri, unsigned v[3])
+{
+   switch (mode) {
+   case MESA_PRIM_TRIANGLE_STRIP:
+      /* Odd triangles swap two corners so the winding does not alternate. */
+      if (tri & 1u) {
+         v[0] = tri + 1; v[1] = tri; v[2] = tri + 2;
+      } else {
+         v[0] = tri; v[1] = tri + 1; v[2] = tri + 2;
+      }
+      return;
+   case MESA_PRIM_TRIANGLE_FAN:
+   case MESA_PRIM_POLYGON:
+      v[0] = 0; v[1] = tri + 1; v[2] = tri + 2;
+      return;
+   case MESA_PRIM_QUADS:
+      v[0] = (tri >> 1) * 4u;
+      v[1] = v[0] + ((tri & 1u) ? 2u : 1u);
+      v[2] = v[0] + ((tri & 1u) ? 3u : 2u);
+      return;
+   case MESA_PRIM_QUAD_STRIP:
+      v[0] = (tri >> 1) * 2u;
+      if (tri & 1u) {
+         v[1] = v[0] + 3u; v[2] = v[0] + 2u;
+      } else {
+         v[1] = v[0] + 1u; v[2] = v[0] + 3u;
+      }
+      return;
+   default:				/* MESA_PRIM_TRIANGLES */
+      v[0] = tri * 3u; v[1] = v[0] + 1u; v[2] = v[0] + 2u;
+      return;
+   }
+}
+
+/* How many triangles `count` vertices of `mode` decompose into; 0 when the mode
+ * is not one this path emits. */
+static unsigned
+wc_hwtl_triangle_count(enum mesa_prim mode, unsigned count)
+{
+   switch (mode) {
+   case MESA_PRIM_TRIANGLES:
+      return count / 3u;
+   case MESA_PRIM_TRIANGLE_STRIP:
+   case MESA_PRIM_TRIANGLE_FAN:
+   case MESA_PRIM_POLYGON:
+      return count >= 3u ? count - 2u : 0u;
+   case MESA_PRIM_QUADS:
+      return (count / 4u) * 2u;
+   case MESA_PRIM_QUAD_STRIP:
+      return count >= 4u ? ((count / 2u) - 1u) * 2u : 0u;
+   default:
+      return 0u;
+   }
+}
+
+static unsigned
+wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
+                unsigned start, int bias, unsigned seq)
+{
+   int64_t v;
+
+   if (!info->index_size)
+      return start + seq;
+   switch (info->index_size) {
+   case 1:
+      v = ((const uint8_t *)idx)[start + seq];
+      break;
+   case 2:
+      v = ((const uint16_t *)idx)[start + seq];
+      break;
+   default:
+      v = ((const uint32_t *)idx)[start + seq];
+      break;
+   }
+   v += bias;
+   return v < 0 ? 0u : (unsigned)v;
+}
+
+static void
+wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
+{
+   wildcat_drops.hwtl_fallbacks++;
+   if (!wvr->warned_hwtl) {
+      wvr->warned_hwtl = true;
+      mesa_logw("wildcat: hardware T&L declined for this draw (%s); it goes "
+                "through the draw module instead (further ones are counted, "
+                "not logged)\n", reason);
+   }
+}
+
+/*
+ * Try to emit one draw entirely on the geometry engine.  Returns true when the
+ * draw was emitted; false means nothing was submitted and the caller must run
+ * the draw module.
+ */
+static bool
+wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
+                  const struct pipe_draw_info *info,
+                  const struct pipe_draw_start_count_bias *draw_one)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   const struct pipe_rasterizer_state *rast = sp->rasterizer;
+   const struct pipe_viewport_state *vp;
+   struct draw_context *draw = sp->draw;
+   struct wc_hwtl_slot pos = {0}, col = {0}, tex = {0};
+   struct wc_hwtl_attr pos_attr, col_attr, tex_attr;
+   unsigned target_width, target_height, fb_width, fb_height;
+   struct wc3c_fragment_state fragment;
+   float packed[WC3C_MAX_PRIM_TRI_VERTICES * WC3C_MAX_FLOATS_PER_VERTEX];
+   float hw[16], ascale[3], aoffset[3], flat[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+   const void *idx = NULL;
+   unsigned nin, ntris, emitted = 0, stride = 0, max_index = UINT_MAX, i, j;
+   int pos_slot, col_slot, tex_slot;
+   bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
+   bool pos_is_2d, col_is_constant, col_is_passthrough, tex_is_passthrough;
+
+   if (!wvr->cs.hwtl_supported) {
+      wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
+      return false;
+   }
+   if (!rast || !sp->velems || !sp->vs || sp->gs || sp->num_so_targets) {
+      wildcat_hwtl_fallback(wvr, "geometry shader, stream output or no state");
+      return false;
+   }
+   /*
+    * Occlusion and pipeline-statistics queries are counted by the draw module
+    * and by softpipe's quad pipeline, neither of which runs here.  Bypassing
+    * them would return silently wrong counts, so keep those draws on the
+    * software path.
+    */
+   if (sp->active_query_count || sp->active_statistics_queries) {
+      wildcat_hwtl_fallback(wvr, "a query is counting this draw");
+      return false;
+   }
+   /*
+    * State the geometry engine either cannot do or that the draw module is
+    * still doing for us.  Flat shading in particular is a draw-module stage
+    * that rewrites vertex colours during decomposition, so a flat-shaded
+    * primitive has to keep going through it.
+    */
+   if (rast->flatshade || rast->rasterizer_discard || rast->clip_halfz ||
+       rast->clip_plane_enable || rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+       rast->fill_back != PIPE_POLYGON_MODE_FILL) {
+      wildcat_hwtl_fallback(wvr, "flat shade, polygon mode, user clip planes "
+                            "or rasterizer discard");
+      return false;
+   }
+   if (info->instance_count != 1 || info->primitive_restart) {
+      wildcat_hwtl_fallback(wvr, "instancing or primitive restart");
+      return false;
+   }
+   ntris = wc_hwtl_triangle_count(info->mode, draw_one->count);
+   if (!ntris) {
+      wildcat_hwtl_fallback(wvr, "not a triangle-producing primitive");
+      return false;
+   }
+
+   /* Texture state first: it decides the vertex layout, exactly as it does on
+    * the draw-module path (see wildcat_vbuf_get_vertex_info). */
+   {
+      int64_t t0 = os_time_get_nano();
+
+      wildcat_vbuf_sync_texture(wvr);
+      wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
+   }
+   textured = wildcat_cs_textured(&wvr->cs);
+
+   /*
+    * Probe the shader, unless the last probe still applies.  Everything the
+    * recovered maps depend on is in the key; see struct wc_hwtl_cache.
+    */
+   {
+      struct wc_hwtl_cache key = {0};
+      const struct draw_buffer_info *cb =
+         &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+
+      key.vs = draw->vs.vertex_shader;
+      key.cptr = cb->ptr;
+      key.csize = cb->size;
+      key.clamp = rast->clamp_vertex_color;
+      if (cb->ptr && cb->size && cb->size <= WC_HWTL_MAX_CONST_BYTES)
+         key.chash = wc_hwtl_hash(cb->ptr, cb->size);
+
+      if (wvr->hwtl_cache.valid && key.vs == wvr->hwtl_cache.vs &&
+          key.cptr == wvr->hwtl_cache.cptr &&
+          key.csize == wvr->hwtl_cache.csize &&
+          key.chash == wvr->hwtl_cache.chash &&
+          key.clamp == wvr->hwtl_cache.clamp &&
+          key.csize <= WC_HWTL_MAX_CONST_BYTES) {
+         nin = wvr->hwtl_cache.nin;
+         pos = wvr->hwtl_pos;
+         col = wvr->hwtl_col;
+         tex = wvr->hwtl_tex;
+         pos_slot = wvr->hwtl_cache.pos_slot;
+         col_slot = wvr->hwtl_cache.col_slot;
+         tex_slot = wvr->hwtl_cache.tex_slot;
+         wildcat_drops.hwtl_probe_hits++;
+         goto probed;
+      }
+      wvr->hwtl_cache = key;		/* valid is set once the probe passes */
+      wvr->hwtl_cache.valid = false;
+   }
+
+   nin = wc_hwtl_run_probe(wvr);
+   if (!nin) {
+      wildcat_hwtl_fallback(wvr, "the vertex shader cannot be probed");
+      return false;
+   }
+   wildcat_drops.hwtl_probes++;
+   pos_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
+   col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_COLOR, 0);
+   if (col_slot < 0)
+      col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
+   /* Extracted whether or not texturing is on, so `textured` need not be part
+    * of the cache key; it only decides whether the result is used. */
+   tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD, 0);
+   if (tex_slot < 0)
+      tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC, 0);
+   if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT ||
+       !wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos) || !pos.linear) {
+      wildcat_hwtl_fallback(wvr, "position is not an affine function of one "
+                            "vertex attribute");
+      return false;
+   }
+   /* Check set 1 for colour: it is the clamped output. */
+   if (col_slot >= 0 && (unsigned)col_slot < WC_HWTL_MAX_OUT)
+      wc_hwtl_extract(wvr, nin, (unsigned)col_slot,
+                      rast->clamp_vertex_color ? 1u : 0u, &col);
+   if (col_slot >= 0 && !col.present) {
+      wildcat_hwtl_fallback(wvr, "the colour output is not affine");
+      return false;
+   }
+   if (tex_slot >= 0 && (unsigned)tex_slot < WC_HWTL_MAX_OUT)
+      wc_hwtl_extract(wvr, nin, (unsigned)tex_slot, 0, &tex);
+
+   wvr->hwtl_pos = pos;
+   wvr->hwtl_col = col;
+   wvr->hwtl_tex = tex;
+   wvr->hwtl_cache.nin = nin;
+   wvr->hwtl_cache.pos_slot = pos_slot;
+   wvr->hwtl_cache.col_slot = col_slot;
+   wvr->hwtl_cache.tex_slot = tex_slot;
+   wvr->hwtl_cache.valid = true;
+
+probed:
+   /* Same rule as the draw-module path: no COLOR varying means the colour is
+    * a fragment constant, and only a lone vec4 can be claimed as one.  This is
+    * NOT cached -- the fragment constant changes independently of the vertex
+    * shader's constants. */
+   wildcat_vbuf_flat_color(wvr, col_slot >= 0);
+   if (!textured)
+      tex_slot = -1;
+   if (tex_slot >= 0) {
+      /*
+       * The ST layout has no q, so a projective texture coordinate cannot be
+       * expressed.  Every real vertex fetches w = 1, so the q output is
+       * constant 1 exactly when it does not depend on x, y or z and its own
+       * w column plus the constant term come to 1 -- which is what an ordinary
+       * passthrough (a[3][3] = 1, bias = 0) gives.
+       */
+      if (!tex.present || tex.a[3][0] != 0.0f || tex.a[3][1] != 0.0f ||
+          tex.a[3][2] != 0.0f || tex.a[3][3] + tex.bias[3] != 1.0f) {
+         wildcat_hwtl_fallback(wvr, "the texture coordinate is projective or "
+                               "not affine");
+         return false;
+      }
+   }
+
+   /* Resolve each attribute to a base pointer and a stride. */
+   {
+      const struct sp_velems_state *ve = sp->velems;
+      const unsigned needed[3] = { pos.src,
+                                   col.present && col.linear ? col.src : pos.src,
+                                   tex.present && tex.linear ? tex.src : pos.src };
+      struct wc_hwtl_attr *dst[3] = { &pos_attr, &col_attr, &tex_attr };
+
+      for (i = 0; i < 3; i++) {
+         const struct pipe_vertex_element *e;
+         const struct pipe_vertex_buffer *vb;
+         const uint8_t *base;
+
+         if (needed[i] >= ve->count) {
+            wildcat_hwtl_fallback(wvr, "a shader input has no vertex element");
+            return false;
+         }
+         e = &ve->velem[needed[i]];
+         if (e->instance_divisor || e->vertex_buffer_index >=
+                                    sp->num_vertex_buffers) {
+            wildcat_hwtl_fallback(wvr, "instanced or unbound vertex element");
+            return false;
+         }
+         vb = &sp->vertex_buffer[e->vertex_buffer_index];
+         base = vb->is_user_buffer ? (const uint8_t *)vb->buffer.user :
+                (vb->buffer.resource ?
+                 (const uint8_t *)softpipe_resource_data(vb->buffer.resource) :
+                 NULL);
+         if (!base || !e->src_stride) {
+            wildcat_hwtl_fallback(wvr, "an unmapped or zero-stride vertex "
+                                  "buffer");
+            return false;
+         }
+         dst[i]->base = base + vb->buffer_offset + e->src_offset;
+         dst[i]->stride = e->src_stride;
+         dst[i]->format = (enum pipe_format)e->src_format;
+         dst[i]->max_index = UINT_MAX;
+         if (!vb->is_user_buffer) {
+            unsigned esize = wc_hwtl_format_size(dst[i]->format);
+            unsigned span = vb->buffer_offset + e->src_offset + esize;
+            unsigned size = vb->buffer.resource->width0;
+
+            if (!esize || span > size) {
+               wildcat_hwtl_fallback(wvr, "a vertex element outside its "
+                                     "buffer");
+               return false;
+            }
+            dst[i]->max_index = (size - span) / e->src_stride;
+         }
+      }
+      max_index = MIN3(pos_attr.max_index, col_attr.max_index,
+                       tex_attr.max_index);
+   }
+   if (!wc_hwtl_position_format(pos_attr.format)) {
+      wildcat_hwtl_fallback(wvr, "the position array is not 2 or 3 floats");
+      return false;
+   }
+   pos_is_2d = pos_attr.format == PIPE_FORMAT_R32G32_FLOAT;
+
+   if (info->index_size) {
+      idx = info->has_user_indices ? info->index.user :
+            (info->index.resource ?
+             softpipe_resource_data(info->index.resource) : NULL);
+      if (!idx) {
+         wildcat_hwtl_fallback(wvr, "an unmapped index buffer");
+         return false;
+      }
+   }
+
+   if (!wildcat_vbuf_target(wvr, &target_width, &target_height,
+                            &fb_width, &fb_height))
+      return true;		/* nothing to draw, and not a fallback */
+
+   vp = &draw->viewports[0];
+   flip_y = vp->scale[1] < 0.0f;
+   wvr->last_flip_y = flip_y;
+
+   /*
+    * Fold the client viewport and depth range into the matrix.
+    *
+    * The hardware viewport packet keeps its proved full-surface form, so the
+    * transform has to end in the same normalized device coordinates the
+    * draw-module path computes by hand:
+    *
+    *   x_ndc = 2 * (sx * x + tx) / fb_width - 1
+    *   y_ndc = 1 - 2 * (sy * y + ty) / fb_height     when the client flips y
+    *   z_ndc = 2 * (sz * z + tz) - 1
+    *
+    * which is an affine map on NDC, hence a scale of the clip row plus a
+    * multiple of the w row.  With the usual full-surface viewport it is exactly
+    * the identity, so this cannot perturb the common case.
+    */
+   ascale[0] = 2.0f * vp->scale[0] / (float)fb_width;
+   aoffset[0] = 2.0f * vp->translate[0] / (float)fb_width - 1.0f;
+   if (flip_y) {
+      ascale[1] = -2.0f * vp->scale[1] / (float)fb_height;
+      aoffset[1] = 1.0f - 2.0f * vp->translate[1] / (float)fb_height;
+   } else {
+      ascale[1] = 2.0f * vp->scale[1] / (float)fb_height;
+      aoffset[1] = 2.0f * vp->translate[1] / (float)fb_height - 1.0f;
+   }
+   ascale[2] = 2.0f * vp->scale[2];
+   aoffset[2] = 2.0f * vp->translate[2] - 1.0f;
+
+   /*
+    * pos.a is the map from the raw attribute (x, y, z, w) to clip space, and a
+    * 2- or 3-component float array always fetches w = 1, so column 3 folds into
+    * the constant term.  The stream order is row-major for a column vector,
+    * which is what pos.a already is.
+    */
+   for (i = 0; i < 3; i++) {
+      for (j = 0; j < 3; j++)
+         hw[i * 4 + j] = ascale[i] * pos.a[i][j] + aoffset[i] * pos.a[3][j];
+      hw[i * 4 + 3] = ascale[i] * (pos.a[i][3] + pos.bias[i]) +
+                      aoffset[i] * (pos.a[3][3] + pos.bias[3]);
+   }
+   for (j = 0; j < 3; j++)
+      hw[12 + j] = pos.a[3][j];
+   hw[15] = pos.a[3][3] + pos.bias[3];
+   if (pos_is_2d) {
+      /* z is fetched as 0, so its column can never contribute. */
+      for (i = 0; i < 4; i++)
+         hw[i * 4 + 2] = 0.0f;
+   }
+
+   /*
+    * Culling.  The hardware's device space is bottom-origin, which is GL's
+    * window space, while rast->front_ccw is expressed in Gallium's framebuffer
+    * space -- st flips it for a Y_0_BOTTOM target, which is the same condition
+    * that makes the viewport y scale positive.  Undoing that recovers
+    * glFrontFace, which is what the hardware wants.
+    */
+   cull_on = rast->cull_face != PIPE_FACE_NONE;
+   if (rast->cull_face == PIPE_FACE_FRONT_AND_BACK)
+      return true;		/* GL draws nothing at all */
+   cull_front = rast->cull_face == PIPE_FACE_FRONT;
+   front_ccw = flip_y ? rast->front_ccw : !rast->front_ccw;
+
+   if (!wildcat_vbuf_fragment_state(wvr, &fragment))
+      return true;
+   if (!wildcat_vbuf_scissor(wvr, &fragment, target_width, target_height,
+                             fb_width, fb_height, flip_y))
+      return true;
+   wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
+                                 rast->offset_scale, rast->offset_units);
+   wildcat_cs_set_transform(&wvr->cs, hw);
+   wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
+
+   if (wildcat_cs_begin(&wvr->cs, target_width, target_height, &fragment))
+      return true;
+
+   /* The constant-colour cases can be resolved once for the whole draw. */
+   {
+      const float *cc = col_slot < 0 ? wvr->flat_color :
+                        (col.linear ? NULL : col.bias);
+
+      if (cc) {
+         memcpy(flat, cc, sizeof(flat));
+         if (rast->clamp_vertex_color)
+            for (i = 0; i < 4; i++)
+               flat[i] = SATURATE(flat[i]);
+      }
+      col_is_constant = cc != NULL;
+   }
+   col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
+   tex_is_passthrough = tex_slot < 0 || (tex.linear && wc_hwtl_is_identity(&tex));
+
+   while (emitted < ntris) {
+      unsigned chunk = MIN2(ntris - emitted, WC3C_MAX_PRIM_TRI_VERTICES / 3u);
+      int64_t pack_t0;
+      unsigned t, c, n = 0;
+
+      if (!wildcat_cs_room_for(&wvr->cs, chunk * 3u)) {
+         if (wildcat_cs_submit(&wvr->cs))
+            return true;
+         if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                              &fragment))
+            return true;
+         continue;
+      }
+
+      /* Both are re-derived from the same fragment state every begin, but read
+       * them back rather than assume they survived the re-emit. */
+      rgba = wvr->cs.rgba_vertices;
+      stride = textured ? (rgba ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
+                                  WC3C_ST_FLOATS_PER_VERTEX)
+                        : (rgba ? WC3C_RGBA_FLOATS_PER_VERTEX :
+                                  WC3C_FLOATS_PER_VERTEX);
+
+      pack_t0 = os_time_get_nano();
+      for (t = 0; t < chunk; t++) {
+         unsigned seq[3];
+
+         wc_hwtl_triangle(info->mode, emitted + t, seq);
+         for (c = 0; c < 3; c++, n++) {
+            float *o = &packed[n * stride];
+            unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
+                                               draw_one->index_bias, seq[c]),
+                               max_index);
+            float in[4], v[4];
+            unsigned base = 0;
+
+            if (textured) {
+               if (tex_slot < 0) {
+                  o[0] = o[1] = 0.0f;
+               } else {
+                  if (!wc_hwtl_fetch(&tex_attr, vi, in))
+                     goto unsupported_format;
+                  if (tex_is_passthrough) {
+                     o[0] = in[0] * wvr->tex_s_scale;
+                     o[1] = in[1] * wvr->tex_t_scale;
+                  } else {
+                     wc_hwtl_apply(&tex, in, v);
+                     o[0] = v[0] * wvr->tex_s_scale;
+                     o[1] = v[1] * wvr->tex_t_scale;
+                  }
+               }
+               base = 2;
+            }
+
+            if (col_is_constant) {
+               memcpy(v, flat, sizeof(v));
+            } else {
+               if (!wc_hwtl_fetch(&col_attr, vi, in))
+                  goto unsupported_format;
+               if (col_is_passthrough)
+                  memcpy(v, in, sizeof(v));
+               else
+                  wc_hwtl_apply(&col, in, v);
+               /* The draw module clamps colour outputs under this flag, so
+                * the hardware path has to produce the same values. */
+               if (rast->clamp_vertex_color)
+                  for (i = 0; i < 4; i++)
+                     v[i] = SATURATE(v[i]);
+            }
+            o[base + 0] = v[0];
+            o[base + 1] = v[1];
+            o[base + 2] = v[2];
+            if (rgba)
+               o[base + 3] = v[3];
+
+            if (!wc_hwtl_fetch(&pos_attr, vi, in))
+               goto unsupported_format;
+            o[stride - 3] = in[0];
+            o[stride - 2] = in[1];
+            o[stride - 1] = pos_is_2d ? 0.0f : in[2];
+         }
+      }
+      wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+
+      if (wildcat_cs_triangles(&wvr->cs, packed, chunk * 3u))
+         return true;
+      wildcat_drops.draws_submitted++;
+      wildcat_drops.hwtl_triangles += chunk;
+      emitted += chunk;
+   }
+
+   {
+      int64_t t0 = os_time_get_nano();
+
+      wildcat_cs_submit(&wvr->cs);
+      wildcat_drops.draw_ns += os_time_get_nano() - t0;
+   }
+   wildcat_drops.hwtl_draws++;
+   return true;
+
+unsupported_format:
+   /*
+    * Reached only from inside the packing loop, so part of this draw may
+    * already be in the open stream.  Close it rather than leave a half-built
+    * primitive behind, and report the whole draw as dropped: silently emitting
+    * the prefix would be worse than either alternative.
+    */
+   wildcat_cs_submit(&wvr->cs);
+   wildcat_drops.hwtl_bad_format++;
+   if (!wvr->warned_hwtl_format) {
+      wvr->warned_hwtl_format = true;
+      mesa_logw("wildcat: a vertex array format this path does not decode "
+                "(position %u, colour %u, texcoord %u); the rest of the draw "
+                "is dropped (further ones are counted, not logged)\n",
+                (unsigned)pos_attr.format, (unsigned)col_attr.format,
+                (unsigned)tex_attr.format);
+   }
+   return true;
+}
+
+static void
+wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                 unsigned drawid_offset,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr && wildcat_hwtl_enabled() && num_draws == 1 && !indirect &&
+       draws[0].count && info->instance_count) {
+      struct softpipe_context *sp = wvr->softpipe;
+
+      /*
+       * softpipe's own preamble, because the hardware path reads the derived
+       * state -- the mapped constants and the vertex shader the probe runs --
+       * directly.  Re-running it costs nothing on the fallback below, where
+       * sp->dirty is clear by then.
+       */
+      if (sp->dirty)
+         softpipe_update_derived(sp, u_reduced_prim(info->mode));
+
+      if (wildcat_hwtl_draw(wvr, info, &draws[0]))
+         return;
+   }
+
+   if (wvr)
+      wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                             num_draws);
+   else
+      softpipe_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
 }
 
 /*
@@ -2032,6 +3051,14 @@ wildcat_vbuf_install(struct pipe_context *context)
    context->flush = wildcat_flush;
    wvr->fallback_clear = context->clear;
    context->clear = wildcat_clear;
+   /*
+    * Hardware T&L takes the whole draw, so it has to sit above the draw module
+    * rather than behind it -- the vbuf_render backend above only ever sees
+    * vertices the draw module has already transformed.  A draw the geometry
+    * engine cannot take is handed straight back to the saved hook.
+    */
+   wvr->fallback_draw_vbo = context->draw_vbo;
+   context->draw_vbo = wildcat_draw_vbo;
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
