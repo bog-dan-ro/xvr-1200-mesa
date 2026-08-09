@@ -50,6 +50,20 @@ struct wildcat_cs {
    /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
    struct wc3c_polygon_offset_state poly_offset;
    bool polygon_offset_supported;
+
+   /*
+    * Hardware transform and cull (ABI 1.16).
+    *
+    * `transform_valid` says the next state block carries `transform` instead of
+    * the identity, i.e. the client is submitting object-space positions and
+    * letting the geometry engine transform, divide and viewport-map them.
+    * `cull` selects the execution function as well as the three cull packets,
+    * so both must be set before wildcat_cs_begin.
+    */
+   bool hwtl_supported;
+   bool transform_valid;
+   float transform[16];
+   struct wc3c_cull_state cull;
    bool readback_supported;
    bool scissor_supported;
    /* Largest TEX_UPLOAD texel payload the kernel will take, from
@@ -145,6 +159,22 @@ void wildcat_cs_disable_texture(struct wildcat_cs *cs);
 /* Store the GL polygon-offset state; emitted by the next begin. */
 void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
                                    float factor, float units);
+
+/*
+ * Combined transform for the next begin.  `m` is 16 floats in stream order --
+ * row-major for a column vector, the transpose of GL's glLoadMatrixf order; see
+ * wc3c_emit_transform.  NULL restores the identity, which is what a client
+ * submitting clip-space positions wants.
+ */
+void wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m);
+
+/*
+ * Backface culling for the next begin.  `front_ccw` is the winding in the
+ * hardware's bottom-origin device space, which is where glFrontFace is defined
+ * -- not Gallium's y-down framebuffer space.
+ */
+void wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
+                         bool front_ccw);
 
 /*
  * Copy a rectangle of the render target into `dst` as canonical XRGB8888,
