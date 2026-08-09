@@ -374,6 +374,25 @@ wildcat_trace_enabled(void)
 }
 
 /*
+ * WILDCAT_SHADOW_DEPTH: keep filling softpipe's shadow depth/stencil surface on
+ * every clear, the way this driver did before the clear was made conditional.
+ * Nothing in the native path writes or reads that surface -- softpipe never
+ * rasterises here and readback is colour-only -- so the fill was pure cost,
+ * measured at 14.1% of an ioquake3 frame.  The knob exists so the old and new
+ * behaviour can be A/B'd on one build, and as an escape hatch if some path
+ * turns out to depend on a depth read returning the clear constant.
+ */
+static bool
+wildcat_shadow_depth_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_SHADOW_DEPTH", false);
+   return cached != 0;
+}
+
+/*
  * WILDCAT_FORCE: bisect a draw's effective state, to find which piece of it is
  * what makes something invisible.  Comma-free single keywords:
  *   nodepth  - force depth_test off
@@ -1617,8 +1636,30 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
                 scissor_state ? scissor_state->maxx : 0,
                 scissor_state ? scissor_state->maxy : 0);
 
-   wvr->fallback_clear(pipe, buffers, color_clear_mask, stencil_clear_mask,
-                       scissor_state, color, depth, stencil);
+   /*
+    * Decide whether the hardware clear will run BEFORE handing anything to
+    * softpipe, so the software clear can skip what the hardware is about to
+    * own.  The gates below used to run after an unconditional fallback_clear()
+    * of every buffer, which meant softpipe filled a shadow depth/stencil
+    * surface on every frame that nothing writes and nothing reads:
+    *
+    *   - our vbuf_render replaces softpipe's, so softpipe never rasterises
+    *     and never writes a depth value into that surface;
+    *   - the hardware owns and clears the real depth buffer
+    *     (DRM_WILDCAT_CLEAR_DEPTH below);
+    *   - wildcat_readback_into_map() only ever fills the bound COLOUR buffer
+    *     from hardware, so a depth resource is never read back either.
+    *
+    * Measured at 14.1% of a 1280x720 ioquake3 frame -- the largest single
+    * symbol in the profile (util_fill_zs_rect).  See
+    * findings/profile/profile_2026-08-09.md.
+    *
+    * The COLOUR shadow is deliberately still cleared: wildcat_readback_into_map()
+    * falls back to software content when the framebuffer is not the scanout
+    * surface, and that path is a real consumer.  It also costs nothing
+    * measurable.
+    */
+   bool hw_clear_ok = true;
 
    /* Falling back to the software clear alone is silent and looks exactly
     * like a permission or hardware failure from outside; say which gate
@@ -1628,7 +1669,8 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
       if (wildcat_trace_enabled())                                            \
          mesa_logw("wildcat: typed CLEAR skipped (%s); buffers 0x%x\n",       \
                    (reason), buffers);                                        \
-      return;                                                                 \
+      hw_clear_ok = false;                                                    \
+      goto software_clear;                                                    \
    } while (0)
 
    if (!(buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
@@ -1665,6 +1707,29 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
         scissor_state->maxx < fb_width || scissor_state->maxy < fb_height))
       WILDCAT_CLEAR_SKIP("scissored to a sub-rectangle");
 #undef WILDCAT_CLEAR_SKIP
+
+software_clear:
+   {
+      /*
+       * Whatever the hardware will not clear, softpipe still must.  Only the
+       * depth/stencil fill is dropped, and only when the typed CLEAR below is
+       * actually going to issue DRM_WILDCAT_CLEAR_DEPTH.
+       *
+       * WILDCAT_SHADOW_DEPTH=1 restores the old unconditional behaviour, so
+       * the two can be A/B'd on one build.
+       */
+      unsigned sw_buffers = buffers;
+
+      if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH) &&
+          !wildcat_shadow_depth_enabled())
+         sw_buffers &= ~(unsigned)PIPE_CLEAR_DEPTH;
+      if (sw_buffers)
+         wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
+                             stencil_clear_mask, scissor_state, color, depth,
+                             stencil);
+      if (!hw_clear_ok)
+         return;
+   }
 
    if (buffers & PIPE_CLEAR_COLOR0) {
       /* Canonical XRGB8888, which is what the CLEAR op takes. */
