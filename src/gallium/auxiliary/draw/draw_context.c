@@ -531,6 +531,17 @@ draw_wide_line_threshold(struct draw_context *draw, float threshold)
 
 
 /**
+ * Tells the draw module whether or not to implement line smoothing.
+ */
+void
+draw_enable_line_smooth(struct draw_context *draw, bool enable)
+{
+   draw_do_flush(draw, DRAW_FLUSH_STATE_CHANGE);
+   draw->pipeline.line_smooth = enable;
+}
+
+
+/**
  * Tells the draw module whether or not to implement line stipple.
  */
 void
@@ -633,7 +644,7 @@ draw_prepare_shader_outputs(struct draw_context *draw)
    draw_unfilled_prepare_outputs(draw, draw->pipeline.unfilled);
    if (draw->pipeline.aapoint)
       draw_aapoint_prepare_outputs(draw, draw->pipeline.aapoint);
-   if (draw->pipeline.aaline)
+   if (draw->pipeline.line_smooth && draw->pipeline.aaline)
       draw_aaline_prepare_outputs(draw, draw->pipeline.aaline);
 }
 

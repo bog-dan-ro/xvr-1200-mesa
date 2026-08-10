@@ -68,6 +68,7 @@
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
 #include "softpipe/sp_state.h"
+#include "tgsi/tgsi_parse.h"
 /* softpipe_resource(): its `timestamp` field is the write counter the resident
  * texture cache keys on.  Softpipe bumps it in transfer_unmap for every
  * PIPE_MAP_WRITE and uses it for the same purpose -- expiring its tile caches. */
@@ -80,6 +81,7 @@
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
+#include "util/format/u_format.h"
 
 #include "wildcat_cs.h"
 #include "wildcat_screen.h"
@@ -171,6 +173,10 @@ struct wc_hwtl_slot {
    float bias[4];
 };
 
+enum wildcat_tex_mode {
+   WILDCAT_TEX_MODE_RGBA,
+   WILDCAT_TEX_MODE_BITMAP_MASK,
+};
 
 struct wildcat_tex_entry {
    /*
@@ -195,11 +201,21 @@ struct wildcat_tex_entry {
     * cinematic does is re-specify one texture every frame.
     */
    unsigned generation;
-   uint32_t address;
-   uint32_t width, height;	/* padded POT extents == the allocation */
+   uint32_t address[6];
+   uint32_t target;		/* WC3C_TEX_TARGET_* sampler target */
+   uint32_t map_count;
+   uint32_t width, height, depth; /* padded POT allocation extents */
+   unsigned view_target;
+   unsigned view_format;
+   unsigned first_level, last_level;
+   unsigned first_layer, last_layer;
+   unsigned swizzle[4];
+   unsigned mirror_axes;
+   enum wildcat_tex_mode mode;
    /* Texcoord scale onto the padded image, recovered on a hit so the scale
     * follows the texture rather than the last upload. */
-   float s_scale, t_scale;
+   float s_scale, t_scale, r_scale;
+   float s_bias, t_bias, r_bias;
    uint64_t last_use;		/* LRU clock stamp */
 };
 
@@ -214,6 +230,17 @@ struct wildcat_vbuf_render {
     * texture is already POT and normalized. */
    float tex_s_scale;
    float tex_t_scale;
+   float tex_r_scale;
+   float tex_s_bias;
+   float tex_t_bias;
+   float tex_r_bias;
+   /* The exact st/mesa glBitmap shader is represented as white RGB plus a
+    * binary alpha mask.  Fragment state consumes this flag to discard the
+    * clear mask pixels while MODULATE preserves the saved raster colour. */
+   bool bitmap_mask;
+   /* An RGB-only target does not store alpha, so alpha can carry bitmap
+    * coverage even when the saved raster colour has alpha zero. */
+   bool bitmap_alpha_carrier;
    /* The resident set.  See struct wildcat_tex_entry. */
    struct wildcat_tex_entry tex_cache[WILDCAT_TEX_CACHE_SLOTS];
    uint64_t tex_clock;
@@ -884,13 +911,29 @@ wildcat_vbuf_wrap(unsigned pipe_wrap)
 {
    switch (pipe_wrap) {
    case PIPE_TEX_WRAP_CLAMP:
-   case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
       return WC3C_TEXWRAP_CLAMP;
    case PIPE_TEX_WRAP_CLAMP_TO_EDGE:
       return WC3C_TEXWRAP_CLAMP_TO_EDGE;
+   case PIPE_TEX_WRAP_CLAMP_TO_BORDER:
+      return WC3C_TEXWRAP_CLAMP_TO_BORDER;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP:
+      return WC3C_TEXWRAP_CLAMP;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE:
+      return WC3C_TEXWRAP_CLAMP_TO_EDGE;
+   case PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER:
+      return WC3C_TEXWRAP_CLAMP_TO_BORDER;
    default:
       return WC3C_TEXWRAP_REPEAT;
    }
+}
+
+static bool
+wildcat_vbuf_wrap_mirrored(unsigned pipe_wrap)
+{
+   return pipe_wrap == PIPE_TEX_WRAP_MIRROR_REPEAT ||
+          pipe_wrap == PIPE_TEX_WRAP_MIRROR_CLAMP ||
+          pipe_wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE ||
+          pipe_wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER;
 }
 
 /* Store/load a float's representation in the host-order uint32_t stream
@@ -906,6 +949,22 @@ static inline float
 wildcat_packed_float(const uint32_t *src)
 {
    return uif(*src);
+}
+
+static unsigned
+wildcat_vbuf_texcoord_count(const struct wildcat_vbuf_render *wvr)
+{
+   return wildcat_cs_textured(&wvr->cs) ?
+      wc3c_tex_coord_components(wvr->cs.texture.target) : 0;
+}
+
+static unsigned
+wildcat_vbuf_hw_stride(const struct wildcat_vbuf_render *wvr, bool rgba)
+{
+   uint32_t stride, iva;
+
+   return wc3c_vertex_layout(wildcat_vbuf_texcoord_count(wvr), rgba,
+                             &stride, &iva) ? stride : 0;
 }
 
 /* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout.
@@ -924,20 +983,27 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
    const float *v = (const float *)(
       (const uint8_t *)(wvr->vertex_buffer) +
       (size_t)index * wvr->vertex_size);
-   const bool st = wildcat_cs_textured(&wvr->cs);
-   const unsigned colour = st ? 2 : 0;
+   const bool textured = wildcat_cs_textured(&wvr->cs);
+   const unsigned texcoords = wildcat_vbuf_texcoord_count(wvr);
+   const unsigned colour = texcoords;
    const unsigned position = colour + (rgba ? 4 : 3);
 
-   if (st) {
+   if (textured) {
       /* Attribute order in the draw module's vertex is position, colour,
        * texcoord; the hardware wants s,t first.  The scale maps GL's
        * coordinate space onto the power-of-two texture actually uploaded:
        * w/pot_w for a normalized 2D texture, 1/pot_w for a RECT one, whose
        * coordinates arrive in texels (see wildcat_vbuf_sync_texture). */
       wildcat_pack_float(&out[0], wvr->have_texcoord ?
-                         v[8] * wvr->tex_s_scale : 0.0f);
+                         v[8] * wvr->tex_s_scale + wvr->tex_s_bias :
+                         wvr->tex_s_bias);
       wildcat_pack_float(&out[1], wvr->have_texcoord ?
-                         v[9] * wvr->tex_t_scale : 0.0f);
+                         v[9] * wvr->tex_t_scale + wvr->tex_t_bias :
+                         wvr->tex_t_bias);
+      if (texcoords == 3)
+         wildcat_pack_float(&out[2], wvr->have_texcoord ?
+                            v[10] * wvr->tex_r_scale + wvr->tex_r_bias :
+                            wvr->tex_r_bias);
    }
    out += colour;
 
@@ -946,7 +1012,8 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
       wildcat_pack_float(&out[1], v[5]);
       wildcat_pack_float(&out[2], v[6]);
       if (rgba)
-         wildcat_pack_float(&out[3], v[7]);
+         wildcat_pack_float(&out[3],
+                            wvr->bitmap_alpha_carrier ? 1.0f : v[7]);
    } else {
       /* No COLOR varying: the constant colour captured in vertex_info (see
        * there).  Defaults to white when it could not be identified. */
@@ -954,7 +1021,9 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
       wildcat_pack_float(&out[1], wvr->flat_color[1]);
       wildcat_pack_float(&out[2], wvr->flat_color[2]);
       if (rgba)
-         wildcat_pack_float(&out[3], wvr->flat_color[3]);
+         wildcat_pack_float(&out[3],
+                            wvr->bitmap_alpha_carrier ? 1.0f :
+                            wvr->flat_color[3]);
    }
 
    out -= colour;
@@ -1146,6 +1215,53 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
 }
 
 static bool
+wildcat_vbuf_color_buffer_has_alpha(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   return fb->nr_cbufs && fb->cbufs[0].texture &&
+          util_format_has_alpha(fb->cbufs[0].texture->format);
+}
+
+/* __CGValidateFragmentRegisters' native mask: R is the low byte. */
+static uint32_t
+wildcat_vbuf_fragment_write_mask(unsigned mask, bool alpha_buffer)
+{
+   uint32_t native = 0;
+
+   if (mask & PIPE_MASK_R)
+      native |= 0x000000ff;
+   if (mask & PIPE_MASK_G)
+      native |= 0x0000ff00;
+   if (mask & PIPE_MASK_B)
+      native |= 0x00ff0000;
+   if ((mask & PIPE_MASK_A) && alpha_buffer)
+      native |= 0xff000000;
+   if (!alpha_buffer)
+      native |= 0xff000000;
+   return native;
+}
+
+/* CLEAR UAPI mask: canonical AARRGGBB, converted to native by the kernel. */
+static uint32_t
+wildcat_vbuf_clear_write_mask(unsigned mask, bool alpha_buffer)
+{
+   uint32_t canonical = 0;
+
+   if (mask & PIPE_MASK_R)
+      canonical |= 0x00ff0000;
+   if (mask & PIPE_MASK_G)
+      canonical |= 0x0000ff00;
+   if (mask & PIPE_MASK_B)
+      canonical |= 0x000000ff;
+   if ((mask & PIPE_MASK_A) && alpha_buffer)
+      canonical |= 0xff000000;
+   if (!alpha_buffer)
+      canonical |= 0xff000000;
+   return canonical;
+}
+
+static bool
 wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                             struct wc3c_fragment_state *state)
 {
@@ -1153,9 +1269,14 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       wvr->softpipe->depth_stencil;
    const struct pipe_blend_state *blend = wvr->softpipe->blend;
    const struct pipe_rt_blend_state *rt;
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    bool have_depth = wvr->softpipe->framebuffer.zsbuf.texture != NULL;
+   bool have_color = fb->nr_cbufs && fb->cbufs[0].texture;
+   bool have_alpha = have_color &&
+      util_format_has_alpha(fb->cbufs[0].texture->format);
    float alpha_ref;
 
+   wvr->bitmap_alpha_carrier = wvr->bitmap_mask && !have_alpha;
    memset(state, 0, sizeof(*state));
    state->depth_func = PIPE_FUNC_ALWAYS;
    state->alpha_func = PIPE_FUNC_ALWAYS;
@@ -1164,6 +1285,16 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    state->dst_rgb = WC3C_BLEND_ZERO;
    state->src_alpha = WC3C_BLEND_ONE;
    state->dst_alpha = WC3C_BLEND_ZERO;
+   if (wvr->cs.dest_alpha_supported) {
+      unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
+
+      if (!have_color)
+         mask = 0;
+      state->destination_alpha = 1;
+      state->alpha_buffer = have_alpha;
+      state->color_write_mask =
+         wildcat_vbuf_fragment_write_mask(mask, have_alpha);
+   }
 
    if (dsa) {
       if (have_depth) {
@@ -1179,6 +1310,24 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       else if (alpha_ref > 1.0f)
          alpha_ref = 1.0f;
       state->alpha_ref = (uint32_t)(alpha_ref * 255.0f + 0.5f);
+   }
+
+   /* st/mesa implements glBitmap as a sampled R8 mask, KILL_IF for a zero
+    * sample, and a constant saved raster colour.  The fixed-function Cougar
+    * path cannot execute that shader, so the upload stores the mask in alpha
+    * and this compare performs exactly its zero-sample discard.  A separate
+    * user alpha compare would require composing two predicates; leave that
+    * unsupported instead of silently weakening either one. */
+   if (wvr->bitmap_mask) {
+      if (state->alpha_test && state->alpha_func != PIPE_FUNC_ALWAYS)
+         return wildcat_vbuf_fragment_unsupported(wvr,
+            "glBitmap combined with a user alpha test is not exposed");
+      if (blend && blend->rt[0].blend_enable)
+         return wildcat_vbuf_fragment_unsupported(wvr,
+            "glBitmap mask discard with blending is not exposed");
+      state->alpha_test = 1;
+      state->alpha_func = PIPE_FUNC_GREATER;
+      state->alpha_ref = 0;
    }
 
    if (state->depth_test && !wvr->cs.depth_supported) {
@@ -1209,7 +1358,7 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
          "independent multiple-render-target blending is not exposed");
 
    rt = &blend->rt[0];
-   if (!(rt->colormask & PIPE_MASK_RGBA)) {
+   if (!state->destination_alpha && !(rt->colormask & PIPE_MASK_RGBA)) {
       /*
        * Every channel masked off is not a partial mask -- it is GL's
        * depth-only draw, and it is exactly what st's clear_with_quad() binds
@@ -1221,17 +1370,19 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
        * dropped quads in a 55 s menu run -- which is what made the menu's 3D
        * logo model fail its own LEQUAL test against the 2D background's z.
        *
-       * No colour write-mask register is in evidence, so express it on the
-       * already-proven blend path instead: ZERO*src + ONE*dst is bit-exact
-       * dst for unorm, so the colour buffer is untouched while the depth test
-       * and depth write run normally.  The application's own blend state is
-       * irrelevant here precisely because no colour is written.
+       * On kernels before ABI 1.20 no colour write-mask register is exposed,
+       * so express it on the already-proven blend path instead: ZERO*src +
+       * ONE*dst is bit-exact dst for unorm, so the colour buffer is untouched
+       * while the depth test and depth write run normally.  The application's
+       * own blend state is irrelevant here precisely because no colour is
+       * written.
        */
       state->blend = 1;
       state->blend_func = PIPE_BLEND_ADD;
       state->src_rgb = state->src_alpha = WC3C_BLEND_ZERO;
       state->dst_rgb = state->dst_alpha = WC3C_BLEND_ONE;
-   } else if ((rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB) {
+   } else if (!state->destination_alpha &&
+              (rt->colormask & PIPE_MASK_RGB) != PIPE_MASK_RGB) {
       char why[80];
 
       snprintf(why, sizeof(why),
@@ -1311,11 +1462,35 @@ wildcat_tex_slots(void)
 
 static struct wildcat_tex_entry *
 wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
-                      const struct pipe_resource *res)
+                      const struct pipe_sampler_view *view,
+                      unsigned mirror_axes, enum wildcat_tex_mode mode)
 {
-   for (unsigned i = 0; i < wildcat_tex_slots(); i++)
-      if (wvr->tex_cache[i].res == res)
+   const unsigned swizzle[4] = {
+      view ? view->swizzle_r : 0,
+      view ? view->swizzle_g : 0,
+      view ? view->swizzle_b : 0,
+      view ? view->swizzle_a : 0,
+   };
+
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
+      struct wildcat_tex_entry *e = &wvr->tex_cache[i];
+
+      if (!view) {
+         if (!e->res)
+            return e;
+         continue;
+      }
+      if (e->res == view->texture && e->view_target == view->target &&
+          e->view_format == view->format &&
+          e->first_level == view->u.tex.first_level &&
+          e->last_level == view->u.tex.last_level &&
+          e->first_layer == view->u.tex.first_layer &&
+          e->last_layer == view->u.tex.last_layer &&
+          e->mirror_axes == mirror_axes &&
+          e->mode == mode &&
+          !memcmp(e->swizzle, swizzle, sizeof(swizzle)))
          return &wvr->tex_cache[i];
+   }
    return NULL;
 }
 
@@ -1323,7 +1498,14 @@ static void
 wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
                       struct wildcat_tex_entry *e)
 {
-   wildcat_cs_tex_free(&wvr->cs, e->address, e->width, e->height);
+   const uint32_t allocation_target = e->target == WC3C_TEX_TARGET_3D ?
+      WC3C_TEX_TARGET_3D : WC3C_TEX_TARGET_2D;
+
+   for (unsigned i = 0; i < e->map_count; i++)
+      wildcat_cs_tex_free(&wvr->cs, allocation_target, e->address[i],
+                          e->width, e->height,
+                          allocation_target == WC3C_TEX_TARGET_3D ?
+                             e->depth : 1);
    pipe_resource_reference(&e->res, NULL);
    memset(e, 0, sizeof(*e));
 }
@@ -1402,24 +1584,47 @@ wildcat_vbuf_tex_dump(unsigned index, unsigned w, unsigned h, uint32_t address,
 
 static struct wildcat_tex_entry *
 wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
-                        struct pipe_resource *res, unsigned generation,
-                        unsigned pot_w, unsigned pot_h, const void *rgba,
-                        float s_scale, float t_scale)
+                        const struct pipe_sampler_view *view,
+                        unsigned generation, uint32_t target,
+                        unsigned pot_w, unsigned pot_h, unsigned pot_d,
+                        unsigned map_count, unsigned mirror_axes,
+                        enum wildcat_tex_mode mode,
+                        const void *rgba,
+                        float s_scale, float t_scale, float r_scale,
+                        float s_bias, float t_bias, float r_bias)
 {
-   struct wildcat_tex_entry *e = wildcat_vbuf_tex_find(wvr, res);
-   uint32_t address;
+   struct wildcat_tex_entry *e =
+      wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode);
+   const uint32_t allocation_target = target == WC3C_TEX_TARGET_3D ?
+      WC3C_TEX_TARGET_3D : WC3C_TEX_TARGET_2D;
+   const unsigned allocation_depth = allocation_target == WC3C_TEX_TARGET_3D ?
+      pot_d : 1;
+   const size_t map_bytes =
+      (size_t)pot_w * pot_h * allocation_depth * 4u;
+   const uint8_t *bytes = rgba;
+   uint32_t address[6] = {0};
+   unsigned allocated = 0;
 
    if (e) {
-      if (wildcat_cs_tex_upload(&wvr->cs, e->address, e->width, e->height,
-                                rgba)) {
-         wildcat_vbuf_tex_drop(wvr, e);
-         return NULL;
+      for (unsigned i = 0; i < e->map_count; i++) {
+         if (wildcat_cs_tex_upload(&wvr->cs, allocation_target,
+                                   e->address[i], e->width, e->height,
+                                   allocation_depth,
+                                   bytes + (size_t)i * map_bytes)) {
+            wildcat_vbuf_tex_drop(wvr, e);
+            return NULL;
+         }
+         wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width,
+                               e->height, e->address[i],
+                               bytes + (size_t)i * map_bytes);
       }
-      wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width, e->height,
-                            e->address, rgba);
       e->generation = generation;
       e->s_scale = s_scale;
       e->t_scale = t_scale;
+      e->r_scale = r_scale;
+      e->s_bias = s_bias;
+      e->t_bias = t_bias;
+      e->r_bias = r_bias;
       e->last_use = ++wvr->tex_clock;
       return e;
    }
@@ -1436,59 +1641,315 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    if (!e) {
       if (!wildcat_vbuf_tex_evict(wvr))
          return NULL;
-      e = wildcat_vbuf_tex_find(wvr, NULL);
+      e = wildcat_vbuf_tex_find(wvr, NULL, 0, WILDCAT_TEX_MODE_RGBA);
       assert(e);
    }
 
    /* The pool can be full even with slots free; give the allocator room by
-    * evicting until it takes, or until there is nothing left to evict. */
-   while (wildcat_cs_tex_alloc(&wvr->cs, pot_w, pot_h, &address)) {
+    * evicting until every map fits, or until there is nothing left to evict. */
+   while (allocated < map_count) {
+      if (!wildcat_cs_tex_alloc(&wvr->cs, allocation_target, pot_w, pot_h,
+                                allocation_depth, &address[allocated])) {
+         allocated++;
+         continue;
+      }
       if (errno != ENOSPC || !wildcat_vbuf_tex_evict(wvr))
-         return NULL;
-      /* Evicting may have taken the slot this entry pointed at. */
-      e = wildcat_vbuf_tex_find(wvr, NULL);
-      if (!e)
-         return NULL;
-   }
-   if (wildcat_cs_tex_upload(&wvr->cs, address, pot_w, pot_h, rgba)) {
-      wildcat_cs_tex_free(&wvr->cs, address, pot_w, pot_h);
-      return NULL;
+         goto fail;
    }
 
-   wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h, address,
-                         rgba);
-   pipe_resource_reference(&e->res, res);
+   for (unsigned i = 0; i < map_count; i++) {
+      if (wildcat_cs_tex_upload(&wvr->cs, allocation_target, address[i],
+                                pot_w, pot_h, allocation_depth,
+                                bytes + (size_t)i * map_bytes))
+         goto fail;
+      wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h,
+                            address[i], bytes + (size_t)i * map_bytes);
+   }
+
+   pipe_resource_reference(&e->res, view->texture);
    e->generation = generation;
-   e->address = address;
+   memcpy(e->address, address, sizeof(e->address));
+   e->target = target;
+   e->map_count = map_count;
    e->width = pot_w;
    e->height = pot_h;
+   e->depth = pot_d;
+   e->view_target = view->target;
+   e->view_format = view->format;
+   e->first_level = view->u.tex.first_level;
+   e->last_level = view->u.tex.last_level;
+   e->first_layer = view->u.tex.first_layer;
+   e->last_layer = view->u.tex.last_layer;
+   e->mirror_axes = mirror_axes;
+   e->mode = mode;
+   e->swizzle[0] = view->swizzle_r;
+   e->swizzle[1] = view->swizzle_g;
+   e->swizzle[2] = view->swizzle_b;
+   e->swizzle[3] = view->swizzle_a;
    e->s_scale = s_scale;
    e->t_scale = t_scale;
+   e->r_scale = r_scale;
+   e->s_bias = s_bias;
+   e->t_bias = t_bias;
+   e->r_bias = r_bias;
    e->last_use = ++wvr->tex_clock;
    return e;
+
+fail:
+   while (allocated)
+      wildcat_cs_tex_free(&wvr->cs, allocation_target,
+                          address[--allocated], pot_w, pot_h,
+                          allocation_depth);
+   return NULL;
+}
+
+static uint8_t
+wildcat_vbuf_swizzle_byte(const uint8_t rgba[4], unsigned swizzle)
+{
+   switch (swizzle) {
+   case PIPE_SWIZZLE_X:
+   case PIPE_SWIZZLE_Y:
+   case PIPE_SWIZZLE_Z:
+   case PIPE_SWIZZLE_W:
+      return rgba[swizzle];
+   case PIPE_SWIZZLE_1:
+      return 255;
+   default:
+      return 0;
+   }
+}
+
+static void
+wildcat_vbuf_swizzle_pixel(const struct pipe_sampler_view *view, uint8_t *p)
+{
+   const unsigned swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   uint8_t rgba[4];
+
+   memcpy(rgba, p, sizeof(rgba));
+   for (unsigned i = 0; i < 4; i++)
+      p[i] = wildcat_vbuf_swizzle_byte(rgba, swizzle[i]);
+}
+
+/* Decode one source slice through the sampler view, optionally prepend a
+ * reflected copy on S/T, then edge-pad it to POT.  The reflected+normal image
+ * turns mirror wrap into an affine coordinate map that the Cougar's ordinary
+ * REPEAT/CLAMP modes can sample exactly. */
+static bool
+wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
+                          const uint8_t *src, unsigned src_stride,
+                          unsigned width, unsigned height,
+                          unsigned pot_w, unsigned pot_h,
+                          bool mirror_s, bool mirror_t,
+                          enum wildcat_tex_mode mode, uint8_t *dst)
+{
+   const struct util_format_unpack_description *unpack =
+      util_format_unpack_description(view->format);
+   const unsigned dst_stride = pot_w * 4u;
+   const unsigned normal_x = mirror_s ? width : 0;
+   const unsigned normal_y = mirror_t ? height : 0;
+   const unsigned logical_w = width + normal_x;
+   const unsigned logical_h = height + normal_y;
+   unsigned mask_set = 0;
+
+   if (!unpack || (!unpack->unpack_rgba_8unorm &&
+                   !unpack->unpack_rgba_8unorm_rect))
+      return false;
+
+   util_format_unpack_rgba_8unorm_rect(
+      view->format,
+      dst + (size_t)normal_y * dst_stride + normal_x * 4u, dst_stride,
+      src, src_stride, width, height);
+   for (unsigned y = 0; y < height; y++) {
+      uint8_t *row = dst + (size_t)(normal_y + y) * dst_stride;
+
+      for (unsigned x = 0; x < width; x++) {
+         uint8_t *p = &row[(normal_x + x) * 4u];
+
+         wildcat_vbuf_swizzle_pixel(view, p);
+         if (mode == WILDCAT_TEX_MODE_BITMAP_MASK) {
+            /* st stores the transparent background as 0xff.  The matched
+             * shader computes sample.x != 0 and KILL_IFs its negation, so a
+             * zero sample is the set bitmap bit that survives. */
+            const uint8_t mask = p[0] ? 0 : 255;
+
+            p[0] = p[1] = p[2] = 255;
+            p[3] = mask;
+            mask_set += mask != 0;
+         }
+      }
+      if (mirror_s)
+         for (unsigned x = 0; x < width; x++)
+            memcpy(&row[x * 4u],
+                   &row[(normal_x + width - 1u - x) * 4u], 4u);
+      for (unsigned x = logical_w; x < pot_w; x++)
+         memcpy(&row[x * 4u], &row[(logical_w - 1u) * 4u], 4u);
+   }
+   if (mirror_t)
+      for (unsigned y = 0; y < height; y++)
+         memcpy(dst + (size_t)y * dst_stride,
+                dst + (size_t)(normal_y + height - 1u - y) * dst_stride,
+                dst_stride);
+   for (unsigned y = logical_h; y < pot_h; y++)
+      memcpy(dst + (size_t)y * dst_stride,
+             dst + (size_t)(logical_h - 1u) * dst_stride, dst_stride);
+   if (mode == WILDCAT_TEX_MODE_BITMAP_MASK && wildcat_trace_enabled())
+      mesa_logw("wildcat: bitmap mask %u/%u source texels set\n",
+                mask_set, width * height);
+   return true;
+}
+
+static bool
+wildcat_vbuf_bitmap_mask_shader(
+   const struct sp_fragment_shader_variant *fs)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0, immediate = 0;
+   int temporary = -1;
+   bool match = true;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 1 || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != 1 || info->const_buffers_declared != 1 ||
+       info->immediate_count != 2 || info->num_instructions != 6 ||
+       !info->uses_kill ||
+       info->opcode_count[TGSI_OPCODE_TEX] != 1 ||
+       info->opcode_count[TGSI_OPCODE_FSNE] != 1 ||
+       info->opcode_count[TGSI_OPCODE_AND] != 1 ||
+       info->opcode_count[TGSI_OPCODE_KILL_IF] != 1 ||
+       info->opcode_count[TGSI_OPCODE_MOV] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type == TGSI_TOKEN_TYPE_IMMEDIATE) {
+         const struct tgsi_full_immediate *imm =
+            &parse.FullToken.FullImmediate;
+
+         if (immediate == 0) {
+            match = imm->Immediate.DataType == TGSI_IMM_UINT32 &&
+                    imm->u[0].Uint == 0 && imm->u[1].Uint == 0 &&
+                    imm->u[2].Uint == 0 && imm->u[3].Uint == 0;
+         } else if (immediate == 1) {
+            match = imm->Immediate.DataType == TGSI_IMM_FLOAT32 &&
+                    imm->u[0].Float == 1.0f && imm->u[1].Float == 0.0f &&
+                    imm->u[2].Float == 0.0f && imm->u[3].Float == 0.0f;
+         } else {
+            match = false;
+         }
+         immediate++;
+         continue;
+      }
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      switch (instruction++) {
+      case 0:
+         match = op->Opcode == TGSI_OPCODE_TEX && op->Texture &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == 0;
+         temporary = inst->Dst[0].Register.Index;
+         break;
+      case 1:
+         match = op->Opcode == TGSI_OPCODE_FSNE &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temporary &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_X &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temporary &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[1].Register.File == TGSI_FILE_IMMEDIATE &&
+                 inst->Src[1].Register.Index == 0;
+         break;
+      case 2:
+         match = op->Opcode == TGSI_OPCODE_AND &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temporary &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temporary &&
+                 inst->Src[1].Register.File == TGSI_FILE_IMMEDIATE &&
+                 inst->Src[1].Register.Index == 1;
+         break;
+      case 3:
+         match = op->Opcode == TGSI_OPCODE_KILL_IF &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 1 &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temporary &&
+                 inst->Src[0].Register.Negate &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleZ == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_X;
+         break;
+      case 4:
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[0].Register.Index == 0;
+         break;
+      case 5:
+         match = op->Opcode == TGSI_OPCODE_END &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   return match && instruction == 6 && immediate == 2;
+}
+
+static uint32_t
+wildcat_vbuf_border_color(const struct pipe_sampler_view *view,
+                          const struct pipe_sampler_state *samp)
+{
+   uint8_t rgba[4], swizzled[4];
+   const unsigned swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+
+   for (unsigned i = 0; i < 4; i++) {
+      float f = samp ? samp->border_color.f[i] : 0.0f;
+
+      rgba[i] = (uint8_t)(CLAMP(f, 0.0f, 1.0f) * 255.0f + 0.5f);
+   }
+   for (unsigned i = 0; i < 4; i++)
+      swizzled[i] = wildcat_vbuf_swizzle_byte(rgba, swizzle[i]);
+   return swizzled[0] | (uint32_t)swizzled[1] << 8 |
+          (uint32_t)swizzled[2] << 16 | (uint32_t)swizzled[3] << 24;
 }
 
 /*
- * Publish the bound fragment sampler view to texture unit 0.
+ * Publish sampler view zero as canonical RGBA8 hardware storage.
  *
- * Gallium hands the driver a pipe_resource, and this hardware path needs the
- * texels in its own memory, so the level-0 image is read back and uploaded via
- * DRM_WILDCAT_TEX_ALLOC/TEX_UPLOAD.  Only what the hardware can actually be
- * told about is accepted:
- *
- *  - 2D, level 0 only.  There is no mipmap upload path, which is also why the
- *    mipmap min-filter codes are not exposed.
- *  - Power-of-two extents.  The sampler's configuration register carries only
- *    log2 of each extent, so a NPOT texture cannot be described to it at all
- *    (findings p3_texcoord_routing_registers_94_113 section 11).  A NPOT image
- *    is uploaded into the next power of two with its edges replicated, and the
- *    texcoords are scaled to match.
- *  - 8-bit RGBA or BGRA, which covers what the GL state tracker produces for
- *    GL_RGBA/GL_UNSIGNED_BYTE.
- *
- * Since ABI 1.15 the uploaded texture stays resident, keyed on the resource
- * pointer AND on softpipe's own write timestamp, so re-binding it costs nothing
- * and respecifying its texels re-uploads it.
+ * Formats, including the legacy A/L/LA/I families and block-compressed color
+ * formats, are decoded by Mesa's format library and then passed through the
+ * sampler view's swizzle.  1D is lowered to 2D height one; 3D uses the native
+ * 8x8x8 volume transport; cube uses the vendor's six-map bind record.  The
+ * selected first mip level is uploaded, with each axis edge-padded to a POT.
  */
 static void
 wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
@@ -1499,11 +1960,19 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    struct pipe_resource *res;
    struct pipe_transfer *xfer = NULL;
    struct wildcat_tex_entry *entry;
-   uint32_t wrap_s, wrap_t, min_filter, mag_filter;
-   uint8_t *rgba, *src;
-   unsigned x, y, pot_w, pot_h, generation;
-   float s_scale, t_scale;
-   bool bgra;
+   const struct util_format_unpack_description *unpack;
+   uint32_t wrap_s, wrap_t, wrap_r, min_filter, mag_filter, border_color;
+   uint32_t target;
+   uint8_t *rgba = NULL, *src;
+   unsigned level, width, height, depth, logical_w, logical_h, logical_d;
+   unsigned pot_w, pot_h, pot_d, pipe_wrap_s, pipe_wrap_t, pipe_wrap_r;
+   unsigned generation, map_count, first_layer, mirror_axes;
+   size_t plane_bytes, map_bytes, total_bytes;
+   float s_scale, t_scale, r_scale, s_bias, t_bias, r_bias;
+   bool converted = true, mirror_s, mirror_t, mirror_r;
+   enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
+
+   wvr->bitmap_mask = false;
 
    /*
     * The SHADER, not the bound views, says whether texturing is on:
@@ -1525,12 +1994,19 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       view = sp->sampler_views[MESA_SHADER_FRAGMENT][0];
    if (sp->num_samplers[MESA_SHADER_FRAGMENT] > 0)
       samp = sp->samplers[MESA_SHADER_FRAGMENT][0];
+   if (view && view->format == PIPE_FORMAT_R8_UNORM &&
+       wildcat_vbuf_bitmap_mask_shader(sp->fs_variant))
+      mode = WILDCAT_TEX_MODE_BITMAP_MASK;
 
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: sync_texture views=%u view=%p tex=%p enabled=%u\n",
+      mesa_logw("wildcat: sync_texture views=%u view=%p tex=%p enabled=%u "
+                "target=%u format=%u level=%u layer=%u mode=%u\n",
                 sp->num_sampler_views[MESA_SHADER_FRAGMENT], (void *)view,
                 (void *)(view ? view->texture : NULL),
-                wvr->cs.texture.enabled);
+                wvr->cs.texture.enabled, view ? view->target : 0,
+                view ? view->format : 0,
+                view ? view->u.tex.first_level : 0,
+                view ? view->u.tex.first_layer : 0, mode);
 
    if (!view || !view->texture || !wvr->cs.texture_supported) {
       wildcat_cs_disable_texture(&wvr->cs);
@@ -1538,18 +2014,44 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    }
 
    res = view->texture;
-   bgra = res->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          res->format == PIPE_FORMAT_B8G8R8X8_UNORM;
-   /*
-    * PIPE_TEXTURE_RECT matters because it is what glDrawPixels lands on:
-    * st stages the image in a texture of st->internal_target, which is RECT
-    * whenever the screen reports npot_textures = false (st_context.c), and
-    * its coordinates then arrive in texels rather than normalized.  Both
-    * differences are absorbed by the POT padding and texcoord scale below.
-    */
-   if ((res->target != PIPE_TEXTURE_2D && res->target != PIPE_TEXTURE_RECT) ||
-       (res->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
-        res->format != PIPE_FORMAT_R8G8B8X8_UNORM && !bgra)) {
+   level = view->u.tex.first_level;
+   width = u_minify(res->width0, level);
+   height = u_minify(res->height0, level);
+   depth = 1;
+   map_count = 1;
+   first_layer = view->u.tex.first_layer;
+
+   switch (view->target) {
+   case PIPE_TEXTURE_1D:
+      target = WC3C_TEX_TARGET_2D;
+      height = 1;
+      break;
+   case PIPE_TEXTURE_2D:
+   case PIPE_TEXTURE_RECT:
+      target = WC3C_TEX_TARGET_2D;
+      break;
+   case PIPE_TEXTURE_3D:
+      if (!wvr->cs.texture_targets_supported)
+         goto unsupported;
+      target = WC3C_TEX_TARGET_3D;
+      depth = u_minify(res->depth0, level);
+      first_layer = 0;
+      break;
+   case PIPE_TEXTURE_CUBE:
+      if (!wvr->cs.texture_targets_supported || width != height ||
+          view->u.tex.last_layer - view->u.tex.first_layer + 1u < 6u)
+         goto unsupported;
+      target = WC3C_TEX_TARGET_CUBE;
+      map_count = 6;
+      break;
+   default:
+      goto unsupported;
+   }
+
+   unpack = util_format_unpack_description(view->format);
+   if (!unpack || (!unpack->unpack_rgba_8unorm &&
+                   !unpack->unpack_rgba_8unorm_rect)) {
+unsupported:
       wildcat_drops.untextured_draws++;
       if (!wvr->warned_unsupported_tex) {
          mesa_logw("wildcat: sampler view target %u format %u unsupported, "
@@ -1561,27 +2063,58 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       return;
    }
 
-   wrap_s = wildcat_vbuf_wrap(samp ? samp->wrap_s : PIPE_TEX_WRAP_REPEAT);
-   wrap_t = wildcat_vbuf_wrap(samp ? samp->wrap_t : PIPE_TEX_WRAP_REPEAT);
-   if (wildcat_forced("nowrap"))
-      wrap_s = wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
+   pipe_wrap_s = samp ? samp->wrap_s : PIPE_TEX_WRAP_REPEAT;
+   pipe_wrap_t = samp ? samp->wrap_t : PIPE_TEX_WRAP_REPEAT;
+   pipe_wrap_r = samp ? samp->wrap_r : PIPE_TEX_WRAP_REPEAT;
+   mirror_s = wildcat_vbuf_wrap_mirrored(pipe_wrap_s);
+   mirror_t = view->target != PIPE_TEXTURE_1D &&
+      wildcat_vbuf_wrap_mirrored(pipe_wrap_t);
+   mirror_r = target == WC3C_TEX_TARGET_3D &&
+      wildcat_vbuf_wrap_mirrored(pipe_wrap_r);
+   if (target == WC3C_TEX_TARGET_CUBE &&
+       (mirror_s || mirror_t || mirror_r))
+      goto unsupported;
+   wrap_s = wildcat_vbuf_wrap(pipe_wrap_s);
+   wrap_t = wildcat_vbuf_wrap(pipe_wrap_t);
+   wrap_r = wildcat_vbuf_wrap(pipe_wrap_r);
+   if (wildcat_forced("nowrap")) {
+      wrap_s = wrap_t = wrap_r = WC3C_TEXWRAP_CLAMP_TO_EDGE;
+      mirror_s = mirror_t = mirror_r = false;
+   }
+   mirror_axes = (mirror_s ? 1u : 0u) | (mirror_t ? 2u : 0u) |
+                 (mirror_r ? 4u : 0u);
    min_filter = (samp && samp->min_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
    mag_filter = (samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
+   border_color = wildcat_vbuf_border_color(view, samp);
+   if (mode == WILDCAT_TEX_MODE_BITMAP_MASK)
+      border_color = 0x00ffffff;
 
    /*
     * The sampler's configuration register carries only log2 of each extent,
     * so a non-power-of-two image cannot be described to it.  Upload it into
     * the next power of two instead and scale the texcoords to match: the
-    * image occupies the top-left corner, and the padding is edge-replicated
-    * so a LINEAR tap exactly on the last texel does not blend in gaps.
+    * ordinary images occupy the top-left corner.  A mirrored axis prepends a
+    * reflected copy, so MIRRORED_REPEAT becomes REPEAT and the mirror-clamp
+    * family becomes the matching ordinary clamp mode after an affine
+    * coordinate scale/bias.  Remaining padding is edge-replicated so a LINEAR
+    * tap exactly on the last texel does not blend in gaps.
     */
-   pot_w = util_next_power_of_two(res->width0);
-   pot_h = util_next_power_of_two(res->height0);
+   logical_w = width * (mirror_s ? 2u : 1u);
+   logical_h = height * (mirror_t ? 2u : 1u);
+   logical_d = depth * (mirror_r ? 2u : 1u);
+   pot_w = util_next_power_of_two(logical_w);
+   pot_h = util_next_power_of_two(logical_h);
+   pot_d = util_next_power_of_two(logical_d);
+   /* Cube direction coordinates cannot be rescaled independently without
+    * changing face selection, so only the core square/POT form is native. */
+   if (target == WC3C_TEX_TARGET_CUBE &&
+       (pot_w != width || pot_h != height))
+      goto unsupported;
    generation = softpipe_resource(res)->timestamp;
 
-   entry = wildcat_vbuf_tex_find(wvr, res);
+   entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode);
    if (entry && entry->generation == generation) {
       /*
        * Resident and unchanged: no map, no swizzle, no ioctl.  The allocation
@@ -1590,24 +2123,33 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
        * proven silent trap where every fragment samples texel (0,0).
        */
       entry->last_use = ++wvr->tex_clock;
-      wildcat_cs_bind_texture(&wvr->cs, entry->address, entry->width,
-                              entry->height, min_filter, mag_filter, wrap_s,
-                              wrap_t);
+      wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
+                              entry->width, entry->height, entry->depth,
+                              min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
+                              border_color);
       wvr->tex_s_scale = entry->s_scale;
       wvr->tex_t_scale = entry->t_scale;
+      wvr->tex_r_scale = entry->r_scale;
+      wvr->tex_s_bias = entry->s_bias;
+      wvr->tex_t_bias = entry->t_bias;
+      wvr->tex_r_bias = entry->r_bias;
+      wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
       wildcat_drops.tex_hits++;
       return;
    }
 
    /* Refuse before doing the CPU work, not after: an oversize texture cannot
     * become resident whatever we pad and swizzle. */
-   if (!wildcat_cs_tex_uploadable(&wvr->cs, pot_w, pot_h)) {
+   if (!wildcat_cs_tex_uploadable(&wvr->cs,
+         target == WC3C_TEX_TARGET_3D ? WC3C_TEX_TARGET_3D :
+                                       WC3C_TEX_TARGET_2D,
+         pot_w, pot_h, target == WC3C_TEX_TARGET_3D ? pot_d : 1)) {
       wildcat_drops.untextured_oversize++;
       if (!wvr->warned_unsupported_tex) {
-         mesa_logw("wildcat: cannot upload a %ux%u texture (padded to "
-                   "%ux%u; at most %u bytes of texels), drawing untextured "
+         mesa_logw("wildcat: cannot upload a %ux%ux%u texture (padded to "
+                   "%ux%ux%u; at most %u bytes per map), drawing untextured "
                    "(further ones are counted, not logged)\n",
-                   res->width0, res->height0, pot_w, pot_h,
+                   width, height, depth, pot_w, pot_h, pot_d,
                    wvr->cs.max_texture_bytes);
          wvr->warned_unsupported_tex = true;
       }
@@ -1615,63 +2157,106 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
       return;
    }
 
-   src = (uint8_t *)pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ,
-                                     0, 0, res->width0, res->height0, &xfer);
-   if (!src) {
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
-   }
+   plane_bytes = (size_t)pot_w * pot_h * 4u;
+   map_bytes = plane_bytes * (target == WC3C_TEX_TARGET_3D ? pot_d : 1u);
+   total_bytes = map_bytes * map_count;
+   rgba = malloc(total_bytes);
+   if (!rgba)
+      converted = false;
 
-   rgba = malloc((size_t)pot_w * pot_h * 4u);
-   if (rgba) {
-      for (y = 0; y < pot_h; y++) {
-         unsigned src_y = MIN2(y, res->height0 - 1);
-         const uint8_t *row = src + (size_t)src_y * xfer->stride;
-         uint8_t *dst = rgba + (size_t)y * pot_w * 4u;
+   if (rgba && target == WC3C_TEX_TARGET_3D) {
+      const unsigned normal_z = mirror_r ? depth : 0;
 
-         for (x = 0; x < pot_w; x++) {
-            unsigned sx = MIN2(x, res->width0 - 1);
-
-            dst[x * 4 + 0] = bgra ? row[sx * 4 + 2] : row[sx * 4 + 0];
-            dst[x * 4 + 1] = row[sx * 4 + 1];
-            dst[x * 4 + 2] = bgra ? row[sx * 4 + 0] : row[sx * 4 + 2];
-            dst[x * 4 + 3] = row[sx * 4 + 3];
+      src = pipe_texture_map_3d(&sp->pipe, res, level, PIPE_MAP_READ,
+                                0, 0, 0, width, height, depth, &xfer);
+      if (!src) {
+         converted = false;
+      } else {
+         for (unsigned z = 0; z < depth && converted; z++)
+            converted = wildcat_vbuf_unpack_plane(
+               view, src + (size_t)z * xfer->layer_stride, xfer->stride,
+               width, height, pot_w, pot_h, mirror_s, mirror_t,
+               mode,
+               rgba + (size_t)(normal_z + z) * plane_bytes);
+         pipe_texture_unmap(&sp->pipe, xfer);
+         xfer = NULL;
+         if (mirror_r)
+            for (unsigned z = 0; z < depth && converted; z++)
+               memcpy(rgba + (size_t)z * plane_bytes,
+                      rgba + (size_t)(normal_z + depth - 1u - z) *
+                         plane_bytes,
+                      plane_bytes);
+         for (unsigned z = logical_d; z < pot_d && converted; z++)
+            memcpy(rgba + (size_t)z * plane_bytes,
+                   rgba + (size_t)(logical_d - 1u) * plane_bytes,
+                   plane_bytes);
+      }
+   } else if (rgba) {
+      for (unsigned map = 0; map < map_count && converted; map++) {
+         src = pipe_texture_map(&sp->pipe, res, level, first_layer + map,
+                                PIPE_MAP_READ, 0, 0, width, height, &xfer);
+         if (!src) {
+            converted = false;
+            break;
          }
+         converted = wildcat_vbuf_unpack_plane(
+            view, src, xfer->stride, width, height, pot_w, pot_h,
+            mirror_s, mirror_t, mode,
+            rgba + (size_t)map * map_bytes);
+         pipe_texture_unmap(&sp->pipe, xfer);
+         xfer = NULL;
       }
    }
-   pipe_texture_unmap(&sp->pipe, xfer);
 
-   /* A RECT texture's coordinates are in texels, a 2D texture's are normalized
-    * over its own extent; both must end up normalized over the padded image. */
-   s_scale = res->target == PIPE_TEXTURE_RECT ?
-      1.0f / (float)pot_w : (float)res->width0 / (float)pot_w;
-   t_scale = res->target == PIPE_TEXTURE_RECT ?
-      1.0f / (float)pot_h : (float)res->height0 / (float)pot_h;
+   /* RECT coordinates arrive in texels.  Cube direction coordinates are never
+    * scaled; every other normalized target is scaled onto its padded volume. */
+   s_scale = view->target == PIPE_TEXTURE_RECT ? 1.0f / (float)pot_w :
+             target == WC3C_TEX_TARGET_CUBE ? 1.0f :
+             (float)width / (float)pot_w;
+   t_scale = view->target == PIPE_TEXTURE_RECT ? 1.0f / (float)pot_h :
+             target == WC3C_TEX_TARGET_CUBE ? 1.0f :
+             (float)height / (float)pot_h;
+   r_scale = target == WC3C_TEX_TARGET_3D ?
+      (float)depth / (float)pot_d : 1.0f;
+   s_bias = mirror_s ? (float)width / (float)pot_w : 0.0f;
+   t_bias = mirror_t ? (float)height / (float)pot_h : 0.0f;
+   r_bias = mirror_r ? (float)depth / (float)pot_d : 0.0f;
 
    wildcat_drops.tex_uploads++;
-   wildcat_drops.tex_upload_bytes += (uint64_t)pot_w * pot_h * 4u;
+   wildcat_drops.tex_upload_bytes += total_bytes;
    int64_t upload_t0 = os_time_get_nano();
-   entry = rgba ? wildcat_vbuf_tex_upload(wvr, res, generation, pot_w, pot_h,
-                                          rgba, s_scale, t_scale) : NULL;
+   entry = converted ? wildcat_vbuf_tex_upload(
+      wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
+      mirror_axes, mode, rgba, s_scale, t_scale, r_scale,
+      s_bias, t_bias, r_bias) : NULL;
    wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
    free(rgba);
 
    if (!entry) {
       wildcat_drops.tex_resident_failures++;
       if (!wvr->warned_unsupported_tex) {
-         mesa_logw("wildcat: could not make a %ux%u texture resident (padded to "
-                   "%ux%u): %s -- drawing untextured (further ones are "
-                   "counted, not logged)\n", res->width0, res->height0,
-                   pot_w, pot_h, rgba ? strerror(errno) : "out of memory");
+         mesa_logw("wildcat: could not make a target %u format %u "
+                   "%ux%ux%u texture resident (padded to %ux%ux%u): %s -- "
+                   "drawing untextured (further ones are counted, not "
+                   "logged)\n", view->target, view->format, width, height,
+                   depth, pot_w, pot_h, pot_d,
+                   converted ? strerror(errno) : "map/format/allocation");
          wvr->warned_unsupported_tex = true;
       }
       wildcat_cs_disable_texture(&wvr->cs);
       return;
    }
-   wildcat_cs_bind_texture(&wvr->cs, entry->address, entry->width, entry->height,
-                           min_filter, mag_filter, wrap_s, wrap_t);
+   wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
+                           entry->width, entry->height, entry->depth,
+                           min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
+                           border_color);
    wvr->tex_s_scale = s_scale;
    wvr->tex_t_scale = t_scale;
+   wvr->tex_r_scale = r_scale;
+   wvr->tex_s_bias = s_bias;
+   wvr->tex_t_bias = t_bias;
+   wvr->tex_r_bias = r_bias;
+   wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
 }
 
 static void
@@ -1684,6 +2269,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    float inv_map_width, inv_map_height, y_bias;
    bool flip_y;
    struct wc3c_fragment_state fragment;
+   struct wc3c_primitive_raster_state primitive = {0};
+   const struct pipe_rasterizer_state *rast = wvr->softpipe->rasterizer;
+   unsigned quantum, max_chunk;
    unsigned emitted = 0;
 
    if (wildcat_trace_enabled()) {
@@ -1700,18 +2288,64 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * fixed this batch's vertex layout; re-syncing here could flip
     * cs.texture.enabled after the vertices were already packed. */
 
-   if (wvr->prim != MESA_PRIM_TRIANGLES) {
+   switch (wvr->prim) {
+   case MESA_PRIM_TRIANGLES:
+      primitive.primitive = WC3C_PRIMITIVE_TRIANGLES;
+      quantum = 3;
+      max_chunk = WC3C_MAX_PRIM_TRI_VERTICES;
+      break;
+   case MESA_PRIM_POINTS:
+      primitive.primitive = WC3C_PRIMITIVE_POINTS;
+      quantum = 1;
+      max_chunk = WC3C_MAX_PRIM_VERTICES;
+      break;
+   case MESA_PRIM_LINES:
+      primitive.primitive = WC3C_PRIMITIVE_LINES;
+      quantum = 2;
+      max_chunk = WC3C_MAX_PRIM_TRI_VERTICES;
+      break;
+   default:
       wildcat_drops.drops_prim++;
       if (!wvr->warned_unsupported_prim) {
          wvr->warned_unsupported_prim = true;
-         mesa_logw("wildcat: dropping a %s batch; only triangle lists are "
-                      "emitted so far\n", u_prim_name(wvr->prim));
+         mesa_logw("wildcat: dropping a %s batch; only point, independent "
+                   "line and triangle lists are emitted\n",
+                   u_prim_name(wvr->prim));
       }
       return;
    }
-   if (nr_indices < 3)
+   if (primitive.primitive != WC3C_PRIMITIVE_TRIANGLES &&
+       !wvr->cs.points_lines_supported) {
+      wildcat_drops.drops_prim++;
+      if (!wvr->warned_unsupported_prim) {
+         wvr->warned_unsupported_prim = true;
+         mesa_logw("wildcat: dropping a %s batch; the kernel lacks "
+                   "FEATURE_POINTS_LINES\n", u_prim_name(wvr->prim));
+      }
       return;
-   nr_indices -= nr_indices % 3;
+   }
+   if (nr_indices < quantum)
+      return;
+   nr_indices -= nr_indices % quantum;
+
+   primitive.point_size = rast ? rast->point_size : 1.0f;
+   primitive.line_width = rast ? rast->line_width : 1.0f;
+   primitive.point_smooth = rast && rast->point_smooth;
+   primitive.line_smooth = rast && rast->line_smooth;
+   /* draw's stipple stage has already cut the primitive into its phase-correct
+    * on-runs by the time it reaches this backend.  Applying Cougar stipple to
+    * those lines again corrupts both repeat factors and strip/loop phase.
+    * Gallium stores factor - 1, so decode it only for the dormant native path. */
+   primitive.line_stipple = rast && rast->line_stipple_enable &&
+      !wvr->softpipe->draw->pipeline.line_stipple;
+   if (primitive.line_stipple) {
+      primitive.line_stipple_factor = rast->line_stipple_factor + 1u;
+      primitive.line_stipple_pattern = rast->line_stipple_pattern;
+   } else {
+      primitive.line_stipple_factor = 1u;
+      primitive.line_stipple_pattern = 0xffffu;
+   }
+   wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
 
    if (!wildcat_vbuf_target(wvr, &map))
       return;
@@ -1734,13 +2368,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * offset_scale = OffsetFactor, offset_tri = OffsetFill); the emitter owns
     * the hardware conversion.  A kernel without the feature simply renders
     * without offset -- the draw itself must not be dropped for it. */
-   {
-      const struct pipe_rasterizer_state *rast = wvr->softpipe->rasterizer;
-
-      wildcat_cs_set_polygon_offset(&wvr->cs, rast && rast->offset_tri,
-                                    rast ? rast->offset_scale : 0.0f,
-                                    rast ? rast->offset_units : 0.0f);
-   }
+   wildcat_cs_set_polygon_offset(
+      &wvr->cs, rast && primitive.primitive == WC3C_PRIMITIVE_TRIANGLES &&
+                   rast->offset_tri,
+      rast ? rast->offset_scale : 0.0f,
+      rast ? rast->offset_units : 0.0f);
 
    /*
     * The draw module already transformed, clipped, culled and viewport-mapped
@@ -1756,8 +2388,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       return;
 
    while (emitted < nr_indices) {
-      unsigned chunk = MIN2(nr_indices - emitted,
-                            WC3C_MAX_PRIM_TRI_VERTICES);
+      unsigned chunk = MIN2(nr_indices - emitted, max_chunk);
 
       if (!wildcat_cs_room_for(&wvr->cs, chunk)) {
          /* Close this submission and start another; state is re-emitted. */
@@ -1769,13 +2400,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          continue;
       }
 
-      const unsigned stride = wildcat_cs_textured(&wvr->cs) ?
-         (wvr->cs.rgba_vertices ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
-                                  WC3C_ST_FLOATS_PER_VERTEX) :
-         (wvr->cs.rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
-                                  WC3C_FLOATS_PER_VERTEX);
-      uint32_t *packed =
-         wildcat_cs_triangle_payload(&wvr->cs, chunk);
+      const unsigned stride =
+         wildcat_vbuf_hw_stride(wvr, wvr->cs.rgba_vertices);
+      uint32_t *packed = wildcat_cs_primitive_payload(&wvr->cs, chunk);
 
       if (!packed)
          return;
@@ -1801,8 +2428,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          float xmin = 1e30f, xmax = -1e30f, ymin = 1e30f, ymax = -1e30f;
          float zmin = 1e30f, zmax = -1e30f;
          float smin = 1e30f, smax = -1e30f, tmin = 1e30f, tmax = -1e30f;
-         /* Packed layout: [s,t] then r,g,b[,a] then x,y,z. */
-         const unsigned tex = wildcat_cs_textured(&wvr->cs) ? 2 : 0;
+         /* Packed layout: [s,t[,p]] then R,G,B[,A] then x,y,z. */
+         const unsigned tex = wildcat_vbuf_texcoord_count(wvr);
          const unsigned pos = stride - 3;
 
          for (unsigned i = 0; i < chunk; i++) {
@@ -1841,7 +2468,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                    fragment.alpha_func, fragment.depth_test,
                    fragment.depth_write, fragment.depth_func);
       }
-      if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk))
+      if (wildcat_cs_commit_primitive_payload(&wvr->cs, chunk))
          return;
       wildcat_drops.draws_submitted++;
       emitted += chunk;
@@ -2304,7 +2931,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc3c_fragment_state fragment;
    float hw[16], ascale[3], aoffset[3], flat[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
    const void *idx = NULL;
-   unsigned nin, ntris, emitted = 0, stride = 0, max_index = UINT_MAX, i, j;
+   unsigned nin, ntris, emitted = 0, stride = 0, texcoords = 0;
+   unsigned max_index = UINT_MAX, i, j;
    int pos_slot, col_slot, tex_slot;
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
    bool pos_is_2d, col_is_constant, col_is_passthrough, tex_is_passthrough;
@@ -2359,6 +2987,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
    }
    textured = wildcat_cs_textured(&wvr->cs);
+   texcoords = wildcat_vbuf_texcoord_count(wvr);
 
    /*
     * Probe the shader, unless the last probe still applies.  Everything the
@@ -2611,6 +3240,7 @@ probed:
       return true;
    wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
                                  rast->offset_scale, rast->offset_units);
+   wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
 
@@ -2632,6 +3262,12 @@ probed:
    }
    col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
    tex_is_passthrough = tex_slot < 0 || (tex.linear && wc_hwtl_is_identity(&tex));
+   if (wvr->bitmap_mask && wildcat_trace_enabled())
+      mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
+                "RGBA=%u alpha-test=%u func=%u ref=%u\n",
+                flat[0], flat[1], flat[2], flat[3],
+                wvr->cs.rgba_vertices, fragment.alpha_test,
+                fragment.alpha_func, fragment.alpha_ref);
 
    while (emitted < ntris) {
       unsigned chunk = MIN2(ntris - emitted, WC3C_MAX_PRIM_TRI_VERTICES / 3u);
@@ -2650,10 +3286,7 @@ probed:
       /* Both are re-derived from the same fragment state every begin, but read
        * them back rather than assume they survived the re-emit. */
       rgba = wvr->cs.rgba_vertices;
-      stride = textured ? (rgba ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
-                                  WC3C_ST_FLOATS_PER_VERTEX)
-                        : (rgba ? WC3C_RGBA_FLOATS_PER_VERTEX :
-                                  WC3C_FLOATS_PER_VERTEX);
+      stride = wildcat_vbuf_hw_stride(wvr, rgba);
       uint32_t *packed =
          wildcat_cs_triangle_payload(&wvr->cs, chunk * 3u);
 
@@ -2677,23 +3310,37 @@ probed:
                if (tex_slot < 0) {
                   wildcat_pack_float(&o[0], 0.0f);
                   wildcat_pack_float(&o[1], 0.0f);
+                  if (texcoords == 3)
+                     wildcat_pack_float(&o[2], 0.0f);
                } else {
                   if (!wc_hwtl_fetch(&tex_attr, vi, in))
                      goto unsupported_format;
                   if (tex_is_passthrough) {
                      wildcat_pack_float(&o[0],
-                                        in[0] * wvr->tex_s_scale);
+                                        in[0] * wvr->tex_s_scale +
+                                        wvr->tex_s_bias);
                      wildcat_pack_float(&o[1],
-                                        in[1] * wvr->tex_t_scale);
+                                        in[1] * wvr->tex_t_scale +
+                                        wvr->tex_t_bias);
+                     if (texcoords == 3)
+                        wildcat_pack_float(&o[2],
+                                           in[2] * wvr->tex_r_scale +
+                                           wvr->tex_r_bias);
                   } else {
                      wc_hwtl_apply(&tex, in, v);
                      wildcat_pack_float(&o[0],
-                                        v[0] * wvr->tex_s_scale);
+                                        v[0] * wvr->tex_s_scale +
+                                        wvr->tex_s_bias);
                      wildcat_pack_float(&o[1],
-                                        v[1] * wvr->tex_t_scale);
+                                        v[1] * wvr->tex_t_scale +
+                                        wvr->tex_t_bias);
+                     if (texcoords == 3)
+                        wildcat_pack_float(&o[2],
+                                           v[2] * wvr->tex_r_scale +
+                                           wvr->tex_r_bias);
                   }
                }
-               base = 2;
+               base = texcoords;
             }
 
             if (col_is_constant) {
@@ -2715,7 +3362,8 @@ probed:
             wildcat_pack_float(&o[base + 1], v[1]);
             wildcat_pack_float(&o[base + 2], v[2]);
             if (rgba)
-               wildcat_pack_float(&o[base + 3], v[3]);
+               wildcat_pack_float(&o[base + 3],
+                                  wvr->bitmap_alpha_carrier ? 1.0f : v[3]);
 
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
                goto unsupported_format;
@@ -2799,9 +3447,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
  * glClear on the native target.
  *
  * ABI 1.5's typed fragment clear covers color, depth, or both across the whole
- * live draw target.  This stands in only for a full-surface, unscissored,
- * unmasked color/depth clear; stencil and additional color attachments stay
- * software-only.
+ * live draw target.  This stands in only for a full-surface, unscissored
+ * color/depth clear; ABI 1.20 adds the proved RGBA clear mask.  Stencil and
+ * additional color attachments stay software-only.
  *
  * Software gets the call either way, so softpipe's view of the framebuffer stays
  * consistent for anything that reads it back later.
@@ -2823,10 +3471,14 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    unsigned target_width, target_height;
    uint32_t clear_buffers = 0;
    uint32_t depth_unorm = 0;
-   uint32_t xrgb = 0;
+   uint32_t argb = 0;
+   uint32_t color_mask = 0xffffffff;
+   bool alpha_buffer;
 
    if (!wvr)
       return;
+   alpha_buffer = wvr->cs.dest_alpha_supported &&
+      wildcat_vbuf_color_buffer_has_alpha(wvr);
 
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: CLEAR entry buffers %#x depth %.4f scissor %s "
@@ -2880,6 +3532,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if (!softpipe_check_render_cond(wvr->softpipe))
       WILDCAT_CLEAR_SKIP("render condition");
    if ((buffers & PIPE_CLEAR_COLOR0) &&
+       !wvr->cs.dest_alpha_supported &&
        (color_clear_mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
       WILDCAT_CLEAR_SKIP("partial colour mask");
    if ((buffers & PIPE_CLEAR_DEPTH) && !wvr->cs.depth_supported)
@@ -2941,11 +3594,16 @@ software_clear:
    }
 
    if (buffers & PIPE_CLEAR_COLOR0) {
-      /* Canonical XRGB8888, which is what the CLEAR op takes. */
-      xrgb =
+      /* ABI 1.20 canonical ARGB8888; X8 targets force alpha to one. */
+      argb =
+         ((uint32_t)(alpha_buffer ?
+            CLAMP(color->f[3], 0.0f, 1.0f) * 255.0f + 0.5f : 255.0f) << 24) |
          ((uint32_t)(CLAMP(color->f[0], 0.0f, 1.0f) * 255.0f + 0.5f) << 16) |
          ((uint32_t)(CLAMP(color->f[1], 0.0f, 1.0f) * 255.0f + 0.5f) << 8) |
          (uint32_t)(CLAMP(color->f[2], 0.0f, 1.0f) * 255.0f + 0.5f);
+      if (wvr->cs.dest_alpha_supported)
+         color_mask = wildcat_vbuf_clear_write_mask(color_clear_mask,
+                                                     alpha_buffer);
       clear_buffers |= DRM_WILDCAT_CLEAR_COLOR;
    }
    if (buffers & PIPE_CLEAR_DEPTH) {
@@ -2957,10 +3615,11 @@ software_clear:
       clear_buffers |= DRM_WILDCAT_CLEAR_DEPTH;
    }
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: clear %ux%u buffers %#x color %06x depth %08x\n",
-                target_width, target_height, clear_buffers, xrgb,
-                depth_unorm);
-   wildcat_cs_clear(&wvr->cs, clear_buffers, xrgb, depth_unorm);
+      mesa_logw("wildcat: clear %ux%u buffers %#x color %08x mask %08x "
+                "depth %08x alpha %u\n", target_width, target_height,
+                clear_buffers, argb, color_mask, depth_unorm, alpha_buffer);
+   wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm, color_mask,
+                    alpha_buffer);
 }
 
 /*
@@ -3293,11 +3952,15 @@ wildcat_vbuf_install(struct pipe_context *context)
     * (0,0) -- the exact failure mode the configuration-word bug had. */
    wvr->tex_s_scale = 1.0f;
    wvr->tex_t_scale = 1.0f;
+   wvr->tex_r_scale = 1.0f;
+   wvr->tex_s_bias = 0.0f;
+   wvr->tex_t_bias = 0.0f;
+   wvr->tex_r_bias = 0.0f;
    wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
    wvr->base.max_vertex_buffer_bytes =
-      WILDCAT_MAX_BATCH_INDICES * 8 * sizeof(float);
+      WILDCAT_MAX_BATCH_INDICES * 12 * sizeof(float);
    wvr->base.need_pipeline = wildcat_vbuf_need_pipeline;
    wvr->base.get_vertex_info = wildcat_vbuf_get_vertex_info;
    wvr->base.allocate_vertices = wildcat_vbuf_allocate_vertices;
@@ -3315,6 +3978,14 @@ wildcat_vbuf_install(struct pipe_context *context)
       FREE(wvr);
       return;
    }
+
+   /* Wildcat has native width and non-multisample AA line state.  Softpipe
+    * installs draw's triangle-emulation AA stage before this backend gets a
+    * chance to replace its rasterizer, so explicitly leave both operations to
+    * the hardware.  The high threshold matches other native-line backends and
+    * keeps every representable GL line width as a line primitive. */
+   draw_enable_line_smooth(softpipe->draw, false);
+   draw_wide_line_threshold(softpipe->draw, 10000000.0f);
 
    wvr->fallback_stage = softpipe->vbuf;
    draw_set_rasterize_stage(softpipe->draw, stage);

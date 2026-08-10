@@ -73,7 +73,9 @@ draw_need_pipeline(const struct draw_context *draw,
          return true;
 
       /* AA lines */
-      if ((!rasterizer->multisample && rasterizer->line_smooth) && draw->pipeline.aaline)
+      if (draw->pipeline.line_smooth &&
+          (!rasterizer->multisample && rasterizer->line_smooth) &&
+          draw->pipeline.aaline)
          return true;
 
       if (draw_current_shader_num_written_culldistances(draw))
@@ -178,7 +180,9 @@ validate_pipeline(struct draw_stage *stage)
     * shorter pipelines for lines & points.
     */
 
-   if ((!rast->multisample && rast->line_smooth) && draw->pipeline.aaline) {
+   if (draw->pipeline.line_smooth &&
+       (!rast->multisample && rast->line_smooth) &&
+       draw->pipeline.aaline) {
       draw->pipeline.aaline->next = next;
       next = draw->pipeline.aaline;
       precalc_flat = true;
