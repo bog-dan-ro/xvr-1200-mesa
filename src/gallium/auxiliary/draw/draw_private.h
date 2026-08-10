@@ -162,6 +162,7 @@ struct draw_context
       float wide_point_threshold; /**< convert pnts to tris if larger than this */
       float wide_line_threshold;  /**< convert lines to tris if wider than this */
       bool wide_point_sprites; /**< convert points to tris for sprite mode */
+      bool line_smooth;        /**< implement AA lines in the draw module? */
       bool line_stipple;       /**< do line stipple? */
       bool point_sprite;       /**< convert points to quads for sprites? */
 

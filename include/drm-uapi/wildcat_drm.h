@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	16	/* ABI 1.16: hardware transform and culling */
+#define DRM_WILDCAT_ABI_MINOR	21	/* ABI 1.21: 3D/cube texture targets */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -38,6 +38,14 @@
  * a real matrix instead of pre-transformed ones plus identity.
  */
 #define DRM_WILDCAT_FEATURE_HW_TNL	(1ULL << 11)
+/* Master-only diagnostic transfer through jfb's framebuffer PM engine path. */
+#define DRM_WILDCAT_FEATURE_FB_TRANSFER	(1ULL << 12)
+/* Native GL_POINTS/GL_LINES packets and their bounded Cougar raster state. */
+#define DRM_WILDCAT_FEATURE_POINTS_LINES	(1ULL << 13)
+/* Per-format alpha/no-alpha mode plus RGBA draw/clear write masks. */
+#define DRM_WILDCAT_FEATURE_DEST_ALPHA	(1ULL << 14)
+/* Depth-aware texture transfer plus 3D/cube sampler frames and STR vertices. */
+#define DRM_WILDCAT_FEATURE_TEXTURE_TARGETS	(1ULL << 15)
 
 /*
  * Read-only device/firmware discovery.  flags and pad0 must be zero.
@@ -80,10 +88,10 @@ struct drm_wildcat_get_info {
 	 * does), and in the mirrored allocation mode this driver uses, the two
 	 * Cougars hold the SAME texels at the SAME address -- so an XVR-1200's
 	 * specified 256 MB is 2 x 128 MB and the addressable space is 128 MB.
-	 * Of that, the allocator hands out only the LOWER HALF, because the
-	 * vendor sets bit 31 of the emitted address for an allocation in the
-	 * upper half and what that bit means to the hardware is not proved.  See
-	 * findings/phase7_dri/texture_residency_call_chain_2026-08-07.md.
+	 * Both 64 MB banks are usable: address bit 31 selects bank 1 and the
+	 * remaining bits are a bank-local dword offset, as proved by Solaris jfb's
+	 * texture allocation/free producer-consumer chain.  tex_upper_half=0 can
+	 * still restrict the pool to bank 0 as a recovery option.
 	 *
 	 * Zero when texturing is unavailable, or from a pre-1.15 kernel, where
 	 * exactly one texture could be live at address 0.
@@ -232,9 +240,12 @@ struct drm_wildcat_2d {
 #define DRM_WILDCAT_CMD_RC_SELECT	9	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
 #define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
-#define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* combined depth, alpha-test and blend state */
+#define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* depth/alpha/blend plus optional RGBA mask/mode */
 #define DRM_WILDCAT_CMD_STATE_TEXTURE	13	/* ABI 1.8: texture unit 0 sampler bind / unbind */
 #define DRM_WILDCAT_CMD_STATE_POLYOFFSET 14	/* ABI 1.10: Cougar polygon offset registers */
+#define DRM_WILDCAT_CMD_STATE_PRIM_RASTER 15	/* ABI 1.19: complete framed point/line state */
+#define DRM_WILDCAT_CMD_PRIM_POINTS	16	/* ABI 1.18: native point list */
+#define DRM_WILDCAT_CMD_PRIM_LINES	17	/* ABI 1.18: native independent line list */
 
 #define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	64
 
@@ -289,22 +300,31 @@ struct drm_wildcat_wait {
  * and follows the current 3D draw target, including hidden IMAGE1 in a
  * double-buffered window.  No command words or target addresses cross UAPI.
  *
- * `color` is canonical XRGB8888.  `depth` is unsigned normalized [0, 1]:
+ * `color` is legacy XRGB8888, or canonical ARGB8888 when
+ * FEATURE_DEST_ALPHA is advertised.  `depth` is unsigned normalized [0, 1]:
  * 0 maps to the native 0x00000000 depth word and UINT32_MAX maps exactly to
  * the vendor's 0xffffff00 maximum.  A value whose buffer bit is absent must
- * be zero.  The operation covers the complete drawable; masked/scissored
- * clears remain a userspace fallback.
+ * be zero.  The operation covers the complete drawable; scissored clears
+ * remain a userspace fallback.
+ *
+ * ABI 1.20 reuses the formerly reserved word as a canonical AARRGGBB byte
+ * mask.  COLOR_MASK_VALID distinguishes a real all-zero mask from the legacy
+ * full-mask request.  ALPHA_BUFFER selects the vendor's real-alpha framebuffer
+ * mode; without it the top byte is forced writable and opaque, matching an X8
+ * drawable whose destination alpha is always one.
  */
 #define DRM_WILDCAT_CLEAR_COLOR		(1u << 0)
 #define DRM_WILDCAT_CLEAR_DEPTH		(1u << 1)
+#define DRM_WILDCAT_CLEAR_COLOR_MASK_VALID	(1u << 0)
+#define DRM_WILDCAT_CLEAR_ALPHA_BUFFER		(1u << 1)
 
 struct drm_wildcat_clear {
 	__u32 size;		/* = sizeof(struct drm_wildcat_clear) */
-	__u32 flags;		/* must be 0 */
+	__u32 flags;		/* DRM_WILDCAT_CLEAR_* flags above */
 	__u32 buffers;		/* DRM_WILDCAT_CLEAR_{COLOR,DEPTH} */
-	__u32 color;		/* COLOR: canonical XRGB8888; else 0 */
+	__u32 color;		/* COLOR: canonical XRGB/ARGB8888; else 0 */
 	__u32 depth;		/* DEPTH: UNORM32; else 0 */
-	__u32 pad0;		/* must be 0 */
+	__u32 color_mask;	/* valid flag: canonical AARRGGBB byte mask */
 	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
 };
 
@@ -346,6 +366,12 @@ struct drm_wildcat_clear {
 
 #define DRM_WILDCAT_TEX_FORMAT_RGBA8	0
 
+/* ABI 1.21.  1D is deliberately lowered to a height-one 2D map in userspace;
+ * cube faces are six independent 2D allocations and become a cube only in the
+ * typed sampler frame. */
+#define DRM_WILDCAT_TEX_TARGET_2D	2
+#define DRM_WILDCAT_TEX_TARGET_3D	3
+
 struct drm_wildcat_texture {
 	__u32 size;		/* = sizeof(struct drm_wildcat_texture) */
 	__u32 op;		/* DRM_WILDCAT_TEX_* */
@@ -353,16 +379,56 @@ struct drm_wildcat_texture {
 	__u32 width;		/* power of two, <= 2048 */
 	__u32 height;		/* power of two, <= 2048 */
 	__u32 level;		/* must be 0 */
-	__u32 address;		/* ALLOC: out.  UPLOAD/READBACK/FREE: in */
+	__u32 address;		/* bank bit 31 + local dword offset */
 	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
 	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */
-	__u64 data_size;	/* bytes at `data`; must be width*height*4 */
+	__u64 data_size;	/* bytes at `data`; must be width*height*depth*4 */
+	__u32 target;		/* DRM_WILDCAT_TEX_TARGET_* */
+	__u32 depth;		/* power of two; 2D requires 1 */
 };
 
 #define DRM_WILDCAT_TEXTURE	0x05
 #define DRM_IOCTL_WILDCAT_TEXTURE \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
 		 struct drm_wildcat_texture)
+
+/*
+ * ABI 1.17: master-only framebuffer-memory PM-engine transfer.
+ *
+ * Solaris jfb suspend/resume splits each nonzero fbmem allocation over four
+ * engine regions on every Cougar.  CPU BAR0 is not a byte-stable linear view
+ * of that state, so this bounded ioctl is the capacity/benchmark path for the
+ * vendor's own engine representation.  QUERY returns one complete, rotated,
+ * alias-free physical address period in every region; `data_size` is therefore
+ * the fitted framebuffer byte count.  `data` is an array of native __u32
+ * values; the kernel performs command-stream endian handling.
+ *
+ * This is intentionally not a general VRAM allocator or rendering ABI.  The
+ * caller must be DRM master and selects one Cougar/region segment.  Transfers
+ * retain jfb's exact 8 KiB allocation-derived alignment, 512-word minimum and
+ * 8192-word maximum rather than exposing arbitrary state-store commands.  A
+ * single packet must not cross a 65536-word address window; hardware testing
+ * proved that the same transfer succeeds on both sides but not across it.
+ */
+#define DRM_WILDCAT_FB_QUERY		0
+#define DRM_WILDCAT_FB_UPLOAD		1
+#define DRM_WILDCAT_FB_READBACK		2
+
+struct drm_wildcat_fb_transfer {
+	__u32 size;		/* = sizeof(struct drm_wildcat_fb_transfer) */
+	__u32 op;		/* DRM_WILDCAT_FB_{QUERY,UPLOAD,READBACK} */
+	__u32 cougar;		/* 0..num_cougars-1 */
+	__u32 region;		/* 0..3; engine address bits 28..31 */
+	__u32 word_offset;	/* QUERY: first producer-valid low address */
+	__u32 word_count;	/* QUERY: words per Cougar/region */
+	__u64 data;		/* native __u32[word_count] */
+	__u64 data_size;	/* xfer: count*4; QUERY: complete state bytes */
+};
+
+#define DRM_WILDCAT_FB_TRANSFER	0x07
+#define DRM_IOCTL_WILDCAT_FB_TRANSFER \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_FB_TRANSFER, \
+		 struct drm_wildcat_fb_transfer)
 
 /*
  * Read a rectangle of the 3D render target back to host memory
@@ -382,8 +448,9 @@ struct drm_wildcat_texture {
  * (SUBMIT_FINISH + WAIT_RENDER); this drains the ring and waits for the
  * engine to go idle, but it cannot know which draws the caller cared about.
  *
- * `data` receives height rows of width pixels in canonical XRGB8888, packed
- * at `stride` bytes per row (0 = width*4).  Rows are top-first.
+ * `data` receives height rows of width pixels in canonical XRGB8888, or
+ * ARGB8888 when destination alpha was stored, packed at `stride` bytes per row
+ * (0 = width*4).  Rows are top-first.
  */
 struct drm_wildcat_readback {
 	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */

@@ -1574,8 +1574,13 @@ util_format_fxtn_rgb_unpack_rgba_8unorm(uint8_t *restrict dst_row, unsigned dst_
    for (y = 0; y < height; y += bh) {
       const uint8_t *src = src_row;
       for (x = 0; x < width; x += bw) {
-         for (j = 0; j < bh; ++j) {
-            for (i = 0; i < bw; ++i) {
+         const unsigned block_h = MIN2(bh, height - y);
+         const unsigned block_w = MIN2(bw, width - x);
+
+         /* The last block of a mip level is padded in compressed storage,
+          * but the caller's linear destination is only width x height. */
+         for (j = 0; j < block_h; ++j) {
+            for (i = 0; i < block_w; ++i) {
                uint8_t *dst = dst_row + (y + j) * dst_stride / sizeof(*dst_row) + (x + i) * comps;
                fxt1_decode_1(src, 0, i, j, dst);
                if (!rgba)
@@ -1621,8 +1626,11 @@ util_format_fxtn_rgb_unpack_rgba_float(float *dst_row, unsigned dst_stride,
    for (y = 0; y < height; y += 4) {
       const uint8_t *src = src_row;
       for (x = 0; x < width; x += 8) {
-         for (j = 0; j < bh; ++j) {
-            for (i = 0; i < bw; ++i) {
+         const unsigned block_h = MIN2(bh, height - y);
+         const unsigned block_w = MIN2(bw, width - x);
+
+         for (j = 0; j < block_h; ++j) {
+            for (i = 0; i < block_w; ++i) {
                float *dst = dst_row + (y + j)*dst_stride/sizeof(*dst_row) + (x + i) * comps;
                uint8_t tmp[4];
                fxt1_decode_1(src, 0, i, j, tmp);
