@@ -26,10 +26,16 @@
  * hardware viewport in wildcat_3d_client.h maps normalized device coordinates
  * onto the whole target, so we normalize back:
  *
- *    x_ndc = 2 * x_win / fb_width - 1
+ *    x_ndc = 2 * x_win / map_width - 1
  *    z_ndc = 2 * z_win - 1
- *    y_ndc = 1 - 2 * y_win / fb_height   when the client's viewport flips y
- *    y_ndc = 2 * y_win / fb_height - 1   when it does not
+ *    y_ndc = 1 - 2 * y_win / map_height             viewport flips y
+ *    y_ndc = 2 * (y_win + y_off) / map_height - 1   when it does not
+ *
+ * map_width, map_height and y_off come from struct wildcat_vbuf_map, which says
+ * where the GL framebuffer sits inside the one render target the kernel binds.
+ * For a framebuffer that IS the scanout they are the framebuffer's own size and
+ * zero, which is the original form; for a smaller one they place it 1:1 in a
+ * sub-rectangle.  See that struct for why.
  *
  * Normalizing rather than inverting the client viewport is what makes a
  * glViewport sub-rectangle land where GL asked: the two size factors compose
@@ -738,15 +744,113 @@ wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
    return fb->width == sw && fb->height == sh;
 }
 
-static bool
-wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
-                    unsigned *target_width, unsigned *target_height,
-                    unsigned *fb_width, unsigned *fb_height)
+/*
+ * Where a GL framebuffer sits inside the one hardware render target, and how
+ * window coordinates reach normalized device coordinates.
+ *
+ * The kernel binds the live scanout as the render target and validates our
+ * viewport's window-extent word against it: wc3d_plan_target() sizes a single
+ * kernel reservation from the display mode and there is no client-visible VRAM
+ * allocator, so the target is never ours to choose.  A GL framebuffer that is
+ * not the scanout therefore has to be placed inside that target, and there are
+ * only two ways to do it:
+ *
+ *   SUB-RECTANGLE (the default, and the only pixel-exact one).  The framebuffer
+ *   occupies target pixels 1:1, left-aligned and top-aligned in scanout row
+ *   order -- which in the hardware's bottom-origin device space means the
+ *   framebuffer's row 0 sits at bottom-origin row `y_off = target_h - fb_h`.
+ *   Rasterization then lands on GL's own pixel grid, which is what any test
+ *   that probes a pixel requires.  `map_width`/`map_height` are the target's,
+ *   so normalization divides by the target and the placement is the y bias.
+ *
+ *   SCALED (WILDCAT_NATIVE=2 only).  The framebuffer is stretched over the
+ *   whole target: normalization divides by the framebuffer and `y_off` is 0.
+ *   Never pixel-exact -- a 1024x1024 framebuffer on a 1280x1024 screen has no
+ *   1:1 correspondence at all -- so readback stays refused for it.  It exists
+ *   because the bring-up probes (tests/probe/glnative*) verify by sampling
+ *   IMAGE0 out of BAR0 at fixed screen points and rely on the stretch.
+ *
+ * Every consumer -- the vertex packer, the recovered hardware matrix, the
+ * scissor and the readback -- derives its arithmetic from this one struct, and
+ * for fb == scanout each of them reduces to exactly the arithmetic used before
+ * sub-rectangle support existed (y_off is 0 and map == target == fb).  That is
+ * what keeps the fullscreen case, and the byte-identical command streams the
+ * oracle checks, unchanged.
+ */
+struct wildcat_vbuf_map {
+   unsigned target_width, target_height;	/* the hardware render target */
+   unsigned fb_width, fb_height;		/* what GL is drawing into */
+   unsigned map_width, map_height;		/* NDC normalization denominators */
+   unsigned y_off;			/* bottom-origin target row of fb row 0 */
+   bool sub_rect;			/* 1:1, so pixel-exact and readable */
+};
+
+enum wildcat_vbuf_map_result {
+   WC_MAP_OK,
+   WC_MAP_NO_SCANOUT,		/* nothing is scanning out: no target at all */
+   WC_MAP_EMPTY,		/* a zero-sized framebuffer */
+   WC_MAP_TOO_BIG,		/* larger than the target, and not stretching */
+};
+
+/*
+ * Work out the mapping.  Deliberately free of warnings and counters, like
+ * wildcat_vbuf_fb_is_scanout(), so the readback path can ask the same question
+ * the draw path asks without inflating the drop statistics.
+ */
+static enum wildcat_vbuf_map_result
+wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
+                         struct wildcat_vbuf_map *map)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned scanout_width, scanout_height;
+   bool stretch;
 
-   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height)) {
+   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
+      return WC_MAP_NO_SCANOUT;
+   if (!fb->width || !fb->height)
+      return WC_MAP_EMPTY;
+
+   /*
+    * Stretch only when FORCE is set AND the framebuffer really differs: FORCE
+    * on a fullscreen framebuffer must stay bit-identical to the default, or it
+    * would lose its readback.
+    */
+   stretch = wildcat_native_mode() == WILDCAT_NATIVE_FORCE &&
+             (fb->width != scanout_width || fb->height != scanout_height);
+   if (!stretch &&
+       (fb->width > scanout_width || fb->height > scanout_height))
+      return WC_MAP_TOO_BIG;
+
+   map->target_width = scanout_width;
+   map->target_height = scanout_height;
+   map->fb_width = fb->width;
+   map->fb_height = fb->height;
+   if (stretch) {
+      map->sub_rect = false;
+      map->map_width = fb->width;
+      map->map_height = fb->height;
+      map->y_off = 0;
+   } else {
+      map->sub_rect = true;
+      map->map_width = scanout_width;
+      map->map_height = scanout_height;
+      map->y_off = scanout_height - fb->height;
+   }
+   return WC_MAP_OK;
+}
+
+static bool
+wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
+                    struct wildcat_vbuf_map *map)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   switch (wildcat_vbuf_map_compute(wvr, map)) {
+   case WC_MAP_OK:
+      return true;
+   case WC_MAP_EMPTY:
+      return false;
+   case WC_MAP_NO_SCANOUT:
       wildcat_drops.drops_framebuffer++;
       if (!wvr->warned_framebuffer) {
          wvr->warned_framebuffer = true;
@@ -754,34 +858,23 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
                    "target to draw into\n");
       }
       return false;
-   }
-   if (!fb->width || !fb->height)
-      return false;
-
-   /*
-    * The kernel binds the live scanout as the render target and validates our
-    * viewport's window-extent word against it, so the target is never ours to
-    * choose.  In WILDCAT_NATIVE_ON that has to agree with what GL is drawing
-    * into; FORCE accepts the mismatch and renders to the screen anyway.
-    */
-   if (fb->width != scanout_width || fb->height != scanout_height) {
-      if (wildcat_native_mode() != WILDCAT_NATIVE_FORCE) {
-         if (!wvr->warned_framebuffer) {
-            wvr->warned_framebuffer = true;
-            mesa_logw("wildcat: refusing native draw into a %ux%u "
-                      "framebuffer; the kernel target is the %ux%u scanout "
-                      "(set WILDCAT_NATIVE=2 to render to the screen anyway)\n",
-                      fb->width, fb->height, scanout_width, scanout_height);
-         }
-         return false;
+   case WC_MAP_TOO_BIG:
+   default:
+      /*
+       * Larger than the target has nowhere to go.  Rendering only the part
+       * that happens to fit would silently lose geometry, so drop it and say
+       * so; FORCE stretches it onto the target instead.
+       */
+      wildcat_drops.drops_framebuffer++;
+      if (!wvr->warned_framebuffer) {
+         wvr->warned_framebuffer = true;
+         mesa_logw("wildcat: refusing native draw into a %ux%u framebuffer; "
+                   "it does not fit in the render target the kernel binds "
+                   "(set WILDCAT_NATIVE=2 to stretch it onto the screen)\n",
+                   fb->width, fb->height);
       }
+      return false;
    }
-
-   *target_width = scanout_width;
-   *target_height = scanout_height;
-   *fb_width = fb->width;
-   *fb_height = fb->height;
-   return true;
 }
 
 /* PIPE_TEX_WRAP_x -> __CGTextureWrapTable code.  Anything the hardware path
@@ -815,11 +908,17 @@ wildcat_packed_float(const uint32_t *src)
    return uif(*src);
 }
 
-/* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout. */
+/* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout.
+ *
+ * inv_map_width/inv_map_height and y_bias come from struct wildcat_vbuf_map:
+ * they normalize the draw module's window coordinates onto the hardware target,
+ * placing the framebuffer where that map says it lives.  For a framebuffer that
+ * IS the target both biases vanish and this is the original arithmetic. */
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
-                         unsigned index, float inv_fb_width,
-                         float inv_fb_height, bool flip_y, bool rgba,
+                         unsigned index, float inv_map_width,
+                         float inv_map_height, float y_bias,
+                         bool flip_y, bool rgba,
                          uint32_t *out)
 {
    const float *v = (const float *)(
@@ -859,11 +958,18 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
    }
 
    out -= colour;
+   /*
+    * x is left-aligned in the target, so it needs no bias.  y does: the
+    * framebuffer's row 0 sits at bottom-origin target row y_bias.  When the
+    * client flips y the row the draw module hands us is already measured from
+    * the top of the framebuffer, which the sub-rectangle aligns with the top of
+    * the target, so there the bias is already accounted for.
+    */
    wildcat_pack_float(&out[position],
-                      2.0f * v[0] * inv_fb_width - 1.0f);
+                      2.0f * v[0] * inv_map_width - 1.0f);
    wildcat_pack_float(&out[position + 1],
-                      flip_y ? 1.0f - 2.0f * v[1] * inv_fb_height
-                             : 2.0f * v[1] * inv_fb_height - 1.0f);
+                      flip_y ? 1.0f - 2.0f * v[1] * inv_map_height
+                             : 2.0f * (v[1] + y_bias) * inv_map_height - 1.0f);
    wildcat_pack_float(&out[position + 2], 2.0f * v[2] - 1.0f);
 }
 
@@ -949,23 +1055,45 @@ wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
                      struct wc3c_fragment_state *state,
-                     unsigned target_width, unsigned target_height,
-                     unsigned fb_width, unsigned fb_height, bool flip_y)
+                     const struct wildcat_vbuf_map *map, bool flip_y)
 {
+   const unsigned target_width = map->target_width;
+   const unsigned target_height = map->target_height;
+   const unsigned fb_width = map->fb_width;
+   const unsigned fb_height = map->fb_height;
    const struct pipe_rasterizer_state *rast = wvr->softpipe->rasterizer;
    const struct pipe_scissor_state *sc;
+   const bool partial = fb_width != target_width || fb_height != target_height;
    unsigned minx, miny, maxx, maxy;
    unsigned x0, y0, x1, y1;
 
    state->scissor = 0;
-   if (!rast || !rast->scissor || !fb_width || !fb_height)
+   if (!fb_width || !fb_height)
+      return true;
+   /*
+    * A framebuffer that occupies only part of the target must be scissored even
+    * when GL_SCISSOR_TEST is off.  GL discards fragments outside the
+    * framebuffer, and in the hardware-T&L path the hardware clips to its own
+    * device volume -- the whole target -- so without this a primitive that
+    * reaches past the framebuffer edge would be rasterized over the rest of the
+    * screen instead of being dropped.  The draw-module path is already clipped
+    * to the framebuffer, so there this is only belt and braces.
+    */
+   if (!partial && (!rast || !rast->scissor))
       return true;
 
-   sc = &wvr->softpipe->scissors[0];
-   minx = MIN2(sc->minx, fb_width);
-   maxx = MIN2(sc->maxx, fb_width);
-   miny = MIN2(sc->miny, fb_height);
-   maxy = MIN2(sc->maxy, fb_height);
+   if (rast && rast->scissor) {
+      sc = &wvr->softpipe->scissors[0];
+      minx = MIN2(sc->minx, fb_width);
+      maxx = MIN2(sc->maxx, fb_width);
+      miny = MIN2(sc->miny, fb_height);
+      maxy = MIN2(sc->maxy, fb_height);
+   } else {
+      minx = 0;
+      maxx = fb_width;
+      miny = 0;
+      maxy = fb_height;
+   }
    if (minx >= maxx || miny >= maxy) {
       /* GL says an empty scissor discards everything. */
       wildcat_drops.drops_scissor++;
@@ -980,11 +1108,16 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
       miny = t;
    }
 
-   /* Scale onto the target, then convert to inclusive corners. */
-   x0 = minx * target_width / fb_width;
-   y0 = miny * target_height / fb_height;
-   x1 = maxx * target_width / fb_width;
-   y1 = maxy * target_height / fb_height;
+   /*
+    * Onto the target, then inclusive corners.  Dividing by map_width/height
+    * scales for a stretched framebuffer and is the identity for a 1:1
+    * sub-rectangle, where y_off is the placement instead; for a framebuffer
+    * that is the target both are the original expression.
+    */
+   x0 = minx * target_width / map->map_width;
+   y0 = miny * target_height / map->map_height + map->y_off;
+   x1 = maxx * target_width / map->map_width;
+   y1 = maxy * target_height / map->map_height + map->y_off;
    if (x1 > target_width)
       x1 = target_width;
    if (y1 > target_height)
@@ -1546,8 +1679,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                            const uint16_t *indices, unsigned nr_indices)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
-   unsigned target_width, target_height, fb_width, fb_height;
-   float inv_fb_width, inv_fb_height;
+   struct wildcat_vbuf_map map;
+   unsigned target_width, target_height;
+   float inv_map_width, inv_map_height, y_bias;
    bool flip_y;
    struct wc3c_fragment_state fragment;
    unsigned emitted = 0;
@@ -1579,20 +1713,21 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       return;
    nr_indices -= nr_indices % 3;
 
-   if (!wildcat_vbuf_target(wvr, &target_width, &target_height,
-                            &fb_width, &fb_height))
+   if (!wildcat_vbuf_target(wvr, &map))
       return;
 
-   inv_fb_width = 1.0f / (float)fb_width;
-   inv_fb_height = 1.0f / (float)fb_height;
+   target_width = map.target_width;
+   target_height = map.target_height;
+   inv_map_width = 1.0f / (float)map.map_width;
+   inv_map_height = 1.0f / (float)map.map_height;
+   y_bias = (float)map.y_off;
    /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
     * the top of the display; see the file comment. */
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
    wvr->last_flip_y = flip_y;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
-   if (!wildcat_vbuf_scissor(wvr, &fragment, target_width, target_height,
-                             fb_width, fb_height, flip_y))
+   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
       return;
 
    /* st passes glPolygonOffset through 1:1 (offset_units = OffsetUnits,
@@ -1647,8 +1782,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
       int64_t pack_t0 = os_time_get_nano();
       for (unsigned i = 0; i < chunk; i++) {
-         wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_fb_width,
-                                  inv_fb_height, flip_y,
+         wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_map_width,
+                                  inv_map_height, y_bias, flip_y,
                                   wvr->cs.rgba_vertices,
                                   &packed[i * stride]);
       }
@@ -2164,7 +2299,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct draw_context *draw = sp->draw;
    struct wc_hwtl_slot pos = {0}, col = {0}, tex = {0};
    struct wc_hwtl_attr pos_attr, col_attr, tex_attr;
-   unsigned target_width, target_height, fb_width, fb_height;
+   struct wildcat_vbuf_map map;
+   unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
    float hw[16], ascale[3], aoffset[3], flat[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
    const void *idx = NULL;
@@ -2394,37 +2530,43 @@ probed:
       }
    }
 
-   if (!wildcat_vbuf_target(wvr, &target_width, &target_height,
-                            &fb_width, &fb_height))
+   if (!wildcat_vbuf_target(wvr, &map))
       return true;		/* nothing to draw, and not a fallback */
 
+   target_width = map.target_width;
+   target_height = map.target_height;
    vp = &draw->viewports[0];
    flip_y = vp->scale[1] < 0.0f;
    wvr->last_flip_y = flip_y;
 
    /*
-    * Fold the client viewport and depth range into the matrix.
+    * Fold the client viewport, the depth range and the framebuffer's placement
+    * in the render target into the matrix.
     *
     * The hardware viewport packet keeps its proved full-surface form, so the
     * transform has to end in the same normalized device coordinates the
-    * draw-module path computes by hand:
+    * draw-module path computes by hand -- which is now normalized onto the
+    * target with the framebuffer's y placement added (struct wildcat_vbuf_map):
     *
-    *   x_ndc = 2 * (sx * x + tx) / fb_width - 1
-    *   y_ndc = 1 - 2 * (sy * y + ty) / fb_height     when the client flips y
+    *   x_ndc = 2 * (sx * x + tx) / map_width - 1
+    *   y_ndc = 1 - 2 * (sy * y + ty) / map_height             client flips y
+    *   y_ndc = 2 * (sy * y + ty + y_off) / map_height - 1     otherwise
     *   z_ndc = 2 * (sz * z + tz) - 1
     *
     * which is an affine map on NDC, hence a scale of the clip row plus a
-    * multiple of the w row.  With the usual full-surface viewport it is exactly
-    * the identity, so this cannot perturb the common case.
+    * multiple of the w row.  With the usual full-surface viewport on a
+    * framebuffer that is the target it is exactly the identity, so this cannot
+    * perturb the common case.
     */
-   ascale[0] = 2.0f * vp->scale[0] / (float)fb_width;
-   aoffset[0] = 2.0f * vp->translate[0] / (float)fb_width - 1.0f;
+   ascale[0] = 2.0f * vp->scale[0] / (float)map.map_width;
+   aoffset[0] = 2.0f * vp->translate[0] / (float)map.map_width - 1.0f;
    if (flip_y) {
-      ascale[1] = -2.0f * vp->scale[1] / (float)fb_height;
-      aoffset[1] = 1.0f - 2.0f * vp->translate[1] / (float)fb_height;
+      ascale[1] = -2.0f * vp->scale[1] / (float)map.map_height;
+      aoffset[1] = 1.0f - 2.0f * vp->translate[1] / (float)map.map_height;
    } else {
-      ascale[1] = 2.0f * vp->scale[1] / (float)fb_height;
-      aoffset[1] = 2.0f * vp->translate[1] / (float)fb_height - 1.0f;
+      ascale[1] = 2.0f * vp->scale[1] / (float)map.map_height;
+      aoffset[1] = 2.0f * (vp->translate[1] + (float)map.y_off) /
+                   (float)map.map_height - 1.0f;
    }
    ascale[2] = 2.0f * vp->scale[2];
    aoffset[2] = 2.0f * vp->translate[2] - 1.0f;
@@ -2465,8 +2607,7 @@ probed:
 
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return true;
-   if (!wildcat_vbuf_scissor(wvr, &fragment, target_width, target_height,
-                             fb_width, fb_height, flip_y))
+   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
       return true;
    wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
                                  rast->offset_scale, rast->offset_units);
@@ -2678,7 +2819,8 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
               unsigned stencil)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
-   unsigned target_width, target_height, fb_width, fb_height;
+   struct wildcat_vbuf_map map = {0};
+   unsigned target_width, target_height;
    uint32_t clear_buffers = 0;
    uint32_t depth_unorm = 0;
    uint32_t xrgb = 0;
@@ -2745,15 +2887,22 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if ((buffers & PIPE_CLEAR_DEPTH) &&
        !wvr->softpipe->framebuffer.zsbuf.texture)
       WILDCAT_CLEAR_SKIP("depth requested but the framebuffer has no zsbuf");
-   if (!wildcat_vbuf_target(wvr, &target_width, &target_height, &fb_width,
-                            &fb_height))
+   if (!wildcat_vbuf_target(wvr, &map))
       WILDCAT_CLEAR_SKIP("no usable render target");
+   target_width = map.target_width;
+   target_height = map.target_height;
    /*
     * The typed CLEAR always covers the whole target, so a scissor is only
-    * harmless when it covers the whole framebuffer -- which under option A is
-    * the whole target.  That is the case ioquake3 actually produces: it leaves
-    * GL_SCISSOR_TEST on for the entire frame and sets the scissor to the
-    * viewport, so a fullscreen view scissors to everything.
+    * harmless when it covers the whole framebuffer.  That is the case
+    * ioquake3 actually produces: it leaves GL_SCISSOR_TEST on for the entire
+    * frame and sets the scissor to the viewport, so a fullscreen view scissors
+    * to everything.
+    *
+    * For a framebuffer that is only a sub-rectangle of the target this clears
+    * more of the screen than GL asked for, but never less, and the only region
+    * any GL operation can observe is that sub-rectangle -- readback is
+    * restricted to it -- so the result GL sees is still exactly a full clear of
+    * its framebuffer.
     *
     * A genuine sub-rectangle clear stays software-only.  The vendor does it
     * through a different mechanism entirely -- a kernel clear request carrying
@@ -2763,7 +2912,8 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
     */
    if (scissor_state &&
        (scissor_state->minx > 0 || scissor_state->miny > 0 ||
-        scissor_state->maxx < fb_width || scissor_state->maxy < fb_height))
+        scissor_state->maxx < map.fb_width ||
+        scissor_state->maxy < map.fb_height))
       WILDCAT_CLEAR_SKIP("scissored to a sub-rectangle");
 #undef WILDCAT_CLEAR_SKIP
 
@@ -2828,71 +2978,127 @@ software_clear:
  * software path last put there, which for a hardware-rendered frame is the
  * clear colour.
  *
- * Filling that resource from the render target on a read map is the fix, and
- * it is exact only when the GL framebuffer IS the scanout: the kernel binds
- * the whole scanout as the target and the backend renders GL's NDC across all
- * of it, so a smaller framebuffer is drawn scaled and cannot be recovered
- * pixel-for-pixel.  That case is left to the software copy rather than
- * answered approximately.
+ * Filling that resource from the render target on a read map is the fix, and it
+ * is exact for any framebuffer the backend placed 1:1 -- the whole scanout, or
+ * the sub-rectangle a smaller framebuffer occupies (struct wildcat_vbuf_map).
+ * Only a STRETCHED framebuffer (WILDCAT_NATIVE=2 on a framebuffer that is not
+ * the scanout) has no pixel-for-pixel correspondence to recover, and that case
+ * is still left to the software copy rather than answered approximately.
  */
-static void
-wildcat_readback_into_map(struct wildcat_vbuf_render *wvr,
-                          struct pipe_resource *resource, unsigned level,
-                          const struct pipe_box *box,
-                          struct pipe_transfer *transfer, void *ptr)
+/*
+ * Would a read map of this resource be filled from the render target, and if so
+ * with what geometry and byte layout?
+ *
+ * Split out from the fill because the answer has to be known BEFORE the
+ * mapping is created: _mesa_map_renderbuffer() asks for PIPE_MAP_READ only
+ * (renderbuffer.c:486 -> pipe_texture_map(..., access=1)), and for a window the
+ * winsys honours that literally with a read-only mapping.  Writing the hardware
+ * content into it then faults.  So wildcat_texture_map() consults this first and
+ * adds PIPE_MAP_WRITE for exactly the mappings it is going to fill.
+ *
+ * This never triggered before the host-order ARGB formats were added below:
+ * every window and FBO on this big-endian host is A8R8G8B8 or X8R8G8B8, the
+ * format switch rejected both, and so this path had never once written a byte
+ * on SPARC64.
+ */
+static bool
+wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
+                      struct pipe_resource *resource, unsigned level,
+                      const struct pipe_box *box,
+                      struct wildcat_vbuf_map *map, unsigned off[4])
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
-   unsigned scanout_width, scanout_height;
-   uint8_t *rows = ptr;
-   uint32_t *line;
-   unsigned i;
-   bool bgra;
+   unsigned r_off, g_off, b_off, a_off;
 
-   if (!wvr->cs.readback_supported || level || !box || !transfer || !ptr)
-      return;
+   if (!wvr->cs.readback_supported || level || !box)
+      return false;
    if (!fb->nr_cbufs || fb->cbufs[0].texture != resource)
-      return;
-   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
-      return;
-   if (fb->width != scanout_width || fb->height != scanout_height) {
+      return false;
+   if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
+      return false;
+   if (!map->sub_rect) {
       if (!wvr->warned_readback) {
          wvr->warned_readback = true;
-         mesa_logw("wildcat: not reading back a %ux%u framebuffer; the "
-                   "hardware target is the %ux%u scanout, so the mapping is "
-                   "not pixel-exact -- glReadPixels returns software "
-                   "content\n", fb->width, fb->height,
-                   scanout_width, scanout_height);
+         mesa_logw("wildcat: not reading back a %ux%u framebuffer; it was "
+                   "stretched onto the %ux%u target, so the mapping is not "
+                   "pixel-exact -- glReadPixels returns software content\n",
+                   map->fb_width, map->fb_height,
+                   map->target_width, map->target_height);
       }
-      return;
+      return false;
    }
-   if (box->x + box->width > scanout_width ||
-       box->y + box->height > scanout_height)
-      return;
+   if (box->x + box->width > map->fb_width ||
+       box->y + box->height > map->fb_height)
+      return false;
 
-   /* The ioctl speaks canonical XRGB8888 words; the resource wants its own
-    * channel bytes.  Anything not covered here keeps the software content
-    * rather than being filled with a guess. */
-   bgra = resource->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-          resource->format == PIPE_FORMAT_B8G8R8X8_UNORM;
-   if (!bgra && resource->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
-       resource->format != PIPE_FORMAT_R8G8B8X8_UNORM) {
+   /*
+    * The ioctl speaks canonical XRGB8888 words; the resource wants its own
+    * channel bytes.  A pipe_format names its channels in memory order from the
+    * lowest address, so each one is just a set of byte offsets within the
+    * pixel.  Anything not listed here keeps the software content rather than
+    * being filled with a guess.
+    *
+    * A8R8G8B8/X8R8G8B8 are the host-order ARGB pair, which is what a window or
+    * an FBO actually gets on this big-endian host -- the DDX advertises
+    * host-order BX24 visuals.  Before they were listed, glReadPixels on a
+    * SPARC64 window fell back to software content for 152 of the 365 curated
+    * tests: the hardware drew the frame and the readback then refused to look
+    * at it.
+    */
+   switch (resource->format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+      r_off = 0; g_off = 1; b_off = 2; a_off = 3;
+      break;
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+      b_off = 0; g_off = 1; r_off = 2; a_off = 3;
+      break;
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+      a_off = 0; r_off = 1; g_off = 2; b_off = 3;
+      break;
+   default:
       if (!wvr->warned_readback) {
          wvr->warned_readback = true;
          mesa_logw("wildcat: no readback for colour-buffer format %u\n",
                    resource->format);
       }
-      return;
+      return false;
    }
+
+   off[0] = r_off;
+   off[1] = g_off;
+   off[2] = b_off;
+   off[3] = a_off;
+   return true;
+}
+
+/* Fill a mapping already known to be fillable, and writable (see the plan). */
+static void
+wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
+                      const struct wildcat_vbuf_map *map,
+                      const unsigned off[4], const struct pipe_box *box,
+                      struct pipe_transfer *transfer, void *ptr)
+{
+   const unsigned r_off = off[0], g_off = off[1];
+   const unsigned b_off = off[2], a_off = off[3];
+   uint8_t *rows = ptr;
+   uint32_t *line;
+   unsigned i;
 
    line = malloc((size_t)box->width * 4);
    if (!line)
       return;
    for (i = 0; i < box->height; i++) {
-      /* The kernel counts rows from the top of the scanout; whether the
-       * resource's row 0 is that same row depends on the orientation the
-       * draw used, so undo exactly that. */
-      unsigned src_y = wvr->last_flip_y ? box->y + i
-                                        : scanout_height - 1 - (box->y + i);
+      /* The kernel counts rows from the top of the scanout, and the
+       * sub-rectangle is top-aligned there, so a framebuffer row is a target
+       * row directly.  Whether the resource's row 0 is that same row depends
+       * on the orientation the draw used, so undo exactly that -- mirroring
+       * within the framebuffer, which for a fullscreen one is the scanout. */
+      unsigned src_y = wvr->last_flip_y
+                       ? box->y + i
+                       : map->fb_height - 1 - (box->y + i);
       uint8_t *dst = rows + (size_t)i * transfer->stride;
       unsigned x;
 
@@ -2903,18 +3109,19 @@ wildcat_readback_into_map(struct wildcat_vbuf_render *wvr,
       }
       for (x = 0; x < box->width; x++) {
          uint32_t p = line[x];
-         uint8_t r = (p >> 16) & 0xff, g = (p >> 8) & 0xff, b = p & 0xff;
 
-         dst[x * 4 + 0] = bgra ? b : r;
-         dst[x * 4 + 1] = g;
-         dst[x * 4 + 2] = bgra ? r : b;
-         dst[x * 4 + 3] = 0xff;
+         dst[x * 4 + r_off] = (p >> 16) & 0xff;
+         dst[x * 4 + g_off] = (p >> 8) & 0xff;
+         dst[x * 4 + b_off] = p & 0xff;
+         /* The render target is XRGB: there is no stored alpha to read, and
+          * GL's default for a visual without one is 1.0. */
+         dst[x * 4 + a_off] = 0xff;
       }
    }
    free(line);
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: read back %ux%u at %u,%u (format %u, %s)\n",
-                box->width, box->height, box->x, box->y, resource->format,
+      mesa_logw("wildcat: read back %ux%u at %u,%u (%s)\n",
+                box->width, box->height, box->x, box->y,
                 wvr->last_flip_y ? "same-row" : "y-mirrored");
 }
 
@@ -2924,14 +3131,30 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
                     struct pipe_transfer **out_transfer)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   struct wildcat_vbuf_map map;
+   unsigned off[4];
+   bool fill;
    void *ptr;
 
    if (!wvr)
       return NULL;
+
+   /*
+    * Decide before mapping, and ask for write access when the answer is yes:
+    * _mesa_map_renderbuffer() requests PIPE_MAP_READ alone, and for a window
+    * the winsys gives back a genuinely read-only mapping, so filling it from
+    * the render target would fault.  Upgrading only the mappings that get
+    * filled leaves every other transfer exactly as softpipe had it.
+    */
+   fill = (usage & PIPE_MAP_READ) &&
+          wildcat_readback_plan(wvr, resource, level, box, &map, off);
+   if (fill)
+      usage |= PIPE_MAP_WRITE;
+
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
                                    out_transfer);
-   if (ptr && (usage & PIPE_MAP_READ))
-      wildcat_readback_into_map(wvr, resource, level, box, *out_transfer, ptr);
+   if (ptr && fill)
+      wildcat_readback_fill(wvr, &map, off, box, *out_transfer, ptr);
    return ptr;
 }
 
