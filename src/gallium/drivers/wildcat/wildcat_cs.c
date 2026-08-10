@@ -4,6 +4,7 @@
  */
 
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -117,9 +118,19 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       info->max_texture_bytes : (1u << 20) - 0x300u;
    cs->depth_supported = features & DRM_WILDCAT_FEATURE_DEPTH;
    cs->blend_supported = features & DRM_WILDCAT_FEATURE_BLEND;
+   cs->dest_alpha_supported = features & DRM_WILDCAT_FEATURE_DEST_ALPHA;
    cs->texture_supported =
       (features & DRM_WILDCAT_FEATURE_TEXTURE) &&
       (features & DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE);
+   cs->texture_targets_supported =
+      features & DRM_WILDCAT_FEATURE_TEXTURE_TARGETS;
+   cs->points_lines_supported =
+      features & DRM_WILDCAT_FEATURE_POINTS_LINES;
+   cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
+   cs->primitive_raster.point_size = 1.0f;
+   cs->primitive_raster.line_width = 1.0f;
+   cs->primitive_raster.line_stipple_factor = 1u;
+   cs->primitive_raster.line_stipple_pattern = 0xffffu;
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
@@ -145,8 +156,8 @@ wildcat_cs_pot(uint32_t v)
 }
 
 bool
-wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
-                          uint32_t height)
+wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t target,
+                          uint32_t width, uint32_t height, uint32_t depth)
 {
    /*
     * The sampler's configuration register carries only log2 of each extent
@@ -154,7 +165,11 @@ wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
     * non-power-of-two texture is not describable to the hardware on this
     * path at all -- refuse rather than sample garbage.
     */
-   if (!wildcat_cs_pot(width) || !wildcat_cs_pot(height))
+   if ((target != WC3C_TEX_TARGET_2D && target != WC3C_TEX_TARGET_3D) ||
+       !wildcat_cs_pot(width) || !wildcat_cs_pot(height) ||
+       !wildcat_cs_pot(depth) ||
+       (target == WC3C_TEX_TARGET_2D && depth != 1) ||
+       (target == WC3C_TEX_TARGET_3D && !cs->texture_targets_supported))
       return false;
    /*
     * The kernel's TEX_UPLOAD bounce holds a 0x100-byte header, the texels and
@@ -164,27 +179,31 @@ wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
     * texture-size cap must NOT be clamped for this -- FBO colour attachments
     * are never uploaded to the sampler and legitimately exceed it.
     */
-   return (uint64_t)width * height * 4u <= cs->max_texture_bytes;
+   return (uint64_t)width * height * depth * 4u <= cs->max_texture_bytes;
 }
 
 int
-wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t width, uint32_t height,
-                     uint32_t *out_address)
+wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
+                     uint32_t height, uint32_t depth, uint32_t *out_address)
 {
    struct drm_wildcat_texture req;
 
    if (!cs->texture_supported ||
-       !wildcat_cs_tex_uploadable(cs, width, height)) {
+       !wildcat_cs_tex_uploadable(cs, target, width, height, depth)) {
       errno = EINVAL;
       return -1;
    }
 
    memset(&req, 0, sizeof(req));
-   req.size = sizeof(req);
+   req.size = cs->texture_targets_supported ? sizeof(req) :
+      offsetof(struct drm_wildcat_texture, target);
    req.op = DRM_WILDCAT_TEX_ALLOC;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
    req.height = height;
+   req.target = target == WC3C_TEX_TARGET_3D ?
+      DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
+   req.depth = depth;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
    *out_address = req.address;
@@ -192,8 +211,9 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 }
 
 int
-wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address, uint32_t width,
-                      uint32_t height, const void *rgba8)
+wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
+                      uint32_t width, uint32_t height, uint32_t depth,
+                      const void *rgba8)
 {
    struct drm_wildcat_texture req;
 
@@ -202,14 +222,18 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address, uint32_t width,
       return -1;
    }
    memset(&req, 0, sizeof(req));
-   req.size = sizeof(req);
+   req.size = cs->texture_targets_supported ? sizeof(req) :
+      offsetof(struct drm_wildcat_texture, target);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
    req.height = height;
    req.address = address;
    req.data = (uintptr_t)rgba8;
-   req.data_size = (uint64_t)width * height * 4u;
+   req.data_size = (uint64_t)width * height * depth * 4u;
+   req.target = target == WC3C_TEX_TARGET_3D ?
+      DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
+   req.depth = depth;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
 }
 
@@ -220,36 +244,49 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address, uint32_t width,
  * file, which on a full pool means every later TEX_ALLOC is -ENOSPC.
  */
 void
-wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t address, uint32_t width,
-                    uint32_t height)
+wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
+                    uint32_t width, uint32_t height, uint32_t depth)
 {
    struct drm_wildcat_texture req;
 
    memset(&req, 0, sizeof(req));
-   req.size = sizeof(req);
+   req.size = cs->texture_targets_supported ? sizeof(req) :
+      offsetof(struct drm_wildcat_texture, target);
    req.op = DRM_WILDCAT_TEX_FREE;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
    req.height = height;
    req.address = address;
+   req.target = target == WC3C_TEX_TARGET_3D ?
+      DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
+   req.depth = depth;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
-      mesa_logw("wildcat: TEX_FREE %#x %ux%u failed: %s\n", address, width,
-                height, strerror(errno));
+      mesa_logw("wildcat: TEX_FREE %#x %ux%ux%u failed: %s\n", address,
+                width, height, depth, strerror(errno));
 }
 
 void
-wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t address, uint32_t width,
-                        uint32_t height, uint32_t min_filter,
-                        uint32_t mag_filter, uint32_t wrap_s, uint32_t wrap_t)
+wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
+                        const uint32_t addresses[6], uint32_t width,
+                        uint32_t height, uint32_t depth,
+                        uint32_t min_filter, uint32_t mag_filter,
+                        uint32_t wrap_s, uint32_t wrap_t, uint32_t wrap_r,
+                        uint32_t border_color)
 {
-   cs->texture.address = address;
+   cs->texture.address = addresses[0];
+   memcpy(cs->texture.cube_address, &addresses[1],
+          sizeof(cs->texture.cube_address));
    cs->texture.width = width;
    cs->texture.height = height;
+   cs->texture.depth = depth;
+   cs->texture.target = target;
    cs->texture.enabled = 1;
    cs->texture.min_filter = min_filter;
    cs->texture.mag_filter = mag_filter;
    cs->texture.wrap_s = wrap_s;
    cs->texture.wrap_t = wrap_t;
+   cs->texture.wrap_r = wrap_r;
+   cs->texture.border_color = border_color;
    /*
     * Gallium has no fixed-function texture environment: the GL state tracker
     * compiles glTexEnv into the fragment shader, so there is nothing to read
@@ -266,13 +303,29 @@ wildcat_cs_disable_texture(struct wildcat_cs *cs)
    cs->texture.enabled = 0;
    cs->texture.width = 0;
    cs->texture.height = 0;
+   cs->texture.depth = 0;
    cs->texture.address = 0;
+   memset(cs->texture.cube_address, 0, sizeof(cs->texture.cube_address));
 }
 
 bool
 wildcat_cs_textured(const struct wildcat_cs *cs)
 {
    return cs->texture.enabled != 0;
+}
+
+static uint32_t
+wildcat_cs_texcoords(const struct wildcat_cs *cs)
+{
+   return cs->texture.enabled ?
+      wc3c_tex_coord_components(cs->texture.target) : 0;
+}
+
+static uint32_t
+wildcat_cs_texture_vertex_bits(const struct wildcat_cs *cs)
+{
+   return cs->texture.enabled ?
+      wc3c_tex_vertex_bits(cs->texture.target) : 0;
 }
 
 int
@@ -394,6 +447,16 @@ wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
    cs->cull.front_ccw = front_ccw;
 }
 
+void
+wildcat_cs_set_primitive_raster(
+   struct wildcat_cs *cs, const struct wc3c_primitive_raster_state *raster)
+{
+   if (raster)
+      cs->primitive_raster = *raster;
+   else
+      cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
+}
+
 int
 wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                  const struct wc3c_fragment_state *fragment)
@@ -402,9 +465,14 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 
    if (!fragment)
       return -1;
-   if (wc3c_emit_state_block_hw(&cs->stream, width, height,
-                                cs->transform_valid ? cs->transform : NULL,
-                                &cs->cull))
+   if (cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES &&
+       !cs->points_lines_supported)
+      return -1;
+   if (wc3c_emit_state_block_hw_primitive(
+          &cs->stream, width, height,
+          cs->transform_valid ? cs->transform : NULL, &cs->cull,
+          cs->primitive_raster.primitive == WC3C_PRIMITIVE_TRIANGLES ?
+             NULL : &cs->primitive_raster))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
@@ -418,9 +486,12 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->texture.enabled || cs->texture.prev_enabled) {
       struct wc3c_fragment_state textured = *fragment;
 
-      textured.texture = cs->texture.enabled;
+      textured.texture = wildcat_cs_texture_vertex_bits(cs);
       wc3c_emit_texture_state(&cs->stream, &cs->texture, &textured);
       cs->texture.prev_enabled = cs->texture.enabled;
+      cs->texture.prev_wrap = cs->texture.enabled ?
+         wc3c_tex_repeat_mask(cs->texture.target, cs->texture.wrap_s,
+                              cs->texture.wrap_t, cs->texture.wrap_r) : 0;
       if (cs->stream.failed)
          return -1;
    }
@@ -443,7 +514,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->blend_supported) {
       struct wc3c_fragment_state textured = *fragment;
 
-      textured.texture = cs->texture.enabled;
+      textured.texture = wildcat_cs_texture_vertex_bits(cs);
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
@@ -467,11 +538,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 static uint32_t
 wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
-   const uint32_t stride = cs->texture.enabled ?
-      (cs->rgba_vertices ? WC3C_ST_RGBA_FLOATS_PER_VERTEX :
-                           WC3C_ST_FLOATS_PER_VERTEX) :
-      (cs->rgba_vertices ? WC3C_RGBA_FLOATS_PER_VERTEX :
-                           WC3C_FLOATS_PER_VERTEX);
+   uint32_t stride, iva;
+
+   if (!wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                           &stride, &iva))
+      return WILDCAT_CS_MAX_WORDS;
 
    return 3 + n_vertices * stride;
 }
@@ -490,7 +561,7 @@ wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices)
 }
 
 uint32_t *
-wildcat_cs_triangle_payload(struct wildcat_cs *cs, uint32_t n_vertices)
+wildcat_cs_primitive_payload(struct wildcat_cs *cs, uint32_t n_vertices)
 {
    if (!wildcat_cs_room_for(cs, n_vertices))
       return NULL;
@@ -500,6 +571,12 @@ wildcat_cs_triangle_payload(struct wildcat_cs *cs, uint32_t n_vertices)
    return &cs->words[cs->stream.count + 2];
 }
 
+uint32_t *
+wildcat_cs_triangle_payload(struct wildcat_cs *cs, uint32_t n_vertices)
+{
+   return wildcat_cs_primitive_payload(cs, n_vertices);
+}
+
 int
 wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                      uint32_t n_vertices)
@@ -507,27 +584,56 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
 
-   /* The cull state picks the execution function as well as the three cull
-    * packets: __TC3VertexFunctionTable[8] = 0x1a and [0xc] = 0x1b against
-    * [0] = [4] = 0x10.  Culling with a pre-1.16 kernel would be rejected by
-    * the validator, so it is refused above this layer. */
+   /* The cull and target class pick the execution function as well as the
+    * three cull packets.  Ordinary/2D masks select 0x10, 0x1a or 0x1b;
+    * native STR masks 0x84/0x8c select 0x20/0x22. */
    wc3c_emit_triangles_layout(&cs->stream, vertices, n_vertices,
-                              cs->texture.enabled, cs->rgba_vertices,
-                              wc3c_cull_exec_function(&cs->cull,
-                                                      cs->texture.enabled));
+                              wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              wc3c_target_exec_function(&cs->cull,
+                                                        cs->texture.enabled,
+                                                        cs->texture.target));
    return cs->stream.failed ? -1 : 0;
+}
+
+static int
+wildcat_cs_primitives(struct wildcat_cs *cs, const float *vertices,
+                      uint32_t n_vertices)
+{
+   switch (cs->primitive_raster.primitive) {
+   case WC3C_PRIMITIVE_TRIANGLES:
+      return wildcat_cs_triangles(cs, vertices, n_vertices);
+   case WC3C_PRIMITIVE_POINTS:
+      wc3c_emit_points_layout(&cs->stream, vertices, n_vertices,
+                              wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              &cs->primitive_raster);
+      break;
+   case WC3C_PRIMITIVE_LINES:
+      wc3c_emit_lines_layout(&cs->stream, vertices, n_vertices,
+                             wildcat_cs_texcoords(cs), cs->rgba_vertices);
+      break;
+   default:
+      return -1;
+   }
+   return cs->stream.failed ? -1 : 0;
+}
+
+int
+wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
+                                    uint32_t n_vertices)
+{
+   uint32_t *payload = wildcat_cs_primitive_payload(cs, n_vertices);
+
+   if (!payload)
+      return -1;
+   return wildcat_cs_primitives(cs, (const float *)(const void *)payload,
+                                n_vertices);
 }
 
 int
 wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
                                    uint32_t n_vertices)
 {
-   uint32_t *payload = wildcat_cs_triangle_payload(cs, n_vertices);
-
-   if (!payload)
-      return -1;
-   return wildcat_cs_triangles(cs, (const float *)(const void *)payload,
-                               n_vertices);
+   return wildcat_cs_commit_primitive_payload(cs, n_vertices);
 }
 
 static void
@@ -726,7 +832,8 @@ wildcat_cs_swap(struct wildcat_cs *cs)
 
 int
 wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
-                 uint32_t xrgb, uint32_t depth)
+                 uint32_t argb, uint32_t depth, uint32_t color_mask,
+                 bool alpha_buffer)
 {
    int ret;
 
@@ -738,8 +845,15 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
 
       clear.size = sizeof(clear);
       clear.buffers = buffers;
-      clear.color = xrgb;
+      clear.color = argb;
       clear.depth = depth;
+      if (cs->dest_alpha_supported && (buffers & DRM_WILDCAT_CLEAR_COLOR)) {
+         clear.flags = DRM_WILDCAT_CLEAR_COLOR_MASK_VALID |
+                       (alpha_buffer ? DRM_WILDCAT_CLEAR_ALPHA_BUFFER : 0u);
+         clear.color_mask = color_mask;
+      } else if ((buffers & DRM_WILDCAT_CLEAR_COLOR) && alpha_buffer) {
+         return -1;
+      }
       ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_CLEAR, &clear);
       if (ret) {
          mesa_logw("wildcat: typed CLEAR failed: %s\n", strerror(errno));
@@ -753,7 +867,7 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
          return -1;
       submit.size = sizeof(submit);
       submit.op = DRM_WILDCAT_SUBMIT_CLEAR;
-      submit.clear_color = xrgb;
+      submit.clear_color = argb;
       ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
       if (ret) {
          mesa_logw("wildcat: SUBMIT/CLEAR failed: %s\n", strerror(errno));

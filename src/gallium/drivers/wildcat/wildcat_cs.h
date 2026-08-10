@@ -32,13 +32,17 @@ struct wildcat_cs {
    int drm_fd;
    bool depth_supported;
    bool blend_supported;
+   bool dest_alpha_supported;
    bool texture_supported;
+   bool texture_targets_supported;
    bool rgba_vertices;
+   bool points_lines_supported;
+   struct wc3c_primitive_raster_state primitive_raster;
 
    /*
     * Texture unit 0.  `texture.enabled` drives the whole textured path: the
-    * ST vertex layout, the sampler bind block and the shared geometry/vertex
-    * mode bits.
+    * target-sized ST/STR vertex layout, the sampler bind block and the shared
+    * geometry/vertex mode bits.
     *
     * Which texture-memory allocation the sampler points at is
     * `texture.address`, and since ABI 1.15 several allocations can be live at
@@ -122,6 +126,11 @@ void wildcat_cs_fini(struct wildcat_cs *cs);
 int wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                      const struct wc3c_fragment_state *fragment);
 
+/* Select the primitive and its fixed-function point/line raster state before
+ * wildcat_cs_begin.  Triangle state keeps the pre-1.18 stream byte-identical. */
+void wildcat_cs_set_primitive_raster(
+   struct wildcat_cs *cs, const struct wc3c_primitive_raster_state *raster);
+
 /*
  * Direct host-order primitive payload construction.
  *
@@ -135,11 +144,14 @@ uint32_t *wildcat_cs_triangle_payload(struct wildcat_cs *cs,
                                       uint32_t n_vertices);
 int wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
                                        uint32_t n_vertices);
+uint32_t *wildcat_cs_primitive_payload(struct wildcat_cs *cs,
+                                       uint32_t n_vertices);
+int wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
+                                        uint32_t n_vertices);
 
 /*
- * Texture memory (ABI 1.15).  Three thin wrappers over DRM_WILDCAT_TEXTURE and
- * one sampler bind, so the resident set and its eviction policy can live in the
- * Gallium-aware layer above.
+ * Texture memory.  ABI 1.21 extends the original 2D allocation with native 3D
+ * volume geometry; cube maps remain six ordinary 2D allocations.
  *
  * Both extents must be powers of two: the sampler's configuration register
  * carries only log2 of each, so a non-power-of-two texture cannot be described
@@ -147,25 +159,31 @@ int wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
  * success; ENOSPC (which the caller must distinguish, so errno is left set)
  * means the pool is full and something has to be freed.
  */
-int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t width, uint32_t height,
+int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target,
+                         uint32_t width, uint32_t height, uint32_t depth,
                          uint32_t *out_address);
-int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t address,
-                          uint32_t width, uint32_t height, const void *rgba8);
-void wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t address,
-                         uint32_t width, uint32_t height);
+int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
+                          uint32_t address, uint32_t width, uint32_t height,
+                          uint32_t depth, const void *rgba8);
+void wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target,
+                         uint32_t address, uint32_t width, uint32_t height,
+                         uint32_t depth);
 
 /* Largest texture this path can carry, in texels each way, given the kernel's
  * upload bounce.  Refusing up front is what lets the caller warn and draw
  * untextured instead of discovering it one failed ioctl later. */
-bool wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t width,
-                               uint32_t height);
+bool wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t target,
+                               uint32_t width, uint32_t height,
+                               uint32_t depth);
 
 /* Point texture unit 0 at an allocation `wildcat_cs_tex_alloc` returned and
  * apply the GL sampler state for the next draws. */
-void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t address,
-                             uint32_t width, uint32_t height,
+void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
+                             const uint32_t addresses[6], uint32_t width,
+                             uint32_t height, uint32_t depth,
                              uint32_t min_filter, uint32_t mag_filter,
-                             uint32_t wrap_s, uint32_t wrap_t);
+                             uint32_t wrap_s, uint32_t wrap_t,
+                             uint32_t wrap_r, uint32_t border_color);
 
 /* Turn texturing off for subsequent draws (keeps every allocation). */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);
@@ -199,7 +217,7 @@ int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, void *dst,
                         uint32_t stride);
 
-/* True when the next draw will use the ST vertex layout. */
+/* True when the next draw will use an ST/STR vertex layout. */
 bool wildcat_cs_textured(const struct wildcat_cs *cs);
 
 /* Append one triangle-list packet of `n_vertices` (a positive multiple of
@@ -227,11 +245,13 @@ int wildcat_cs_swap(struct wildcat_cs *cs);
 /* Per-client double buffering; best effort, see wildcat_cs.c. */
 int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
 
-/* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits, `xrgb`
- * is canonical XRGB8888, and `depth` is UNORM32.  Color-only falls back to
- * legacy SUBMIT_CLEAR on a pre-1.5 kernel.  Returns 0 on success. */
+/* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits; `argb`
+ * and `color_mask` are canonical AARRGGBB for ABI 1.20, and `depth` is
+ * UNORM32.  Color-only falls back to legacy SUBMIT_CLEAR on a pre-1.5 kernel.
+ * Returns 0 on success. */
 int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
-                     uint32_t xrgb, uint32_t depth);
+                     uint32_t argb, uint32_t depth, uint32_t color_mask,
+                     bool alpha_buffer);
 
 #ifdef __cplusplus
 }

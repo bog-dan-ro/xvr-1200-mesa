@@ -141,6 +141,8 @@ void draw_wide_point_sprites(struct draw_context *draw, bool draw_sprite);
 
 void draw_wide_line_threshold(struct draw_context *draw, float threshold);
 
+void draw_enable_line_smooth(struct draw_context *draw, bool enable);
+
 void draw_enable_line_stipple(struct draw_context *draw, bool enable);
 
 void draw_enable_point_sprites(struct draw_context *draw, bool enable);
