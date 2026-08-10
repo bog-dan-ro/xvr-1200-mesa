@@ -3005,7 +3005,8 @@ static bool
 wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
                       struct pipe_resource *resource, unsigned level,
                       const struct pipe_box *box,
-                      struct wildcat_vbuf_map *map, unsigned off[4])
+                      struct wildcat_vbuf_map *map, unsigned off[4],
+                      bool *fmt_has_alpha)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned r_off, g_off, b_off, a_off;
@@ -3059,6 +3060,7 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
       a_off = 0; r_off = 1; g_off = 2; b_off = 3;
       break;
    default:
+      /* fall through to the unsupported-format report */
       if (!wvr->warned_readback) {
          wvr->warned_readback = true;
          mesa_logw("wildcat: no readback for colour-buffer format %u\n",
@@ -3071,6 +3073,12 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
    off[1] = g_off;
    off[2] = b_off;
    off[3] = a_off;
+   /*
+    * Only an alpha-bearing format gets the stored byte.  GL requires a
+    * framebuffer without an alpha channel to read alpha as 1.0, so an X8 format
+    * must not be handed whatever the hardware happens to have left there.
+    */
+   *fmt_has_alpha = util_format_has_alpha(resource->format);
    return true;
 }
 
@@ -3078,7 +3086,8 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
 static void
 wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                       const struct wildcat_vbuf_map *map,
-                      const unsigned off[4], const struct pipe_box *box,
+                      const unsigned off[4], bool fmt_has_alpha,
+                      const struct pipe_box *box,
                       struct pipe_transfer *transfer, void *ptr)
 {
    const unsigned r_off = off[0], g_off = off[1];
@@ -3113,9 +3122,10 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
          dst[x * 4 + r_off] = (p >> 16) & 0xff;
          dst[x * 4 + g_off] = (p >> 8) & 0xff;
          dst[x * 4 + b_off] = p & 0xff;
-         /* The render target is XRGB: there is no stored alpha to read, and
-          * GL's default for a visual without one is 1.0. */
-         dst[x * 4 + a_off] = 0xff;
+         /* The ioctl's top byte is the framebuffer's alpha byte -- the same one
+          * the vendor's alphaMask 0xff000000 names.  A format without an alpha
+          * channel reads 1.0 instead, as GL requires. */
+         dst[x * 4 + a_off] = fmt_has_alpha ? (p >> 24) & 0xff : 0xff;
       }
    }
    free(line);
@@ -3133,7 +3143,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    struct wildcat_vbuf_map map;
    unsigned off[4];
-   bool fill;
+   bool fill, fmt_has_alpha = false;
    void *ptr;
 
    if (!wvr)
@@ -3147,14 +3157,16 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    fill = (usage & PIPE_MAP_READ) &&
-          wildcat_readback_plan(wvr, resource, level, box, &map, off);
+          wildcat_readback_plan(wvr, resource, level, box, &map, off,
+                                &fmt_has_alpha);
    if (fill)
       usage |= PIPE_MAP_WRITE;
 
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
                                    out_transfer);
    if (ptr && fill)
-      wildcat_readback_fill(wvr, &map, off, box, *out_transfer, ptr);
+      wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box, *out_transfer,
+                            ptr);
    return ptr;
 }
 
