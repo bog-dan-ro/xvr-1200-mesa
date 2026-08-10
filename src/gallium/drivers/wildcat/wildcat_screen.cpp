@@ -127,6 +127,23 @@ wildcat_screen_create(struct sw_winsys *winsys,
     */
    caps->texture_shadow_map = false;
 
+   /*
+    * The sampler learns a texture's extents from the 0x62 unit's
+    * configuration word, and wc3c_tex_extent_valid() (wildcat_3d_client.h)
+    * accepts only a power of two up to 2048 in each dimension -- that is the
+    * hardware's limit, not a driver choice.
+    *
+    * Softpipe's inherited 65536 is therefore a claim this driver cannot honour:
+    * a texture above 2048 can never be sampled natively, and GL_MAX_TEXTURE_SIZE
+    * is what an application sizes its allocations from.  piglit's
+    * max-texture-size took it literally and asked the kernel for a 16 GiB
+    * mapping (65536 x 65536 x 4), filling the log with __vm_enough_memory
+    * failures.  GL 1.3 requires only 64, so 2048 is both honest and ample.
+    */
+   caps->max_texture_2d_size = 2048;
+   caps->max_texture_3d_levels = 12;	/* 2048 = 1 << 11, so 12 levels */
+   caps->max_texture_cube_levels = 12;
+
    wildcat_resource_screen_init(screen);
    wildcat_fence_screen_init(screen);
 
