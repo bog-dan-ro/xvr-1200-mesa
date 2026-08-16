@@ -2435,6 +2435,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
    primitive.point_size = rast ? rast->point_size : 1.0f;
    primitive.line_width = rast ? rast->line_width : 1.0f;
+   primitive.flatshade = rast && rast->flatshade;
    primitive.point_smooth = rast && rast->point_smooth;
    primitive.line_smooth = rast && rast->line_smooth;
    /* draw's stipple stage has already cut the primitive into its phase-correct
@@ -2518,6 +2519,29 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                                   inv_map_height, y_bias, flip_y,
                                   wvr->cs.rgba_vertices,
                                   &packed[i * stride]);
+      }
+
+      /*
+       * The draw flatshade stage preserves the provoking vertex while it
+       * decomposes strips, fans and quads, but it does not make the other
+       * packed colours constant for this vbuf backend.  Tomcat's flat clip
+       * function is still selected above; duplicate the provoking colour as
+       * well so every independent primitive is correct even on the unclipped
+       * fast path where that function does not rewrite vertex attributes.
+       */
+      if (rast && rast->flatshade && quantum > 1) {
+         const unsigned color = wildcat_vbuf_texcoord_count(wvr);
+         const unsigned color_words = wvr->cs.rgba_vertices ? 4 : 3;
+         const unsigned provoking = rast->flatshade_first ? 0 : quantum - 1;
+
+         for (unsigned first = 0; first < chunk; first += quantum) {
+            const uint32_t *src =
+               &packed[(first + provoking) * stride + color];
+
+            for (unsigned vertex = 0; vertex < quantum; vertex++)
+               memcpy(&packed[(first + vertex) * stride + color], src,
+                      color_words * sizeof(*src));
+         }
       }
       wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
       /*
@@ -3062,9 +3086,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    }
    /*
     * State the geometry engine either cannot do or that the draw module is
-    * still doing for us.  Flat shading in particular is a draw-module stage
-    * that rewrites vertex colours during decomposition, so a flat-shaded
-    * primitive has to keep going through it.
+    * still doing for us.  Flat shading in particular needs draw's primitive
+    * decomposition and provoking-vertex preservation; the vbuf backend then
+    * makes each independent primitive's packed colour constant.
     */
    if (rast->flatshade || rast->rasterizer_discard || rast->clip_halfz ||
        rast->clip_plane_enable || rast->fill_front != PIPE_POLYGON_MODE_FILL ||
