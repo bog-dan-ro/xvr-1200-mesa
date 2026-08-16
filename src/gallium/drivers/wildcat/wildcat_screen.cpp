@@ -120,6 +120,20 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->npot_textures = false;
 
    /*
+    * Do not let softpipe's hidden shader stages inflate Mesa's combined
+    * sampler limit.  The fixed-function API and the hardware both have two
+    * texture units; glActiveTexture must reject every selector above unit 1.
+    */
+   struct pipe_shader_caps *shader_caps =
+      const_cast<struct pipe_shader_caps *>(screen->shader_caps);
+   for (unsigned sh = 0; sh < MESA_SHADER_MESH_STAGES; sh++) {
+      shader_caps[sh].max_texture_samplers = 0;
+      shader_caps[sh].max_sampler_views = 0;
+   }
+   shader_caps[MESA_SHADER_FRAGMENT].max_texture_samplers = 2;
+   shader_caps[MESA_SHADER_FRAGMENT].max_sampler_views = 2;
+
+   /*
     * The vendor driver exposes OpenGL 1.3 and does not advertise ARB_shadow.
     * Mesa uses texture-shadow support as the gate for both GL 1.4 and 1.5,
     * so do not inherit softpipe's implementation before those versions have
