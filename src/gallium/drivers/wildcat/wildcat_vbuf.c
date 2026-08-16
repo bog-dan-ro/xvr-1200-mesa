@@ -1801,6 +1801,80 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
 }
 
 static bool
+wildcat_vbuf_texture_replace_shader(
+   const struct sp_fragment_shader_variant *fs)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0;
+   int coord_temp = -1;
+   bool coord_move;
+   bool match = true;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 1 || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != 1 || info->const_buffers_declared != 0 ||
+       info->immediate_count != 0 || info->uses_kill ||
+       (info->num_instructions != 2 && info->num_instructions != 3) ||
+       info->opcode_count[TGSI_OPCODE_TEX] +
+             info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+
+   coord_move = info->num_instructions == 3;
+   if (info->opcode_count[TGSI_OPCODE_MOV] != (unsigned)coord_move)
+      return false;
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      if (coord_move && instruction == 0) {
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.Index == 0;
+         coord_temp = inst->Dst[0].Register.Index;
+      } else if (instruction == (coord_move ? 1u : 0u)) {
+         match = (op->Opcode == TGSI_OPCODE_TEX ||
+                  op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File ==
+                    (coord_move ? TGSI_FILE_TEMPORARY : TGSI_FILE_INPUT) &&
+                 inst->Src[0].Register.Index ==
+                    (coord_move ? coord_temp : 0) &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == 0;
+      } else if (instruction == (coord_move ? 2u : 1u)) {
+         match = op->Opcode == TGSI_OPCODE_END &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+      } else {
+         match = false;
+      }
+      instruction++;
+   }
+   tgsi_parse_free(&parse);
+   return match && instruction == info->num_instructions;
+}
+
+static bool
 wildcat_vbuf_bitmap_mask_shader(
    const struct sp_fragment_shader_variant *fs)
 {
@@ -1942,6 +2016,26 @@ wildcat_vbuf_border_color(const struct pipe_sampler_view *view,
           (uint32_t)swizzled[2] << 16 | (uint32_t)swizzled[3] << 24;
 }
 
+static uint32_t
+wildcat_vbuf_texture_base_format(enum pipe_format format,
+                                 enum wildcat_tex_mode mode)
+{
+   /* The bitmap path expands its R8 mask to white RGB plus alpha coverage and
+    * therefore intentionally uses the RGBA MODULATE equation. */
+   if (mode == WILDCAT_TEX_MODE_BITMAP_MASK)
+      return WC3C_TEX_BASE_RGBA;
+   if (util_format_is_alpha(format))
+      return WC3C_TEX_BASE_ALPHA;
+   if (util_format_is_luminance_alpha(format))
+      return WC3C_TEX_BASE_LUMINANCE_ALPHA;
+   if (util_format_is_luminance(format))
+      return WC3C_TEX_BASE_LUMINANCE;
+   if (util_format_is_intensity(format))
+      return WC3C_TEX_BASE_INTENSITY;
+   return util_format_has_alpha(format) ? WC3C_TEX_BASE_RGBA :
+                                          WC3C_TEX_BASE_RGB;
+}
+
 /*
  * Publish sampler view zero as canonical RGBA8 hardware storage.
  *
@@ -1962,6 +2056,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    struct wildcat_tex_entry *entry;
    const struct util_format_unpack_description *unpack;
    uint32_t wrap_s, wrap_t, wrap_r, min_filter, mag_filter, border_color;
+   uint32_t env_mode, base_format;
    uint32_t target;
    uint8_t *rgba = NULL, *src;
    unsigned level, width, height, depth, logical_w, logical_h, logical_d;
@@ -1997,16 +2092,26 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    if (view && view->format == PIPE_FORMAT_R8_UNORM &&
        wildcat_vbuf_bitmap_mask_shader(sp->fs_variant))
       mode = WILDCAT_TEX_MODE_BITMAP_MASK;
+   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant) ?
+                 WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
+   /* A pure sample-to-output shader consumes the sampler view's already
+    * decoded and swizzled RGBA vector, so its hardware equivalent is RGBA
+    * REPLACE regardless of the resource's original legacy base format. */
+   base_format = env_mode == WC3C_TEXENV_REPLACE ? WC3C_TEX_BASE_RGBA :
+                 view ? wildcat_vbuf_texture_base_format(view->format, mode) :
+                        WC3C_TEX_BASE_RGBA;
 
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: sync_texture views=%u view=%p tex=%p enabled=%u "
-                "target=%u format=%u level=%u layer=%u mode=%u\n",
+                "target=%u format=%u level=%u layer=%u mode=%u env=%u "
+                "base=%u\n",
                 sp->num_sampler_views[MESA_SHADER_FRAGMENT], (void *)view,
                 (void *)(view ? view->texture : NULL),
                 wvr->cs.texture.enabled, view ? view->target : 0,
                 view ? view->format : 0,
                 view ? view->u.tex.first_level : 0,
-                view ? view->u.tex.first_layer : 0, mode);
+                view ? view->u.tex.first_layer : 0, mode, env_mode,
+                base_format);
 
    if (!view || !view->texture || !wvr->cs.texture_supported) {
       wildcat_cs_disable_texture(&wvr->cs);
@@ -2126,7 +2231,7 @@ unsupported:
       wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
-                              border_color);
+                              border_color, env_mode, base_format);
       wvr->tex_s_scale = entry->s_scale;
       wvr->tex_t_scale = entry->t_scale;
       wvr->tex_r_scale = entry->r_scale;
@@ -2249,7 +2354,7 @@ unsupported:
    wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
-                           border_color);
+                           border_color, env_mode, base_format);
    wvr->tex_s_scale = s_scale;
    wvr->tex_t_scale = t_scale;
    wvr->tex_r_scale = r_scale;

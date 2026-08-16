@@ -183,7 +183,8 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
                              uint32_t height, uint32_t depth,
                              uint32_t min_filter, uint32_t mag_filter,
                              uint32_t wrap_s, uint32_t wrap_t,
-                             uint32_t wrap_r, uint32_t border_color);
+                             uint32_t wrap_r, uint32_t border_color,
+                             uint32_t env_mode, uint32_t base_format);
 
 /* Turn texturing off for subsequent draws (keeps every allocation). */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);

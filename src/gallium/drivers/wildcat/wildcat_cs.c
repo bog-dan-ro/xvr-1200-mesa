@@ -271,7 +271,8 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
                         uint32_t height, uint32_t depth,
                         uint32_t min_filter, uint32_t mag_filter,
                         uint32_t wrap_s, uint32_t wrap_t, uint32_t wrap_r,
-                        uint32_t border_color)
+                        uint32_t border_color, uint32_t env_mode,
+                        uint32_t base_format)
 {
    cs->texture.address = addresses[0];
    memcpy(cs->texture.cube_address, &addresses[1],
@@ -287,14 +288,14 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
    cs->texture.wrap_t = wrap_t;
    cs->texture.wrap_r = wrap_r;
    cs->texture.border_color = border_color;
+   cs->texture.env_mode = env_mode;
+   cs->texture.base_format = base_format;
    /*
     * Gallium has no fixed-function texture environment: the GL state tracker
     * compiles glTexEnv into the fragment shader, so there is nothing to read
-    * back here.  GL_MODULATE is the GL default and the common case, and it is
-    * what the hardware-proved combine equation encodes.  A REPLACE-selecting
-    * shader will therefore render modulated until the shader is inspected.
+    * back here.  The caller recognizes the bounded MODULATE/REPLACE shader
+    * forms and supplies the exact vendor environment/base-format pair.
     */
-   cs->texture.env_mode = WC3C_TEXENV_MODULATE;
 }
 
 void
