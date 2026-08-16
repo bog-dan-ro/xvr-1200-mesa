@@ -454,8 +454,10 @@ wildcat_cs_set_primitive_raster(
 {
    if (raster)
       cs->primitive_raster = *raster;
-   else
+   else {
       cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
+      cs->primitive_raster.flatshade = 0;
+   }
 }
 
 int
@@ -472,8 +474,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (wc3c_emit_state_block_hw_primitive(
           &cs->stream, width, height,
           cs->transform_valid ? cs->transform : NULL, &cs->cull,
-          cs->primitive_raster.primitive == WC3C_PRIMITIVE_TRIANGLES ?
-             NULL : &cs->primitive_raster))
+          &cs->primitive_raster))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
@@ -488,7 +489,8 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       struct wc3c_fragment_state textured = *fragment;
 
       textured.texture = wildcat_cs_texture_vertex_bits(cs);
-      wc3c_emit_texture_state(&cs->stream, &cs->texture, &textured);
+      wc3c_emit_texture_state_raster(&cs->stream, &cs->texture, &textured,
+                                     &cs->primitive_raster);
       cs->texture.prev_enabled = cs->texture.enabled;
       cs->texture.prev_wrap = cs->texture.enabled ?
          wc3c_tex_repeat_mask(cs->texture.target, cs->texture.wrap_s,
@@ -504,8 +506,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->polygon_offset_supported &&
        (wc3c_polygon_offset_armed(&cs->poly_offset) ||
         cs->poly_offset.prev_armed)) {
-      wc3c_emit_polygon_offset_state(&cs->stream, &cs->poly_offset,
-                                     cs->texture.enabled);
+      wc3c_emit_polygon_offset_state_raster(
+         &cs->stream, &cs->poly_offset, cs->texture.enabled,
+         &cs->primitive_raster);
       cs->poly_offset.prev_armed =
          wc3c_polygon_offset_armed(&cs->poly_offset);
       if (cs->stream.failed)
