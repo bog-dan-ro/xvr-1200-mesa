@@ -71,9 +71,14 @@ wildcat_screen_from_pipe(struct pipe_screen *screen)
 /*
  * The scanout size, asking the kernel again while it is still unknown: a client
  * may create its screen before doing its own modeset, which is exactly what the
- * bring-up probe does.  A mode *change* after the first successful query is not
- * tracked yet; a stale value makes the kernel reject the stream, which fails
- * closed without touching the engine.
+ * bring-up probe does.
+ *
+ * A mode *change* after the first successful query is picked up by
+ * wildcat_screen_invalidate_scanout(), which the driver calls on every
+ * framebuffer bind.  Before that existed a stale value made the kernel reject
+ * every stream -- its 3D target follows the live CRTC, so a viewport packet
+ * built from the old size disagrees with target->window_extent.  Quake II hit
+ * this on every draw: it creates its screen, then modesets to 640x480.
  */
 static inline bool
 wildcat_screen_scanout(struct wildcat_screen *wildcat,
@@ -86,6 +91,18 @@ wildcat_screen_scanout(struct wildcat_screen *wildcat,
    *width = wildcat->scanout_width;
    *height = wildcat->scanout_height;
    return *width && *height;
+}
+
+/*
+ * Drop the cached size so the next wildcat_screen_scanout() asks the kernel
+ * again.  Cheap by construction: the re-query only happens if something then
+ * actually needs the size, and the caller is a framebuffer bind, not a draw.
+ */
+static inline void
+wildcat_screen_invalidate_scanout(struct wildcat_screen *wildcat)
+{
+   wildcat->scanout_width = 0;
+   wildcat->scanout_height = 0;
 }
 
 #endif

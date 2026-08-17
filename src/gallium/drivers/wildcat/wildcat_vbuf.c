@@ -4522,6 +4522,22 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       return;
    }
 
+   /*
+    * A bind is the one place a mode change reliably becomes visible, so this
+    * is where the cached scanout size is rechecked.  The kernel's 3D target
+    * follows the live CRTC; a viewport built from a stale size makes it reject
+    * every draw.
+    *
+    * Only when the incoming framebuffer disagrees with the cached size,
+    * because that is the only case that can be wrong: a fullscreen client's
+    * framebuffer tracks the mode, so equality means the cache still matches
+    * the CRTC and the re-query (drmModeGetResources plus a GetCrtc per CRTC)
+    * would be pure overhead on the common path.
+    */
+   if (fb && (fb->width != wvr->screen->scanout_width ||
+              fb->height != wvr->screen->scanout_height))
+      wildcat_screen_invalidate_scanout(wvr->screen);
+
    wvr->binding_framebuffer = true;
    wvr->fallback_set_framebuffer_state(pipe, fb);
    wvr->binding_framebuffer = false;
