@@ -292,6 +292,18 @@ struct wildcat_vbuf_render {
     * native backend only has the live scanout as a physical destination. */
    bool software_render;
 
+   /*
+    * True while softpipe is installing its tile caches from inside
+    * set_framebuffer_state.  sp_tile_cache_set_surface() maps EVERY bound
+    * surface PIPE_MAP_READ_WRITE | PIPE_MAP_UNSYNCHRONIZED and holds the
+    * mapping for the lifetime of the binding (sp_tile_cache.c:202, reached from
+    * sp_state_surface.c:63 and :73).  That mapping is softpipe's own
+    * bookkeeping, not a write by the client, so it must not transfer resource
+    * ownership to software -- doing so diverted every depth-testing draw in
+    * ioquake3 to the CPU and cost 19.1 -> 0.1 fps.
+    */
+   bool binding_framebuffer;
+
    void *(*fallback_texture_map)(struct pipe_context *pipe,
                                  struct pipe_resource *resource,
                                  unsigned level, unsigned usage,
@@ -313,6 +325,8 @@ struct wildcat_vbuf_render {
                              const struct pipe_draw_indirect_info *indirect,
                              const struct pipe_draw_start_count_bias *draws,
                              unsigned num_draws);
+   void (*fallback_set_framebuffer_state)(struct pipe_context *pipe,
+                                          const struct pipe_framebuffer_state *fb);
 
    /*
     * Hardware-T&L probe scratch.  Kept with the context rather than on the
@@ -366,6 +380,21 @@ static struct {
    unsigned drops_depth;
    unsigned drops_fragment;
    unsigned drops_scissor;
+   /*
+    * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
+    * softpipe for one of six reasons.  It is counted per reason because the
+    * two ownership reasons are STICKY -- once a resource is software-owned
+    * every later draw against it follows, so a single unnecessary divert can
+    * silently move a whole application onto the CPU.  Without these counters
+    * that failure is invisible: the renderer string still says "native draw
+    * submission" and only the frame rate shows it.
+    */
+   unsigned soft_logicop;
+   unsigned soft_stencil;
+   unsigned soft_shader_depth;
+   unsigned soft_samples_depth;
+   unsigned soft_owned_color;
+   unsigned soft_owned_depth;
    unsigned untextured_draws;
    /* No COLOR varying and the constant colour could not be identified. */
    unsigned flat_color_unknown;
@@ -490,6 +519,17 @@ static void wildcat_report_drops(void)
              wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize);
+   if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
+       wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
+       wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
+      mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
+                "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
+                "sw-owned-depth=%u\n",
+                wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
+                wildcat_drops.soft_shader_depth,
+                wildcat_drops.soft_samples_depth,
+                wildcat_drops.soft_owned_color,
+                wildcat_drops.soft_owned_depth);
 }
 
 static inline struct wildcat_vbuf_render *
@@ -3837,6 +3877,36 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
 
+         /* Attribute the divert.  The first one matters most: the two
+          * ownership reasons are consequences, so the reason that appears
+          * before them is the one that moved this client to the CPU. */
+         if (logicop)
+            wildcat_drops.soft_logicop++;
+         if (stencil)
+            wildcat_drops.soft_stencil++;
+         if (shader_writes_depth)
+            wildcat_drops.soft_shader_depth++;
+         if (samples_depth)
+            wildcat_drops.soft_samples_depth++;
+         if (software_color)
+            wildcat_drops.soft_owned_color++;
+         if (software_depth)
+            wildcat_drops.soft_owned_depth++;
+         if (wildcat_trace_enabled()) {
+            static bool announced = false;
+
+            if (!announced) {
+               announced = true;
+               mesa_logw("wildcat: first softpipe divert: logicop=%d "
+                         "stencil=%d shader-depth=%d depth-sampler=%d "
+                         "sw-owned-color=%d sw-owned-depth=%d "
+                         "(%u draws submitted natively before it)\n",
+                         logicop, stencil, shader_writes_depth, samples_depth,
+                         software_color, software_depth,
+                         wildcat_drops.draws_submitted);
+            }
+         }
+
          if (uses_depth && wvr->native_depth == fb->zsbuf.texture)
             wildcat_vbuf_sync_native_depth(pipe, wvr);
          else if (uses_depth)
@@ -4416,12 +4486,45 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    else if (ptr && fill)
       wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
                             *out_transfer, ptr);
-   if (ptr && requested_write) {
+   if (ptr && requested_write && !wvr->binding_framebuffer) {
       wildcat_vbuf_invalidate_native_color(wvr, resource);
       if (util_format_is_depth_or_stencil(resource->format))
          wildcat_vbuf_mark_software_depth(wvr, resource);
    }
    return ptr;
+}
+
+/*
+ * softpipe_set_framebuffer_state() re-maps every bound surface through
+ * sp_tile_cache_set_surface(), with PIPE_MAP_READ_WRITE.  Those maps arrive at
+ * wildcat_texture_map() indistinguishable from a client mapping the buffer to
+ * write it, so bracket the call and let the ownership rules ignore them.
+ */
+static void (*wildcat_fallback_set_framebuffer_state)(
+   struct pipe_context *pipe, const struct pipe_framebuffer_state *fb);
+
+static void
+wildcat_set_framebuffer_state(struct pipe_context *pipe,
+                              const struct pipe_framebuffer_state *fb)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   /*
+    * The call must always go through: dropping a framebuffer bind would leave
+    * softpipe rendering to the previous surfaces.  wildcat_vbuf_from_pipe()
+    * returns NULL whenever draw->render is not ours, so the saved hook is kept
+    * file-static as well.  That is safe precisely because it is softpipe's own
+    * set_framebuffer_state -- the same function pointer for every softpipe
+    * context -- so any context's copy is the right one to call.
+    */
+   if (!wvr) {
+      wildcat_fallback_set_framebuffer_state(pipe, fb);
+      return;
+   }
+
+   wvr->binding_framebuffer = true;
+   wvr->fallback_set_framebuffer_state(pipe, fb);
+   wvr->binding_framebuffer = false;
 }
 
 static void
@@ -4810,6 +4913,9 @@ wildcat_vbuf_install(struct pipe_context *context)
     */
    wvr->fallback_draw_vbo = context->draw_vbo;
    context->draw_vbo = wildcat_draw_vbo;
+   wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
+   wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
+   context->set_framebuffer_state = wildcat_set_framebuffer_state;
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
