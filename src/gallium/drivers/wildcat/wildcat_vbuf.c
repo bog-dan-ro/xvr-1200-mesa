@@ -277,6 +277,18 @@ struct wildcat_vbuf_render {
     * before reading or writing the packed depth/stencil resource. */
    bool shadow_depth_clear_pending;
    double shadow_depth_clear_value;
+   /*
+    * The same deferral for COLOUR.  softpipe_clear() only flags tiles; the
+    * cost lands in the next flush, which packs every flagged tile
+    * float->UNORM8 through util_format_x8r8g8b8_unorm_pack_rgba_float.
+    * Measured on 2026-08-17 at 89% of a clearing frame -- 39.2 ms for one
+    * fullscreen glClear at 1024x768, about 20 MPixel/s against the 417
+    * MPixel/s the hardware CLEAR does.  See
+    * findings/profile/q3_profile_2026-08-17.md.
+    */
+   bool shadow_color_clear_pending;
+   union pipe_color_union shadow_color_clear_value;
+   uint32_t shadow_color_clear_mask;
 
    /* softpipe's own rasterize stage, kept alive for off-screen blits and any
     * future per-draw fallback. */
@@ -612,6 +624,22 @@ wildcat_shadow_depth_enabled(void)
 
    if (cached < 0)
       cached = debug_get_bool_option("WILDCAT_SHADOW_DEPTH", false);
+   return cached != 0;
+}
+
+/*
+ * WILDCAT_SHADOW_COLOR=1 restores the unconditional software colour clear, so
+ * the old and new behaviour can be A/B'd on one build and there is an escape
+ * hatch if a path turns out to depend on the shadow carrying the clear colour
+ * without asking for it.
+ */
+static bool
+wildcat_shadow_color_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_SHADOW_COLOR", false);
    return cached != 0;
 }
 
@@ -2889,6 +2917,10 @@ struct wc_hwtl_attr {
    const uint8_t *base;
    unsigned stride;
    enum pipe_format format;
+   /* Set once per draw: every element of this array is 4-byte aligned, so the
+    * float formats can be read with plain loads instead of memcpy.  sparc64
+    * traps on an unaligned load, so this must be proved, not assumed. */
+   bool aligned;
    /* Highest vertex index whose whole element is inside the buffer.  A user
     * buffer has no declared size -- softpipe hands the draw module ~0 for one
     * too -- so it stays UINT_MAX and the caller is no less careful than the
@@ -3071,27 +3103,67 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
    return nin;
 }
 
-/* Read one attribute of one vertex as four floats.  Returns false for a format
- * this path does not decode; the caller then falls back rather than guess. */
-static bool
+/*
+ * Read one attribute of one vertex as four floats.  Returns false for a format
+ * this path does not decode; the caller then falls back rather than guess.
+ *
+ * `always_inline` is not decoration.  This is called three times per vertex --
+ * about 63000 times per ioquake3 frame -- and left out of line it showed up in
+ * the 2026-08-17 profile as 7.52% of the frame in `wc_hwtl_fetch.isra.0`,
+ * on top of 10.15% in the caller.  Inlined, the format switch and the
+ * alignment test below are loop-invariant and GCC hoists them out of the
+ * per-vertex loop entirely.
+ *
+ * The float cases used to be `memcpy`, because sparc64 traps on an unaligned
+ * load and a GL vertex array may be packed to any offset.  But SPARC GCC emits
+ * those small copies OUT OF LINE (the same trap the direct-pack work hit in
+ * 2026-08-09), so every vertex paid three calls into libc.  `a->aligned` is
+ * computed once per draw, so the common aligned array now takes plain loads
+ * and only a genuinely misaligned one pays memcpy.
+ */
+static ALWAYS_INLINE bool
 wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
 {
    const uint8_t *p = a->base + (size_t)index * a->stride;
 
-   out[0] = out[1] = out[2] = 0.0f;
-   out[3] = 1.0f;
    switch (a->format) {
    case PIPE_FORMAT_R32G32B32A32_FLOAT:
-      memcpy(out, p, 4 * sizeof(float));
+      if (a->aligned) {
+         const float *f = (const float *)p;
+
+         out[0] = f[0]; out[1] = f[1]; out[2] = f[2]; out[3] = f[3];
+      } else {
+         memcpy(out, p, 4 * sizeof(float));
+      }
       return true;
    case PIPE_FORMAT_R32G32B32_FLOAT:
-      memcpy(out, p, 3 * sizeof(float));
+      out[3] = 1.0f;
+      if (a->aligned) {
+         const float *f = (const float *)p;
+
+         out[0] = f[0]; out[1] = f[1]; out[2] = f[2];
+      } else {
+         memcpy(out, p, 3 * sizeof(float));
+      }
       return true;
    case PIPE_FORMAT_R32G32_FLOAT:
-      memcpy(out, p, 2 * sizeof(float));
+      out[2] = 0.0f;
+      out[3] = 1.0f;
+      if (a->aligned) {
+         const float *f = (const float *)p;
+
+         out[0] = f[0]; out[1] = f[1];
+      } else {
+         memcpy(out, p, 2 * sizeof(float));
+      }
       return true;
    case PIPE_FORMAT_R32_FLOAT:
-      memcpy(out, p, sizeof(float));
+      out[1] = out[2] = 0.0f;
+      out[3] = 1.0f;
+      if (a->aligned)
+         out[0] = *(const float *)p;
+      else
+         memcpy(out, p, sizeof(float));
       return true;
    case PIPE_FORMAT_R8G8B8A8_UNORM:
       out[0] = p[0] * (1.0f / 255.0f);
@@ -3109,8 +3181,11 @@ wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
       out[0] = p[0] * (1.0f / 255.0f);
       out[1] = p[1] * (1.0f / 255.0f);
       out[2] = p[2] * (1.0f / 255.0f);
+      out[3] = 1.0f;
       return true;
    default:
+      out[0] = out[1] = out[2] = 0.0f;
+      out[3] = 1.0f;
       return false;
    }
 }
@@ -3477,6 +3552,14 @@ probed:
          dst[i]->stride = e->src_stride;
          dst[i]->format = (enum pipe_format)e->src_format;
          dst[i]->max_index = UINT_MAX;
+         /*
+          * Every element sits at base + index*stride, so if BOTH are 4-byte
+          * aligned then every element is, and wc_hwtl_fetch() can use plain
+          * float loads.  Proving it once here is what keeps the per-vertex
+          * path free of memcpy on sparc64, where an unaligned load traps.
+          */
+         dst[i]->aligned =
+            ((uintptr_t)dst[i]->base & 3u) == 0 && (e->src_stride & 3u) == 0;
          if (!vb->is_user_buffer) {
             unsigned esize = wc_hwtl_format_size(dst[i]->format);
             unsigned span = vb->buffer_offset + e->src_offset + esize;
@@ -3790,6 +3873,27 @@ wildcat_vbuf_draw_samples_depth(const struct softpipe_context *sp)
    return false;
 }
 
+/*
+ * Run a colour clear that was deferred because the hardware was going to own
+ * the buffer.  Call this before ANY path that reads softpipe's colour shadow.
+ *
+ * Deliberately ownership-neutral, unlike the depth version: a plain map for
+ * reading must not transfer ownership to software, and the one caller that
+ * really is taking ownership (the softpipe divert) already marks it after the
+ * render.  Clearing the flag first keeps this idempotent.
+ */
+static void
+wildcat_vbuf_materialize_shadow_color(struct pipe_context *pipe,
+                                      struct wildcat_vbuf_render *wvr)
+{
+   if (!wvr->shadow_color_clear_pending)
+      return;
+
+   wvr->shadow_color_clear_pending = false;
+   wvr->fallback_clear(pipe, PIPE_CLEAR_COLOR0, wvr->shadow_color_clear_mask,
+                       0, NULL, &wvr->shadow_color_clear_value, 0.0, 0);
+}
+
 static void
 wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
                                       struct wildcat_vbuf_render *wvr)
@@ -3920,6 +4024,16 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * backend cannot consume a fragment shader depth export or a depth
           * sampler view.  Synchronize any hardware-owned color first, then
           * execute those cases against the authoritative softpipe resources. */
+         /*
+          * Softpipe is about to rasterise against its own colour resource, so
+          * a deferred clear has to land first -- the draw covers only part of
+          * the surface and everything outside it must still be the clear
+          * colour.  When the hardware owns the buffer the map below supplies
+          * real content instead, which supersedes the deferral.
+          */
+         if (color && wvr->native_color != color)
+            wildcat_vbuf_materialize_shadow_color(pipe, wvr);
+
          if (writes_color && color && wvr->native_color == color) {
             const struct pipe_surface *cbuf = &fb->cbufs[0];
             struct pipe_transfer *transfer = NULL;
@@ -3934,8 +4048,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             void *ptr = pipe->texture_map(pipe, color, cbuf->level,
                                           PIPE_MAP_READ, &box, &transfer);
 
-            if (ptr)
+            if (ptr) {
                pipe->texture_unmap(pipe, transfer);
+               /* The shadow now holds the hardware's pixels, which is
+                * strictly better than the clear colour it was owed. */
+               wvr->shadow_color_clear_pending = false;
+            }
          }
 
          wvr->software_render = true;
@@ -4126,6 +4244,9 @@ software_clear:
       if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH) &&
           !wildcat_shadow_depth_enabled())
          sw_buffers &= ~(unsigned)PIPE_CLEAR_DEPTH;
+      if (hw_clear_ok && (buffers & PIPE_CLEAR_COLOR0) &&
+          !wildcat_shadow_color_enabled())
+         sw_buffers &= ~(unsigned)PIPE_CLEAR_COLOR0;
       if (sw_buffers)
          wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
                              stencil_clear_mask, scissor_state, color, depth,
@@ -4135,6 +4256,13 @@ software_clear:
       } else if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH)) {
          wvr->shadow_depth_clear_pending = true;
          wvr->shadow_depth_clear_value = depth;
+      }
+      if (sw_buffers & PIPE_CLEAR_COLOR0) {
+         wvr->shadow_color_clear_pending = false;
+      } else if (hw_clear_ok && (buffers & PIPE_CLEAR_COLOR0)) {
+         wvr->shadow_color_clear_pending = true;
+         wvr->shadow_color_clear_value = *color;
+         wvr->shadow_color_clear_mask = color_clear_mask;
       }
       if (!hw_clear_ok) {
          if (sw_buffers & PIPE_CLEAR_COLOR0)
@@ -4177,11 +4305,16 @@ software_clear:
                                  color_mask, alpha_buffer);
 
       if (clear_buffers & DRM_WILDCAT_CLEAR_COLOR) {
-         if (!ret)
+         if (!ret) {
             wildcat_vbuf_mark_native_color(wvr);
-         else
+         } else {
+            /* The deferral above assumed this would succeed.  It did not, so
+             * software owns the buffer and the clear it skipped must happen
+             * now -- exactly the depth path's recovery below. */
+            wildcat_vbuf_materialize_shadow_color(pipe, wvr);
             wildcat_vbuf_mark_software_color(
                wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
+         }
       }
       if (clear_buffers & DRM_WILDCAT_CLEAR_DEPTH) {
          if (!ret) {
@@ -4479,6 +4612,22 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    if (fill)
       usage |= PIPE_MAP_WRITE;
 
+   /*
+    * A read that will NOT be filled from the hardware returns softpipe's own
+    * pixels, so a deferred clear must be materialised first.  When `fill` is
+    * true the hardware content overwrites the shadow anyway, so the deferral
+    * is simply dropped -- the same trade the depth readback makes.
+    */
+   if ((usage & PIPE_MAP_READ) && !wvr->software_render &&
+       wvr->shadow_color_clear_pending &&
+       wvr->softpipe->framebuffer.nr_cbufs &&
+       resource == wvr->softpipe->framebuffer.cbufs[0].texture) {
+      if (fill)
+         wvr->shadow_color_clear_pending = false;
+      else
+         wildcat_vbuf_materialize_shadow_color(pipe, wvr);
+   }
+
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
                                    out_transfer);
    if (ptr && fill_depth)
@@ -4537,6 +4686,28 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    if (fb && (fb->width != wvr->screen->scanout_width ||
               fb->height != wvr->screen->scanout_height))
       wildcat_screen_invalidate_scanout(wvr->screen);
+
+   /*
+    * A deferred colour clear belongs to the surface that was bound when it was
+    * deferred.  fallback_clear() always targets the CURRENT framebuffer, so
+    * carrying the deferral across a rebind would paint the clear colour onto
+    * the wrong resource.  Materialise it against the outgoing framebuffer if
+    * the colour attachment is actually changing, and only then rebind.
+    */
+   if (wvr->shadow_color_clear_pending) {
+      struct pipe_resource *cur =
+         wvr->softpipe->framebuffer.nr_cbufs ?
+         wvr->softpipe->framebuffer.cbufs[0].texture : NULL;
+      struct pipe_resource *next =
+         fb && fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+
+      if (cur != next) {
+         if (cur && wvr->native_color != cur)
+            wildcat_vbuf_materialize_shadow_color(pipe, wvr);
+         else
+            wvr->shadow_color_clear_pending = false;
+      }
+   }
 
    wvr->binding_framebuffer = true;
    wvr->fallback_set_framebuffer_state(pipe, fb);
