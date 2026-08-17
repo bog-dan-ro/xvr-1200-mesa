@@ -134,6 +134,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
+   cs->depth_readback_supported = cs->readback_supported &&
+      info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
@@ -330,7 +332,8 @@ wildcat_cs_texture_vertex_bits(const struct wildcat_cs *cs)
 }
 
 int
-wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
+                    uint32_t x, uint32_t y,
                     uint32_t width, uint32_t height, void *dst,
                     uint32_t stride)
 {
@@ -340,6 +343,7 @@ wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
       return -1;
    memset(&req, 0, sizeof(req));
    req.size = sizeof(req);
+   req.flags = flags;
    req.x = x;
    req.y = y;
    req.width = width;

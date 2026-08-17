@@ -69,6 +69,7 @@ struct wildcat_cs {
    float transform[16];
    struct wc3c_cull_state cull;
    bool readback_supported;
+   bool depth_readback_supported;
    bool scissor_supported;
    /* Largest TEX_UPLOAD texel payload the kernel will take, from
     * drm_wildcat_get_info.  Not a constant: it is the size of the kernel's
@@ -210,11 +211,13 @@ void wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                          bool front_ccw);
 
 /*
- * Copy a rectangle of the render target into `dst` as canonical XRGB8888,
- * `stride` bytes per row, rows top-first.  Returns 0 on success.  The caller
- * must have drained its own rendering first (wildcat_cs_finish).
+ * Copy a rectangle of the render target into `dst`, `stride` bytes per row,
+ * rows top-first.  Flag zero returns canonical XRGB8888; DEPTH returns native
+ * raw depth words.  Returns 0 on success.  The caller must have drained its
+ * own rendering first (wildcat_cs_finish).
  */
-int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
+                        uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, void *dst,
                         uint32_t stride);
 
