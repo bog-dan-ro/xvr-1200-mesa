@@ -260,6 +260,11 @@ struct wildcat_vbuf_render {
     */
    struct pipe_resource *native_color;
 
+   /* A true softpipe draw can make the backing store newer than the physical
+    * target.  Keep that ownership explicit so later draws stay in softpipe
+    * until a successful native clear re-establishes hardware ownership. */
+   struct pipe_resource *software_color;
+
    /* softpipe's own rasterize stage, kept alive for off-screen blits and any
     * future per-draw fallback. */
    struct draw_stage *fallback_stage;
@@ -269,10 +274,10 @@ struct wildcat_vbuf_render {
     * exactly what the draw did. */
    bool last_flip_y;
 
-   /* pipe->blit may use the draw module to render into an off-screen texture.
-    * That draw must stay on softpipe: the native backend only has the live
-    * scanout as a physical destination. */
-   bool software_blit;
+   /* pipe->blit and per-draw conformance fallbacks may use the draw module to
+    * render into software resources.  Those draws must stay on softpipe: the
+    * native backend only has the live scanout as a physical destination. */
+   bool software_render;
 
    void *(*fallback_texture_map)(struct pipe_context *pipe,
                                  struct pipe_resource *resource,
@@ -483,16 +488,16 @@ wildcat_vbuf_render(struct vbuf_render *vbr)
 static void wildcat_vbuf_destroy(struct vbuf_render *vbr);
 static void wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr);
 
-/* draw->render temporarily points back at softpipe during an off-screen blit.
+/* draw->render temporarily points back at softpipe during a software render.
  * Keep the owning Wildcat context reachable by the nested pipe hooks on that
  * same thread until the native draw backend is restored. */
-static thread_local struct wildcat_vbuf_render *wildcat_software_blit_wvr;
+static thread_local struct wildcat_vbuf_render *wildcat_software_render_wvr;
 
 /*
  * Recover the backend from a pipe_context.  The draw module owns it — it is
  * draw->render, which is what draw_set_render() installed — so no separate
  * per-context bookkeeping is normally needed.  The destroy hook identifies it
- * as ours rather than softpipe's.  The synchronous software-blit exception is
+ * as ours rather than softpipe's.  The synchronous software-render exception is
  * carried in thread-local storage because draw->render is deliberately swapped
  * to softpipe's backend for that interval.
  */
@@ -503,9 +508,9 @@ wildcat_vbuf_from_pipe(struct pipe_context *pipe)
    struct vbuf_render *render = draw ? draw->render : NULL;
 
    if (!render || render->destroy != wildcat_vbuf_destroy) {
-      if (wildcat_software_blit_wvr &&
-          &wildcat_software_blit_wvr->softpipe->pipe == pipe)
-         return wildcat_software_blit_wvr;
+      if (wildcat_software_render_wvr &&
+          &wildcat_software_render_wvr->softpipe->pipe == pipe)
+         return wildcat_software_render_wvr;
       return NULL;
    }
    return wildcat_vbuf_render(render);
@@ -954,8 +959,22 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
 
-   if (fb->nr_cbufs && fb->cbufs[0].texture)
+   if (fb->nr_cbufs && fb->cbufs[0].texture) {
       pipe_resource_reference(&wvr->native_color, fb->cbufs[0].texture);
+      if (wvr->software_color == fb->cbufs[0].texture)
+         pipe_resource_reference(&wvr->software_color, NULL);
+   }
+}
+
+static void
+wildcat_vbuf_mark_software_color(struct wildcat_vbuf_render *wvr,
+                                 struct pipe_resource *resource)
+{
+   if (!resource)
+      return;
+   pipe_resource_reference(&wvr->software_color, resource);
+   if (wvr->native_color == resource)
+      pipe_resource_reference(&wvr->native_color, NULL);
 }
 
 static void
@@ -3646,10 +3665,65 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
-   if (wvr && wvr->software_blit) {
+   if (wvr && wvr->software_render) {
       wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                              num_draws);
       return;
+   }
+
+   if (wvr) {
+      struct softpipe_context *sp = wvr->softpipe;
+      const struct pipe_framebuffer_state *fb = &sp->framebuffer;
+      const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
+      bool stencil = dsa && dsa->stencil[0].enabled;
+      bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
+                            wvr->software_color == fb->cbufs[0].texture;
+
+      if (stencil || software_color) {
+         struct pipe_resource *color =
+            fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+         bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
+
+         /* A mapped DrawPixels stencil image exists only in softpipe's zs
+          * resource; there is no proved upload from that backing store to the
+          * hardware stencil allocation.  Synchronize any hardware-owned color
+          * first, then execute the stencil test against the authoritative zs
+          * bytes in softpipe. */
+         if (writes_color && color && wvr->native_color == color) {
+            const struct pipe_surface *cbuf = &fb->cbufs[0];
+            struct pipe_transfer *transfer = NULL;
+            struct pipe_box box = {
+               .x = 0,
+               .y = 0,
+               .z = cbuf->first_layer,
+               .width = fb->width,
+               .height = fb->height,
+               .depth = 1,
+            };
+            void *ptr = pipe->texture_map(pipe, color, cbuf->level,
+                                          PIPE_MAP_READ, &box, &transfer);
+
+            if (ptr)
+               pipe->texture_unmap(pipe, transfer);
+         }
+
+         wvr->software_render = true;
+         wildcat_software_render_wvr = wvr;
+         draw_set_rasterize_stage(sp->draw, wvr->fallback_stage);
+         draw_set_render(sp->draw, sp->vbuf_backend);
+         wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                                num_draws);
+         draw_set_rasterize_stage(sp->draw, wvr->native_stage);
+         draw_set_render(sp->draw, &wvr->base);
+         wildcat_software_render_wvr = NULL;
+         wvr->software_render = false;
+
+         if (writes_color && color) {
+            wildcat_vbuf_tex_invalidate_resource(wvr, color);
+            wildcat_vbuf_mark_software_color(wvr, color);
+         }
+         return;
+      }
    }
 
    if (wvr && wildcat_hwtl_enabled() && num_draws == 1 && !indirect &&
@@ -3824,7 +3898,7 @@ software_clear:
                              stencil);
       if (!hw_clear_ok) {
          if (sw_buffers & PIPE_CLEAR_COLOR0)
-            wildcat_vbuf_invalidate_native_color(
+            wildcat_vbuf_mark_software_color(
                wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
          return;
       }
@@ -3855,10 +3929,18 @@ software_clear:
       mesa_logw("wildcat: clear %ux%u buffers %#x color %08x mask %08x "
                 "depth %08x alpha %u\n", target_width, target_height,
                 clear_buffers, argb, color_mask, depth_unorm, alpha_buffer);
-   if (!wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm,
-                         color_mask, alpha_buffer) &&
-       (clear_buffers & DRM_WILDCAT_CLEAR_COLOR))
-      wildcat_vbuf_mark_native_color(wvr);
+   {
+      int ret = wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm,
+                                 color_mask, alpha_buffer);
+
+      if (clear_buffers & DRM_WILDCAT_CLEAR_COLOR) {
+         if (!ret)
+            wildcat_vbuf_mark_native_color(wvr);
+         else
+            wildcat_vbuf_mark_software_color(
+               wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
+      }
+   }
 }
 
 /*
@@ -4057,7 +4139,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    requested_write = usage & PIPE_MAP_WRITE;
-   fill = !wvr->software_blit && (usage & PIPE_MAP_READ) &&
+   fill = !wvr->software_render && (usage & PIPE_MAP_READ) &&
           wildcat_readback_plan(wvr, resource, level, box, &map, off,
                                 &fmt_has_alpha);
    if (fill)
@@ -4147,15 +4229,15 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* The saved pipe hook alone is insufficient: softpipe's blitter eventually
     * calls pipe->draw_vbo, and the draw module also retains the rasterize stage
     * installed by this backend.  Switch both pieces for the duration. */
-   wvr->software_blit = true;
-   wildcat_software_blit_wvr = wvr;
+   wvr->software_render = true;
+   wildcat_software_render_wvr = wvr;
    draw_set_rasterize_stage(wvr->softpipe->draw, wvr->fallback_stage);
    draw_set_render(wvr->softpipe->draw, wvr->softpipe->vbuf_backend);
    wvr->fallback_blit(pipe, info);
    draw_set_rasterize_stage(wvr->softpipe->draw, wvr->native_stage);
    draw_set_render(wvr->softpipe->draw, &wvr->base);
-   wildcat_software_blit_wvr = NULL;
-   wvr->software_blit = false;
+   wildcat_software_render_wvr = NULL;
+   wvr->software_render = false;
 
    /* Render-to-texture writes do not increment softpipe_resource::timestamp.
     * Drop any resident hardware view explicitly so its next use maps the
@@ -4234,6 +4316,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
    pipe_resource_reference(&wvr->native_color, NULL);
+   pipe_resource_reference(&wvr->software_color, NULL);
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
