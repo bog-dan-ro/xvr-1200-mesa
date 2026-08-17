@@ -78,6 +78,7 @@
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/os_time.h"
+#include "util/u_endian.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_prim.h"
@@ -440,6 +441,14 @@ static struct {
    unsigned swap_count;
    int64_t swap_submit_ns;
    int64_t swap_wait_ns;
+   /* Cross-call batching, likewise copied out of the cs at report time. */
+   unsigned submit_count;
+   unsigned batch_full_entries;
+   unsigned batch_full_words;
+   unsigned batch_boundary;
+   unsigned batch_draws_max;
+   unsigned bo_stalls;
+   unsigned bo_words;
 } wildcat_drops;
 
 static void wildcat_report_drops(void)
@@ -523,6 +532,25 @@ static void wildcat_report_drops(void)
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) ?
              100.0 * wildcat_drops.hwtl_probe_hits /
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) : 0.0);
+   if (wildcat_drops.submit_count)
+      mesa_logw("wildcat: %u DRAW submissions for %u draws = %.1f draws each "
+                "(largest %u); batch cut by entries=%u words=%u boundary=%u; "
+                "%.2f submissions/frame\n",
+                wildcat_drops.submit_count, wildcat_drops.hwtl_draws,
+                (double)wildcat_drops.hwtl_draws / wildcat_drops.submit_count,
+                wildcat_drops.batch_draws_max,
+                wildcat_drops.batch_full_entries,
+                wildcat_drops.batch_full_words,
+                wildcat_drops.batch_boundary,
+                wildcat_drops.frames ?
+                (double)wildcat_drops.submit_count / wildcat_drops.frames : 0.0);
+   if (wildcat_drops.submit_count)
+      mesa_logw("wildcat: command arena %u KiB: %u of %u submissions stalled "
+                "waiting for the engine to release the bytes they reuse "
+                "(%.1f%%)\n",
+                wildcat_drops.bo_words / 256u, wildcat_drops.bo_stalls,
+                wildcat_drops.submit_count,
+                100.0 * wildcat_drops.bo_stalls / wildcat_drops.submit_count);
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
              "format=%u OVERSIZE=%u\n",
@@ -1157,19 +1185,51 @@ wildcat_vbuf_wrap_mirrored(unsigned pipe_wrap)
           pipe_wrap == PIPE_TEX_WRAP_MIRROR_CLAMP_TO_BORDER;
 }
 
-/* Store/load a float's representation in the host-order uint32_t stream
- * without violating C's effective-type aliasing rules.  fui/uif are Mesa's
- * established union-based bitcasts and compile to ordinary word accesses. */
+/*
+ * Store/load a float's representation in a primitive payload, in the command
+ * stream's LITTLE-ENDIAN byte order, without violating C's effective-type
+ * aliasing rules.  fui/uif are Mesa's established union-based bitcasts.
+ *
+ * Little-endian here, not host order, because the payload is the only part of
+ * the stream that is large: ~2250 of a Quake III submission's ~2340 words.
+ * Packing it host-order means wildcat_cs_submit has to walk every one of those
+ * words again to byte-swap it into the command buffer -- 7.8% of the frame,
+ * measured, for a second pass over data that was just written.  Packing it
+ * already-swapped makes that pass a memcpy of a contiguous span instead
+ * (see wildcat_cs_submit), and costs nothing here: on sparc64 the swap is the
+ * store instruction's own ASI, not an extra operation.
+ *
+ * The payload survives the emitter untouched -- wc3c_emit_primitive_iva moves
+ * it with memcpy, and skips even that when the caller packed in place -- so no
+ * float ever loads from these bytes and a byte pattern that is not a valid
+ * float cannot be quieted into a different one.
+ */
 static inline void
 wildcat_pack_float(uint32_t *dst, float value)
 {
+#if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
+   __asm__ volatile("stwa %0, [%1] 0x88" : : "r"(fui(value)), "r"(dst)
+                    : "memory");
+#elif UTIL_ARCH_BIG_ENDIAN
+   *dst = util_bswap32(fui(value));
+#else
    *dst = fui(value);
+#endif
 }
 
 static inline float
 wildcat_packed_float(const uint32_t *src)
 {
+#if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
+   uint32_t v;
+
+   __asm__ volatile("lduwa [%1] 0x88, %0" : "=r"(v) : "r"(src));
+   return uif(v);
+#elif UTIL_ARCH_BIG_ENDIAN
+   return uif(util_bswap32(*src));
+#else
    return uif(*src);
+#endif
 }
 
 static unsigned
@@ -3816,15 +3876,24 @@ probed:
       emitted += chunk;
    }
 
-   {
-      int64_t t0 = os_time_get_nano();
-      int ret;
-
-      ret = wildcat_cs_submit(&wvr->cs);
-      wildcat_drops.draw_ns += os_time_get_nano() - t0;
-      if (!ret)
-         wildcat_vbuf_mark_native_outputs(wvr);
-   }
+   /*
+    * Cross-call batching: leave the stream open so the next GL draw appends
+    * its own state block and primitives to this submission.  wildcat_cs cuts
+    * the batch when a budget is reached and flushes it at every boundary that
+    * has to observe the result, so nothing above this layer can see the delay.
+    *
+    * The outputs are marked here rather than after a successful submit, which
+    * is what the unbatched path does: the framebuffer, blend and depth state
+    * this reads belong to THIS draw, and by the time the batch is submitted
+    * they may already describe a later one.  The cost is that a submission
+    * that ultimately fails leaves the ownership flags claiming pixels that
+    * were never written -- a failed DRAW is counted, and it means the frame
+    * is wrong in any case.
+    */
+   if (wvr->cs.batching)
+      wildcat_vbuf_mark_native_outputs(wvr);
+   else if (!wildcat_cs_submit(&wvr->cs))
+      wildcat_vbuf_mark_native_outputs(wvr);
    wildcat_drops.hwtl_draws++;
    return true;
 
@@ -4010,6 +4079,15 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                          wildcat_drops.draws_submitted);
             }
          }
+
+         /*
+          * Software rasterisation is about to read and write the same
+          * surfaces the batch is queued to draw into, and every readback
+          * below reads the hardware's pixels.  Both need the batch out first;
+          * the readbacks would flush it themselves, but only on the paths
+          * that actually take one.
+          */
+         (void)wildcat_cs_flush(&wvr->cs);
 
          if (uses_depth && wvr->native_depth == fb->zsbuf.texture)
             wildcat_vbuf_sync_native_depth(pipe, wvr);
@@ -4672,6 +4750,13 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    /*
+    * Every batched draw was built for the framebuffer that is bound NOW -- its
+    * viewport, its scissor and its target extent.  Get it to the engine before
+    * the target moves out from under it.
+    */
+   (void)wildcat_cs_flush(&wvr->cs);
+
+   /*
     * A bind is the one place a mode change reliably becomes visible, so this
     * is where the cached scanout size is rechecked.  The kernel's 3D target
     * follows the live CRTC; a viewport built from a stale size makes it reject
@@ -4855,6 +4940,10 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (!wvr)
       return;
 
+   /* Both arms below read or write surfaces a batched draw may still be
+    * queued against, so drain it before either of them runs. */
+   (void)wildcat_cs_flush(&wvr->cs);
+
    fb = &wvr->softpipe->framebuffer;
    for (unsigned i = 0; i < fb->nr_cbufs; i++)
       if (fb->cbufs[i].texture == info->dst.resource) {
@@ -4949,6 +5038,16 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          wildcat_drops.swap_count = wvr->cs.swap_count;
          wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
          wildcat_drops.swap_wait_ns = wvr->cs.swap_wait_ns;
+         /* Batching moves the DRAW submission away from the draw that caused
+          * it, so the cs owns that clock and these counters too. */
+         wildcat_drops.draw_ns = wvr->cs.submit_ns;
+         wildcat_drops.submit_count = wvr->cs.submit_count;
+         wildcat_drops.batch_full_entries = wvr->cs.batch_full_entries;
+         wildcat_drops.batch_full_words = wvr->cs.batch_full_words;
+         wildcat_drops.batch_boundary = wvr->cs.batch_boundary;
+         wildcat_drops.batch_draws_max = wvr->cs.batch_draws_max;
+         wildcat_drops.bo_stalls = wvr->cs.bo_stalls;
+         wildcat_drops.bo_words = wvr->cs.bo_words;
       }
       /*
        * Ask for double buffering here, and only here.
