@@ -265,6 +265,12 @@ struct wildcat_vbuf_render {
     * until a successful native clear re-establishes hardware ownership. */
    struct pipe_resource *software_color;
 
+   /* A native depth clear may deliberately skip the expensive softpipe fill.
+    * Preserve its value so the first software draw can materialize the shadow
+    * before reading or writing the packed depth/stencil resource. */
+   bool shadow_depth_clear_pending;
+   double shadow_depth_clear_value;
+
    /* softpipe's own rasterize stage, kept alive for off-screen blits and any
     * future per-draw fallback. */
    struct draw_stage *fallback_stage;
@@ -3676,19 +3682,37 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       const struct pipe_framebuffer_state *fb = &sp->framebuffer;
       const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
       bool stencil = dsa && dsa->stencil[0].enabled;
+      bool writes_depth;
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
 
-      if (stencil || software_color) {
+      /* The shader variant owns the authoritative writes_z bit.  Validate it
+       * before deciding whether st/mesa's depth DrawPixels quad can stay on
+       * the fixed-function native path. */
+      if (sp->dirty)
+         softpipe_update_derived(sp, u_reduced_prim(info->mode));
+      writes_depth = sp->fs_variant && sp->fs_variant->info.writes_z;
+
+      if (stencil || writes_depth || software_color) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
 
+         if (wvr->shadow_depth_clear_pending) {
+            const union pipe_color_union unused_color = {0};
+
+            wvr->fallback_clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL,
+                                &unused_color,
+                                wvr->shadow_depth_clear_value, 0);
+            wvr->shadow_depth_clear_pending = false;
+         }
+
          /* A mapped DrawPixels stencil image exists only in softpipe's zs
           * resource; there is no proved upload from that backing store to the
-          * hardware stencil allocation.  Synchronize any hardware-owned color
-          * first, then execute the stencil test against the authoritative zs
-          * bytes in softpipe. */
+          * hardware stencil allocation.  Likewise, the fixed-function native
+          * backend cannot consume a fragment shader depth export.  Synchronize
+          * any hardware-owned color first, then execute those cases against
+          * the authoritative softpipe resources. */
          if (writes_color && color && wvr->native_color == color) {
             const struct pipe_surface *cbuf = &fb->cbufs[0];
             struct pipe_transfer *transfer = NULL;
@@ -3896,6 +3920,12 @@ software_clear:
          wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
                              stencil_clear_mask, scissor_state, color, depth,
                              stencil);
+      if (sw_buffers & PIPE_CLEAR_DEPTH) {
+         wvr->shadow_depth_clear_pending = false;
+      } else if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH)) {
+         wvr->shadow_depth_clear_pending = true;
+         wvr->shadow_depth_clear_value = depth;
+      }
       if (!hw_clear_ok) {
          if (sw_buffers & PIPE_CLEAR_COLOR0)
             wildcat_vbuf_mark_software_color(
