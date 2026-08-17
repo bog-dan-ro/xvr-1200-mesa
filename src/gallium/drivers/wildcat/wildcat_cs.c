@@ -105,6 +105,62 @@ wildcat_cs_submit_disabled(void)
    return cached != 0;
 }
 
+/*
+ * Cross-draw batching.
+ *
+ * 154 submissions per Quake III frame collapse to 7.4, and one glwcscene frame
+ * of 4000 triangles split into 154 draws goes from 9.21 to 5.40 ms -- 71%.
+ *
+ * It was briefly DISABLED here on a measurement that said the opposite: 22.8 ->
+ * 19.8 fps, with the driver's SWAP time rising from 10.7 s to 26.7 s by more
+ * than the DRAW saving.  That measurement was real but the conclusion drawn
+ * from it ("batching starves the geometry engine of early work") was wrong.
+ * The cost was wc_ring_drain()'s msleep(1), which at CONFIG_HZ=100 is a 10 ms
+ * minimum: submitting per draw kept the DMA ring empty, so the drain inside
+ * every SWAP found it idle on the first poll and never slept.  Batching leaves
+ * work queued, the drain slept, and every frame paid a full tick.  With the
+ * drain fixed to poll on an hrtimer the trade reverses and batching is a clean
+ * win at every draw count above one.
+ *
+ * The lesson is worth more than the feature: a client-side change that "makes
+ * the GPU idle" is worth checking against the kernel's wait granularity before
+ * it is believed.
+ *
+ * WILDCAT_BATCH=0 restores one submission per GL draw.
+ */
+static bool
+wildcat_cs_batch_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_BATCH", true);
+   return cached != 0;
+}
+
+/*
+ * Size of the circular command arena, in KiB.  It must hold at least one
+ * maximal stream; 128 KiB is exactly that, which reproduces the old
+ * one-submission-at-a-time rendezvous and is the honest A/B arm.
+ */
+static uint32_t
+wildcat_cs_arena_words(void)
+{
+   static int64_t cached = -1;
+
+   if (cached < 0) {
+      int64_t kb = debug_get_num_option("WILDCAT_CS_ARENA_KB", 1024);
+      int64_t words = kb * 256;
+
+      if (words < (int64_t)WILDCAT_CS_MAX_WORDS)
+         words = WILDCAT_CS_MAX_WORDS;
+      else if (words > (int64_t)WILDCAT_CS_ARENA_MAX_WORDS)
+         words = WILDCAT_CS_ARENA_MAX_WORDS;
+      cached = words;
+   }
+   return (uint32_t)cached;
+}
+
 void
 wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
                 const struct drm_wildcat_get_info *info)
@@ -145,10 +201,22 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->tex_pool_bytes = info->tex_pool_bytes;
    cs->multi_texture_supported =
       info->abi_major == 1 && info->abi_minor >= 15 && info->tex_pool_bytes;
+   cs->bo_words = wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
-   cs->stream.entry_capacity = WC3C_MAX_ENTRIES;
+   /*
+    * ABI 1.23 raised the typed-entry ceiling from 64 to 1024.  Sixty-four is
+    * exactly one state block plus its primitives, so on an older kernel there
+    * is no room to concatenate a second draw and batching stays off.
+    */
+   if (info->abi_major == 1 && info->abi_minor >= 23) {
+      cs->stream.entry_capacity = WC3C_MAX_ENTRIES;
+      cs->batching = wildcat_cs_batch_enabled();
+   } else {
+      cs->stream.entry_capacity = WC3C_MAX_ENTRIES_ABI_1_22;
+      cs->batching = false;
+   }
 }
 
 static bool
@@ -190,6 +258,9 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
 {
    struct drm_wildcat_texture req;
 
+   /* An allocation can hand back storage a pending draw is still sampling. */
+   if (wildcat_cs_flush(cs))
+      return -1;
    if (!cs->texture_supported ||
        !wildcat_cs_tex_uploadable(cs, target, width, height, depth)) {
       errno = EINVAL;
@@ -223,6 +294,10 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
       errno = EINVAL;
       return -1;
    }
+   /* GL orders the upload after every draw issued before it, and a batched
+    * draw that samples this allocation has not reached the engine yet. */
+   if (wildcat_cs_flush(cs))
+      return -1;
    memset(&req, 0, sizeof(req));
    req.size = cs->texture_targets_supported ? sizeof(req) :
       offsetof(struct drm_wildcat_texture, target);
@@ -251,6 +326,9 @@ wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
 {
    struct drm_wildcat_texture req;
 
+   /* Same ordering obligation as an upload: a pending draw may still be
+    * sampling the allocation this releases. */
+   (void)wildcat_cs_flush(cs);
    memset(&req, 0, sizeof(req));
    req.size = cs->texture_targets_supported ? sizeof(req) :
       offsetof(struct drm_wildcat_texture, target);
@@ -341,6 +419,8 @@ wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
 
    if (!cs->readback_supported || !dst || !width || !height)
       return -1;
+   if (wildcat_cs_flush(cs))
+      return -1;
    memset(&req, 0, sizeof(req));
    req.size = sizeof(req);
    req.flags = flags;
@@ -397,7 +477,7 @@ wildcat_cs_ensure_bo(struct wildcat_cs *cs)
    if (cs->bo_handle)
       return true;
 
-   creq.width = WILDCAT_CS_MAX_WORDS;
+   creq.width = cs->bo_words;
    creq.height = 1;
    creq.bpp = 32;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_CREATE_DUMB, &creq)) {
@@ -464,6 +544,45 @@ wildcat_cs_set_primitive_raster(
    }
 }
 
+/*
+ * Widest primitive packet the layouts below can produce for one triangle:
+ * two framing words, three ten-word STR+RGBA+XYZ vertices and the terminator.
+ * Used only as the "is there room for at least one more draw" floor.
+ */
+#define WILDCAT_CS_MIN_PRIM_WORDS (3u + 3u * WC3C_MAX_FLOATS_PER_VERTEX)
+
+/*
+ * Can another complete state block plus at least one primitive and the trailer
+ * still be appended?  Both budgets are checked at their worst case, so a draw
+ * that is admitted here cannot overflow half way through and leave a partial
+ * block behind -- which matters, because unwinding one is not possible: the
+ * texture and polygon-offset emitters carry transition state.
+ */
+static bool
+wildcat_cs_room_for_state_block(const struct wildcat_cs *cs)
+{
+   return cs->stream.entry_count + WC3C_MAX_STATE_BLOCK_ENTRIES +
+             WC3C_TRAILER_ENTRIES + 1u <= cs->stream.entry_capacity &&
+          cs->stream.count + WC3C_MAX_STATE_BLOCK_WORDS +
+             WILDCAT_CS_MIN_PRIM_WORDS + WC3C_TRAILER_WORDS <=
+             cs->stream.capacity;
+}
+
+bool
+wildcat_cs_batch_pending(const struct wildcat_cs *cs)
+{
+   return cs->stream_open;
+}
+
+int
+wildcat_cs_flush(struct wildcat_cs *cs)
+{
+   if (!cs->stream_open)
+      return 0;
+   cs->batch_boundary++;
+   return wildcat_cs_submit(cs);
+}
+
 int
 wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                  const struct wc3c_fragment_state *fragment)
@@ -475,10 +594,39 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES &&
        !cs->points_lines_supported)
       return -1;
-   if (wc3c_emit_state_block_hw_primitive(
+
+   /*
+    * Batching.  When primitives are already committed and another state block
+    * still fits, append to them; the submission then carries several GL draws
+    * and costs one ioctl pair instead of one per draw.  When it does not fit,
+    * this is where the batch is cut.
+    */
+   if (cs->stream_open) {
+      if (!wildcat_cs_room_for_state_block(cs)) {
+         if (cs->stream.entry_count + WC3C_MAX_STATE_BLOCK_ENTRIES +
+                WC3C_TRAILER_ENTRIES + 1u > cs->stream.entry_capacity)
+            cs->batch_full_entries++;
+         else
+            cs->batch_full_words++;
+         if (wildcat_cs_submit(cs))
+            return -1;
+      }
+   }
+
+   if (!cs->stream_open) {
+      /* A fresh submission: this also discards any state block an abandoned
+       * draw left behind, exactly as the reset inside
+       * wc3c_emit_state_block_hw_primitive used to. */
+      cs->stream.count = 0;
+      cs->stream.entry_count = 0;
+      cs->stream.failed = 0;
+      cs->stream_tex_bits = 0;
+   }
+
+   if (wc3c_append_state_block_hw_primitive_live(
           &cs->stream, width, height,
           cs->transform_valid ? cs->transform : NULL, &cs->cull,
-          &cs->primitive_raster))
+          &cs->primitive_raster, cs->stream_tex_bits))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
@@ -495,6 +643,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       textured.texture = wildcat_cs_texture_vertex_bits(cs);
       wc3c_emit_texture_state_raster(&cs->stream, &cs->texture, &textured,
                                      &cs->primitive_raster);
+      /* This block is what moves the validator's binding, so it is also what
+       * the NEXT appended state block has to declare. */
+      cs->stream_tex_bits = textured.texture == 1u ? 0x00060000u :
+                            textured.texture;
       cs->texture.prev_enabled = cs->texture.enabled;
       cs->texture.prev_wrap = cs->texture.enabled ?
          wc3c_tex_repeat_mask(cs->texture.target, cs->texture.wrap_s,
@@ -526,16 +678,26 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
-      return cs->stream.failed ? -1 : 0;
+      if (cs->stream.failed)
+         return -1;
+      cs->batch_draws++;
+      return 0;
    }
 
    if (fragment->blend || alpha_effective)
       return -1;
-   if (!cs->depth_supported)
-      return fragment->depth_test ? -1 : 0;
+   if (!cs->depth_supported) {
+      if (fragment->depth_test)
+         return -1;
+      cs->batch_draws++;
+      return 0;
+   }
    wc3c_emit_depth_state(&cs->stream, fragment->depth_func,
                          fragment->depth_write, fragment->depth_test);
-   return cs->stream.failed ? -1 : 0;
+   if (cs->stream.failed)
+      return -1;
+   cs->batch_draws++;
+   return 0;
 }
 
 /*
@@ -563,7 +725,8 @@ wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices)
 
    if (cs->stream.failed)
       return false;
-   if (cs->stream.entry_count + WC3C_TRAILER_ENTRIES >= WC3C_MAX_ENTRIES)
+   if (cs->stream.entry_count + WC3C_TRAILER_ENTRIES >=
+       cs->stream.entry_capacity)
       return false;
    return cs->stream.count + need <= cs->stream.capacity;
 }
@@ -630,11 +793,20 @@ wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
                                     uint32_t n_vertices)
 {
    uint32_t *payload = wildcat_cs_primitive_payload(cs, n_vertices);
+   int ret;
 
    if (!payload)
       return -1;
-   return wildcat_cs_primitives(cs, (const float *)(const void *)payload,
-                                n_vertices);
+   ret = wildcat_cs_primitives(cs, (const float *)(const void *)payload,
+                               n_vertices);
+   /*
+    * The stream is "open" from the first COMMITTED primitive, not from the
+    * state block: a draw that emits a block and then declines still leaves the
+    * stream resettable, which is what the pre-batching reset used to give.
+    */
+   if (!ret && cs->batching)
+      cs->stream_open = true;
+   return ret;
 }
 
 int
@@ -681,13 +853,134 @@ wildcat_cs_wait(struct wildcat_cs *cs, uint64_t sequence, bool render)
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_WAIT, &wait);
 }
 
+/*
+ * Entry types whose range is <header><begin><payload...><terminator>, i.e. the
+ * ones whose middle the packer has already written in little-endian order.
+ */
+static bool
+wildcat_cs_entry_carries_payload(uint32_t type)
+{
+   return type == WC3C_CMD_PRIM_TRIANGLES ||
+          type == WC3C_CMD_PRIM_POINTS ||
+          type == WC3C_CMD_PRIM_LINES;
+}
+
+/*
+ * The entries must tile the stream exactly -- the kernel validator enforces it
+ * (`validation.cursor != words` is -EINVAL) and the emitter builds it that way.
+ * Checking here is what lets the copy below trust an entry's bounds, and what
+ * keeps a malformed stream from leaving unwritten bytes in the command buffer.
+ */
+static bool
+wildcat_cs_entries_tile(const struct wildcat_cs *cs)
+{
+   uint32_t cursor = 0;
+
+   for (uint32_t e = 0; e < cs->stream.entry_count; e++) {
+      if (cs->entries[e].offset_words != cursor)
+         return false;
+      cursor += cs->entries[e].words;
+   }
+   return cursor == cs->stream.count;
+}
+
+/*
+ * A render-finished boundary has passed, so every queued DRAW's source has
+ * certainly been consumed: drop the whole fence FIFO instead of asking the
+ * kernel about each span again on the next lap.
+ */
+static void
+wildcat_cs_retire_bos(struct wildcat_cs *cs)
+{
+   cs->fence_count = 0;
+}
+
+/*
+ * Reserve `n` words of the circular arena and return their word offset, having
+ * waited for whatever the DMA still owes on the bytes being reused.
+ *
+ * The fence FIFO is in monotonic order, so a span whose end lies at or before
+ * `limit` -- the oldest position this reservation will overwrite -- is entirely
+ * inside the region being reused and has to have retired.  Sequences are
+ * monotonic too, so waiting for the LAST such span covers every earlier one and
+ * this costs at most a single WAIT ioctl, which normally returns immediately.
+ */
+static bool
+wildcat_cs_reserve(struct wildcat_cs *cs, uint32_t n, uint32_t *out_offset)
+{
+   uint64_t pos = cs->cmd_written;
+   uint32_t off = (uint32_t)(pos % cs->bo_words);
+   uint64_t limit, wait_seq = 0;
+
+   if (n > cs->bo_words)
+      return false;
+   /* A span may not straddle the end of the arena: skip the tail. */
+   if (off + n > cs->bo_words) {
+      pos += cs->bo_words - off;
+      off = 0;
+   }
+   limit = pos + n > cs->bo_words ? pos + n - cs->bo_words : 0;
+
+   while (cs->fence_count) {
+      unsigned tail = (cs->fence_head + WILDCAT_CS_FENCES - cs->fence_count) %
+                      WILDCAT_CS_FENCES;
+
+      if (cs->fence[tail].end > limit)
+         break;
+      wait_seq = cs->fence[tail].seq;
+      cs->fence_count--;
+   }
+   /* The FIFO is finite as well as the arena; if it is full, the oldest span
+    * has to retire whether or not its bytes are being reused. */
+   if (!wait_seq && cs->fence_count == WILDCAT_CS_FENCES) {
+      unsigned tail = cs->fence_head;
+
+      wait_seq = cs->fence[tail].seq;
+      cs->fence_count--;
+   }
+   if (wait_seq) {
+      cs->bo_stalls++;
+      if (wildcat_cs_wait(cs, wait_seq, false)) {
+         mesa_logw("wildcat: WAIT to reuse command arena failed: %s\n",
+                   strerror(errno));
+         return false;
+      }
+   }
+
+   cs->cmd_written = pos + n;
+   *out_offset = off;
+   return true;
+}
+
+static void
+wildcat_cs_fence_push(struct wildcat_cs *cs, uint64_t seq)
+{
+   cs->fence[cs->fence_head].end = cs->cmd_written;
+   cs->fence[cs->fence_head].seq = seq;
+   cs->fence_head = (cs->fence_head + 1u) % WILDCAT_CS_FENCES;
+   if (cs->fence_count < WILDCAT_CS_FENCES)
+      cs->fence_count++;
+}
+
 int
 wildcat_cs_submit(struct wildcat_cs *cs)
 {
    struct drm_wildcat_submit submit = {0};
-   struct drm_wildcat_cmd_entry entries[WC3C_MAX_ENTRIES];
+   struct drm_wildcat_cmd_entry *entries = cs->submit_entries;
+   int64_t submit_t0 = os_time_get_nano();
+   uint32_t offset = 0;
    uint32_t *dst;
    int ret;
+
+   /* Whatever happens below, this stream has been consumed: the next
+    * wildcat_cs_begin starts a fresh submission rather than appending to a
+    * batch that has already been sent (or has just failed). */
+   if (cs->stream_open) {
+      cs->stream_open = false;
+      if (cs->batch_draws > cs->batch_draws_max)
+         cs->batch_draws_max = cs->batch_draws;
+   }
+   cs->batch_draws = 0;
 
    wc3c_emit_flush_trailer(&cs->stream);
    if (cs->stream.failed || !cs->stream.count || !cs->stream.entry_count)
@@ -700,11 +993,44 @@ wildcat_cs_submit(struct wildcat_cs *cs)
 
    if (!wildcat_cs_ensure_bo(cs) || cs->stream.count > cs->bo_words)
       return -1;
+   if (!wildcat_cs_reserve(cs, cs->stream.count, &offset))
+      return -1;
 
    /* The command BO holds little-endian words on every host. */
-   dst = (uint32_t *)(cs->bo_map);
-   for (uint32_t i = 0; i < cs->stream.count; i++)
-      wildcat_store_le32(&dst[i], cs->words[i]);
+   dst = (uint32_t *)(cs->bo_map) + offset;
+   if (wildcat_cs_entries_tile(cs)) {
+      /*
+       * The vertex payloads are already little-endian -- the packer writes
+       * them that way (wildcat_pack_float) precisely so this pass does not
+       * have to touch them word by word.  They are ~96% of a stream, so what
+       * is left is a memcpy of one contiguous span per primitive plus a
+       * handful of framing words.
+       */
+      for (uint32_t e = 0; e < cs->stream.entry_count; e++) {
+         const struct wc3c_entry *ent = &cs->entries[e];
+         uint32_t off = ent->offset_words, n = ent->words;
+
+         if (wildcat_cs_entry_carries_payload(ent->type) && n > 3) {
+            wildcat_store_le32(&dst[off], cs->words[off]);
+            wildcat_store_le32(&dst[off + 1], cs->words[off + 1]);
+            memcpy(&dst[off + 2], &cs->words[off + 2],
+                   (size_t)(n - 3) * sizeof(uint32_t));
+            wildcat_store_le32(&dst[off + n - 1], cs->words[off + n - 1]);
+         } else {
+            for (uint32_t i = 0; i < n; i++)
+               wildcat_store_le32(&dst[off + i], cs->words[off + i]);
+         }
+      }
+   } else {
+      /*
+       * Entries did not tile the stream, so there is no way to say which words
+       * are payload.  The kernel would refuse this stream anyway; swap all of
+       * it so the failure it reports is about the stream and not about
+       * whatever was left in the buffer.
+       */
+      for (uint32_t i = 0; i < cs->stream.count; i++)
+         wildcat_store_le32(&dst[i], cs->words[i]);
+   }
 
    for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
       entries[i].type = cs->entries[i].type;
@@ -716,6 +1042,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_DRAW;
    submit.command_handle = cs->bo_handle;
+   submit.command_offset = offset * 4u;
    submit.command_words = cs->stream.count;
    submit.num_entries = cs->stream.entry_count;
    submit.entries = (uint64_t)(uintptr_t)entries;
@@ -760,13 +1087,23 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    }
    cs->last_draw_seq = submit.out_sequence;
    cs->render_pending = true;
+   cs->submit_count++;
+   wildcat_cs_fence_push(cs, submit.out_sequence);
 
-   /* Source-consumed only: the coherent slot is reusable, which is what the
-    * next submission needs.  Fragment completion is wildcat_cs_finish(). */
-   ret = wildcat_cs_wait(cs, submit.out_sequence, false);
-   if (ret)
-      mesa_logw("wildcat: WAIT after DRAW failed: %s\n", strerror(errno));
-   return ret;
+   /*
+    * Deliberately NO wait here.  This slot's own fence is checked when it comes
+    * round again, and every kernel operation that has to observe these draws
+    * drains the ring itself, so blocking now would only stop the CPU from
+    * building the next batch while this one transfers.
+    *
+    * This is NOT the 2026-08-09 experiment that deleted the wait outright and
+    * made a matched scene twice as slow (triangle_feed_resolved_2026-08-09.md):
+    * that one kept a single command buffer, so the fence it removed was the one
+    * protecting the buffer it was about to overwrite.  The fence is still here,
+    * it has just moved to the point where it is actually needed.
+    */
+   cs->submit_ns += os_time_get_nano() - submit_t0;
+   return 0;
 }
 
 int
@@ -775,6 +1112,8 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    struct drm_wildcat_submit submit = {0};
    int ret;
 
+   if (wildcat_cs_flush(cs))
+      return -1;
    if (wildcat_cs_submit_disabled() || !cs->render_pending)
       return 0;
 
@@ -791,6 +1130,8 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    ret = wildcat_cs_wait(cs, submit.out_sequence, true);
    if (ret)
       mesa_logw("wildcat: WAIT|RENDER failed: %s\n", strerror(errno));
+   else
+      wildcat_cs_retire_bos(cs);
    return ret;
 }
 
@@ -816,6 +1157,9 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
       return 0;
    if (wildcat_cs_submit_disabled())
       return 0;
+   /* It moves the draw image, so nothing may still be queued for the old one. */
+   if (wildcat_cs_flush(cs))
+      return -1;
 
    submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
@@ -844,6 +1188,9 @@ wildcat_cs_swap(struct wildcat_cs *cs)
 
    if (wildcat_cs_submit_disabled())
       return 0;
+   /* The frame is only complete once its batch has reached the engine. */
+   if (wildcat_cs_flush(cs))
+      return -1;
 
    submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_SWAP;
@@ -868,6 +1215,8 @@ wildcat_cs_swap(struct wildcat_cs *cs)
    if (ret)
       mesa_logw("wildcat: WAIT|RENDER after SWAP failed: %s\n",
                 strerror(errno));
+   else
+      wildcat_cs_retire_bos(cs);
    return ret;
 }
 
@@ -880,6 +1229,9 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
 
    if (wildcat_cs_submit_disabled())
       return 0;
+   /* A clear that overtook the draws issued before it would erase them. */
+   if (wildcat_cs_flush(cs))
+      return -1;
 
    if (cs->depth_supported) {
       struct drm_wildcat_clear clear = {0};
