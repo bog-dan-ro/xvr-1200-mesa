@@ -230,6 +230,7 @@ struct wildcat_vbuf_render {
    unsigned texture_unit;
    bool warned_unsupported_tex;
    bool warned_readback;
+   bool warned_depth_readback;
    /* Texcoord scale onto the uploaded power-of-two image; 1.0 when the
     * texture is already POT and normalized. */
    float tex_s_scale;
@@ -264,6 +265,12 @@ struct wildcat_vbuf_render {
     * target.  Keep that ownership explicit so later draws stay in softpipe
     * until a successful native clear re-establishes hardware ownership. */
    struct pipe_resource *software_color;
+
+   /* Depth ownership mirrors color ownership.  Hardware depth has a separate
+    * allocation from the softpipe resource, so every consumer must know which
+    * copy contains the newest samples. */
+   struct pipe_resource *native_depth;
+   struct pipe_resource *software_depth;
 
    /* A native depth clear may deliberately skip the expensive softpipe fill.
     * Preserve its value so the first software draw can materialize the shadow
@@ -960,6 +967,24 @@ wildcat_vbuf_draw_writes_color(struct wildcat_vbuf_render *wvr)
    return fb->nr_cbufs && fb->cbufs[0].texture && mask;
 }
 
+static bool
+wildcat_vbuf_draw_uses_depth(struct wildcat_vbuf_render *wvr)
+{
+   const struct softpipe_context *sp = wvr->softpipe;
+   const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
+
+   return sp->framebuffer.zsbuf.texture && dsa && dsa->depth_enabled;
+}
+
+static bool
+wildcat_vbuf_draw_writes_depth(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_depth_stencil_alpha_state *dsa =
+      wvr->softpipe->depth_stencil;
+
+   return wildcat_vbuf_draw_uses_depth(wvr) && dsa->depth_writemask;
+}
+
 static void
 wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
 {
@@ -989,6 +1014,47 @@ wildcat_vbuf_invalidate_native_color(struct wildcat_vbuf_render *wvr,
 {
    if (!resource || wvr->native_color == resource)
       pipe_resource_reference(&wvr->native_color, NULL);
+}
+
+static void
+wildcat_vbuf_mark_native_depth(struct wildcat_vbuf_render *wvr)
+{
+   struct pipe_resource *resource =
+      wvr->softpipe->framebuffer.zsbuf.texture;
+
+   if (resource) {
+      pipe_resource_reference(&wvr->native_depth, resource);
+      if (wvr->software_depth == resource)
+         pipe_resource_reference(&wvr->software_depth, NULL);
+   }
+}
+
+static void
+wildcat_vbuf_mark_software_depth(struct wildcat_vbuf_render *wvr,
+                                 struct pipe_resource *resource)
+{
+   if (!resource)
+      return;
+   pipe_resource_reference(&wvr->software_depth, resource);
+   if (wvr->native_depth == resource)
+      pipe_resource_reference(&wvr->native_depth, NULL);
+}
+
+static void
+wildcat_vbuf_invalidate_native_depth(struct wildcat_vbuf_render *wvr,
+                                     struct pipe_resource *resource)
+{
+   if (!resource || wvr->native_depth == resource)
+      pipe_resource_reference(&wvr->native_depth, NULL);
+}
+
+static void
+wildcat_vbuf_mark_native_outputs(struct wildcat_vbuf_render *wvr)
+{
+   if (wildcat_vbuf_draw_writes_color(wvr))
+      wildcat_vbuf_mark_native_color(wvr);
+   if (wildcat_vbuf_draw_writes_depth(wvr))
+      wildcat_vbuf_mark_native_depth(wvr);
 }
 
 /* PIPE_TEX_WRAP_x -> __CGTextureWrapTable code.  Anything the hardware path
@@ -2607,8 +2673,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          /* Close this submission and start another; state is re-emitted. */
          if (wildcat_cs_submit(&wvr->cs))
             return;
-         if (wildcat_vbuf_draw_writes_color(wvr))
-            wildcat_vbuf_mark_native_color(wvr);
+         wildcat_vbuf_mark_native_outputs(wvr);
          if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                               &fragment))
             return;
@@ -2718,8 +2783,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
       ret = wildcat_cs_submit(&wvr->cs);
       wildcat_drops.draw_ns += os_time_get_nano() - t0;
-      if (!ret && wildcat_vbuf_draw_writes_color(wvr))
-         wildcat_vbuf_mark_native_color(wvr);
+      if (!ret)
+         wildcat_vbuf_mark_native_outputs(wvr);
    }
 }
 
@@ -3522,8 +3587,7 @@ probed:
       if (!wildcat_cs_room_for(&wvr->cs, chunk * 3u)) {
          if (wildcat_cs_submit(&wvr->cs))
             return true;
-         if (wildcat_vbuf_draw_writes_color(wvr))
-            wildcat_vbuf_mark_native_color(wvr);
+         wildcat_vbuf_mark_native_outputs(wvr);
          if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                               &fragment))
             return true;
@@ -3635,8 +3699,8 @@ probed:
 
       ret = wildcat_cs_submit(&wvr->cs);
       wildcat_drops.draw_ns += os_time_get_nano() - t0;
-      if (!ret && wildcat_vbuf_draw_writes_color(wvr))
-         wildcat_vbuf_mark_native_color(wvr);
+      if (!ret)
+         wildcat_vbuf_mark_native_outputs(wvr);
    }
    wildcat_drops.hwtl_draws++;
    return true;
@@ -3647,9 +3711,8 @@ unsupported_format:
     * of this draw may already be committed, so submit that valid prefix and
     * report the whole draw as dropped rather than leave state pending.
     */
-   if (!wildcat_cs_submit(&wvr->cs) &&
-       wildcat_vbuf_draw_writes_color(wvr))
-      wildcat_vbuf_mark_native_color(wvr);
+   if (!wildcat_cs_submit(&wvr->cs))
+      wildcat_vbuf_mark_native_outputs(wvr);
    wildcat_drops.hwtl_bad_format++;
    if (!wvr->warned_hwtl_format) {
       wvr->warned_hwtl_format = true;
@@ -3692,6 +3755,8 @@ wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
                                       struct wildcat_vbuf_render *wvr)
 {
    const union pipe_color_union unused_color = {0};
+   struct pipe_resource *resource =
+      wvr->softpipe->framebuffer.zsbuf.texture;
 
    if (!wvr->shadow_depth_clear_pending)
       return;
@@ -3699,6 +3764,31 @@ wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
    wvr->fallback_clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL, &unused_color,
                        wvr->shadow_depth_clear_value, 0);
    wvr->shadow_depth_clear_pending = false;
+   wildcat_vbuf_mark_software_depth(wvr, resource);
+}
+
+static void
+wildcat_vbuf_sync_native_depth(struct pipe_context *pipe,
+                               struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   struct pipe_resource *resource = fb->zsbuf.texture;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box;
+   void *ptr;
+
+   if (!resource || wvr->native_depth != resource)
+      return;
+   box.x = 0;
+   box.y = 0;
+   box.z = fb->zsbuf.first_layer;
+   box.width = fb->width;
+   box.height = fb->height;
+   box.depth = 1;
+   ptr = pipe->texture_map(pipe, resource, fb->zsbuf.level,
+                           PIPE_MAP_READ, &box, &transfer);
+   if (ptr)
+      pipe->texture_unmap(pipe, transfer);
 }
 
 static void
@@ -3724,25 +3814,33 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool logicop = blend && blend->logicop_enable;
       bool stencil = dsa && dsa->stencil[0].enabled;
       bool samples_depth;
-      bool writes_depth;
+      bool shader_writes_depth;
+      bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
+      bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
+      bool software_depth = uses_depth && fb->zsbuf.texture &&
+                            wvr->software_depth == fb->zsbuf.texture;
 
       /* The shader variant owns the authoritative writes_z bit.  Validate it
        * before deciding whether st/mesa's depth DrawPixels quad can stay on
        * the fixed-function native path. */
       if (sp->dirty)
          softpipe_update_derived(sp, u_reduced_prim(info->mode));
-      writes_depth = sp->fs_variant && sp->fs_variant->info.writes_z;
+      shader_writes_depth =
+         sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
 
-      if (logicop || stencil || writes_depth || samples_depth ||
-          software_color) {
+      if (logicop || stencil || shader_writes_depth || samples_depth ||
+          software_color || software_depth) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
 
-         wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+         if (uses_depth && wvr->native_depth == fb->zsbuf.texture)
+            wildcat_vbuf_sync_native_depth(pipe, wvr);
+         else if (uses_depth)
+            wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
 
          /* A logic operation reads and modifies destination color, so it must
           * share one coherent color resource with the draw.  A mapped
@@ -3785,6 +3883,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_vbuf_tex_invalidate_resource(wvr, color);
             wildcat_vbuf_mark_software_color(wvr, color);
          }
+         if (writes_depth)
+            wildcat_vbuf_mark_software_depth(wvr, fb->zsbuf.texture);
          return;
       }
    }
@@ -3821,8 +3921,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
  * color/depth clear; ABI 1.20 adds the proved RGBA clear mask.  Stencil and
  * additional color attachments stay software-only.
  *
- * Software gets the call either way, so softpipe's view of the framebuffer stays
- * consistent for anything that reads it back later.
+ * Color still reaches software.  A successful native depth clear may defer
+ * its softpipe fill; ownership tracking either reads the current hardware
+ * samples back or materializes the saved clear before a software consumer.
  *
  * This is only the frame's background when the kernel is not adding its own
  * per-DRAW clear.  With pbuffer_clear=1 every DRAW re-clears the target, which
@@ -3870,8 +3971,8 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
     *     and never writes a depth value into that surface;
     *   - the hardware owns and clears the real depth buffer
     *     (DRM_WILDCAT_CLEAR_DEPTH below);
-    *   - wildcat_readback_into_map() only ever fills the bound COLOUR buffer
-    *     from hardware, so a depth resource is never read back either.
+    *   - ABI 1.22 now fills the depth shadow on demand, so paying for the same
+    *     fill unconditionally at clear time remains wasted work.
     *
     * Measured at 14.1% of a 1280x720 ioquake3 frame -- the largest single
     * symbol in the profile (util_fill_zs_rect).  See
@@ -3969,6 +4070,9 @@ software_clear:
          if (sw_buffers & PIPE_CLEAR_COLOR0)
             wildcat_vbuf_mark_software_color(
                wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
+         if (sw_buffers & PIPE_CLEAR_DEPTH)
+            wildcat_vbuf_mark_software_depth(
+               wvr, wvr->softpipe->framebuffer.zsbuf.texture);
          return;
       }
    }
@@ -4008,6 +4112,15 @@ software_clear:
          else
             wildcat_vbuf_mark_software_color(
                wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
+      }
+      if (clear_buffers & DRM_WILDCAT_CLEAR_DEPTH) {
+         if (!ret) {
+            wildcat_vbuf_mark_native_depth(wvr);
+         } else {
+            wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+            wildcat_vbuf_mark_software_depth(
+               wvr, wvr->softpipe->framebuffer.zsbuf.texture);
+         }
       }
    }
 }
@@ -4133,6 +4246,41 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+static bool
+wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
+                            struct pipe_resource *resource, unsigned level,
+                            const struct pipe_box *box,
+                            struct wildcat_vbuf_map *map)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct util_format_description *desc;
+
+   if (!wvr->cs.depth_readback_supported || level || !box)
+      return false;
+   if (fb->zsbuf.texture != resource || wvr->native_depth != resource)
+      return false;
+   desc = util_format_description(resource->format);
+   if (!desc || !util_format_has_depth(desc))
+      return false;
+   if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
+      return false;
+   if (!map->sub_rect) {
+      if (!wvr->warned_depth_readback) {
+         wvr->warned_depth_readback = true;
+         mesa_logw("wildcat: not reading back stretched hardware depth for "
+                   "a %ux%u framebuffer on the %ux%u target\n",
+                   map->fb_width, map->fb_height,
+                   map->target_width, map->target_height);
+      }
+      return false;
+   }
+   if (box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
+       box->x + box->width > map->fb_width ||
+       box->y + box->height > map->fb_height)
+      return false;
+   return true;
+}
+
 /* Fill a mapping already known to be fillable, and writable (see the plan). */
 static void
 wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
@@ -4162,7 +4310,7 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
       uint8_t *dst = rows + (size_t)i * transfer->stride;
       unsigned x;
 
-      if (wildcat_cs_readback(&wvr->cs, box->x, src_y, box->width, 1,
+      if (wildcat_cs_readback(&wvr->cs, 0, box->x, src_y, box->width, 1,
                               line, box->width * 4)) {
          free(line);
          return;
@@ -4186,6 +4334,50 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                 wvr->last_flip_y ? "same-row" : "y-mirrored");
 }
 
+/* Fill one mapped softpipe depth resource from the native display target. */
+static bool
+wildcat_depth_readback_fill(struct wildcat_vbuf_render *wvr,
+                            const struct wildcat_vbuf_map *map,
+                            const struct pipe_box *box,
+                            struct pipe_transfer *transfer, void *ptr)
+{
+   uint32_t *raw;
+   unsigned src_top;
+
+   raw = malloc((size_t)box->width * box->height * sizeof(*raw));
+   if (!raw)
+      return false;
+   if (wildcat_cs_finish(&wvr->cs)) {
+      free(raw);
+      return false;
+   }
+
+   src_top = wvr->last_flip_y ? box->y :
+      map->fb_height - box->y - box->height;
+   if (wildcat_cs_readback(&wvr->cs, DRM_WILDCAT_READBACK_DEPTH,
+                           box->x, src_top, box->width, box->height,
+                           raw, box->width * sizeof(*raw))) {
+      free(raw);
+      return false;
+   }
+
+   for (unsigned i = 0; i < (unsigned)box->height; i++) {
+      unsigned src_row = wvr->last_flip_y ? i : box->height - 1u - i;
+      uint8_t *dst = (uint8_t *)ptr + (size_t)i * transfer->stride;
+
+      util_format_pack_z_32unorm(transfer->resource->format, dst,
+                                 raw + (size_t)src_row * box->width,
+                                 box->width);
+   }
+   free(raw);
+   wvr->shadow_depth_clear_pending = false;
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: read back hardware depth %ux%u at %u,%u (%s)\n",
+                box->width, box->height, box->x, box->y,
+                wvr->last_flip_y ? "same-row" : "y-mirrored");
+   return true;
+}
+
 static void *
 wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
                     unsigned level, unsigned usage, const struct pipe_box *box,
@@ -4193,8 +4385,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    struct wildcat_vbuf_map map;
-   unsigned off[4];
-   bool fill, requested_write, fmt_has_alpha = false;
+   unsigned off[4] = {0};
+   bool fill, fill_depth, requested_write, fmt_has_alpha = false;
    void *ptr;
 
    if (!wvr)
@@ -4208,19 +4400,27 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    requested_write = usage & PIPE_MAP_WRITE;
-   fill = !wvr->software_render && (usage & PIPE_MAP_READ) &&
-          wildcat_readback_plan(wvr, resource, level, box, &map, off,
-                                &fmt_has_alpha);
+   fill_depth = !wvr->software_render && (usage & PIPE_MAP_READ) &&
+                wildcat_depth_readback_plan(wvr, resource, level, box, &map);
+   fill = fill_depth ||
+          (!wvr->software_render && (usage & PIPE_MAP_READ) &&
+           wildcat_readback_plan(wvr, resource, level, box, &map, off,
+                                 &fmt_has_alpha));
    if (fill)
       usage |= PIPE_MAP_WRITE;
 
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
                                    out_transfer);
-   if (ptr && fill)
-      wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box, *out_transfer,
-                            ptr);
-   if (ptr && requested_write)
+   if (ptr && fill_depth)
+      wildcat_depth_readback_fill(wvr, &map, box, *out_transfer, ptr);
+   else if (ptr && fill)
+      wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
+                            *out_transfer, ptr);
+   if (ptr && requested_write) {
       wildcat_vbuf_invalidate_native_color(wvr, resource);
+      if (util_format_is_depth_or_stencil(resource->format))
+         wildcat_vbuf_mark_software_depth(wvr, resource);
+   }
    return ptr;
 }
 
@@ -4378,11 +4578,18 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * depth CopyTexImage reads that shadow through this blit, so make the clear
     * visible before the saved blitter samples the source resource. */
    if ((info->mask & PIPE_MASK_Z) &&
-       fb->zsbuf.texture == info->src.resource)
-      wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+       fb->zsbuf.texture == info->src.resource) {
+      if (wvr->native_depth == info->src.resource)
+         wildcat_vbuf_sync_native_depth(pipe, wvr);
+      else
+         wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+   }
 
    if (dst_bound) {
       wvr->fallback_blit(pipe, info);
+      if ((info->mask & PIPE_MASK_Z) &&
+          fb->zsbuf.texture == info->dst.resource)
+         wildcat_vbuf_mark_software_depth(wvr, info->dst.resource);
       return;
    }
 
@@ -4395,6 +4602,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (wildcat_translate_packed_zs_blit(pipe, wvr, info)) {
       wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
       wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
+      wildcat_vbuf_invalidate_native_depth(wvr, info->dst.resource);
       return;
    }
 
@@ -4416,6 +4624,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * freshly flushed software destination instead of false-hitting old texels. */
    wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
    wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
+   wildcat_vbuf_invalidate_native_depth(wvr, info->dst.resource);
 }
 
 static void
@@ -4489,6 +4698,8 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
 
    pipe_resource_reference(&wvr->native_color, NULL);
    pipe_resource_reference(&wvr->software_color, NULL);
+   pipe_resource_reference(&wvr->native_depth, NULL);
+   pipe_resource_reference(&wvr->software_depth, NULL);
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
