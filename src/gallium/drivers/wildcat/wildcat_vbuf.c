@@ -247,6 +247,15 @@ struct wildcat_vbuf_render {
    struct wildcat_screen *screen;
    struct wildcat_cs cs;
 
+   /*
+    * The one colour resource whose pixels currently live in the hardware
+    * target.  Binding an FBO does not make it hardware-owned: TexImage data
+    * remains authoritative until a successful native clear or draw modifies
+    * that resource.  Holding a reference also prevents pointer reuse from
+    * turning an unrelated later resource into a false ownership match.
+    */
+   struct pipe_resource *native_color;
+
    /* softpipe's own rasterize stage and backend, kept alive but unused so the
     * software path stays available for a future per-draw fallback. */
    struct draw_stage *fallback_stage;
@@ -902,6 +911,33 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
       }
       return false;
    }
+}
+
+static bool
+wildcat_vbuf_draw_writes_color(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_blend_state *blend = wvr->softpipe->blend;
+   unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
+
+   return fb->nr_cbufs && fb->cbufs[0].texture && mask;
+}
+
+static void
+wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   if (fb->nr_cbufs && fb->cbufs[0].texture)
+      pipe_resource_reference(&wvr->native_color, fb->cbufs[0].texture);
+}
+
+static void
+wildcat_vbuf_invalidate_native_color(struct wildcat_vbuf_render *wvr,
+                                     struct pipe_resource *resource)
+{
+   if (!resource || wvr->native_color == resource)
+      pipe_resource_reference(&wvr->native_color, NULL);
 }
 
 /* PIPE_TEX_WRAP_x -> __CGTextureWrapTable code.  Anything the hardware path
@@ -2500,6 +2536,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
          /* Close this submission and start another; state is re-emitted. */
          if (wildcat_cs_submit(&wvr->cs))
             return;
+         if (wildcat_vbuf_draw_writes_color(wvr))
+            wildcat_vbuf_mark_native_color(wvr);
          if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                               &fragment))
             return;
@@ -2605,9 +2643,12 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
    {
       int64_t t0 = os_time_get_nano();
+      int ret;
 
-      wildcat_cs_submit(&wvr->cs);
+      ret = wildcat_cs_submit(&wvr->cs);
       wildcat_drops.draw_ns += os_time_get_nano() - t0;
+      if (!ret && wildcat_vbuf_draw_writes_color(wvr))
+         wildcat_vbuf_mark_native_color(wvr);
    }
 }
 
@@ -3406,6 +3447,8 @@ probed:
       if (!wildcat_cs_room_for(&wvr->cs, chunk * 3u)) {
          if (wildcat_cs_submit(&wvr->cs))
             return true;
+         if (wildcat_vbuf_draw_writes_color(wvr))
+            wildcat_vbuf_mark_native_color(wvr);
          if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                               &fragment))
             return true;
@@ -3513,9 +3556,12 @@ probed:
 
    {
       int64_t t0 = os_time_get_nano();
+      int ret;
 
-      wildcat_cs_submit(&wvr->cs);
+      ret = wildcat_cs_submit(&wvr->cs);
       wildcat_drops.draw_ns += os_time_get_nano() - t0;
+      if (!ret && wildcat_vbuf_draw_writes_color(wvr))
+         wildcat_vbuf_mark_native_color(wvr);
    }
    wildcat_drops.hwtl_draws++;
    return true;
@@ -3526,7 +3572,9 @@ unsupported_format:
     * of this draw may already be committed, so submit that valid prefix and
     * report the whole draw as dropped rather than leave state pending.
     */
-   wildcat_cs_submit(&wvr->cs);
+   if (!wildcat_cs_submit(&wvr->cs) &&
+       wildcat_vbuf_draw_writes_color(wvr))
+      wildcat_vbuf_mark_native_color(wvr);
    wildcat_drops.hwtl_bad_format++;
    if (!wvr->warned_hwtl_format) {
       wvr->warned_hwtl_format = true;
@@ -3718,8 +3766,12 @@ software_clear:
          wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
                              stencil_clear_mask, scissor_state, color, depth,
                              stencil);
-      if (!hw_clear_ok)
+      if (!hw_clear_ok) {
+         if (sw_buffers & PIPE_CLEAR_COLOR0)
+            wildcat_vbuf_invalidate_native_color(
+               wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
          return;
+      }
    }
 
    if (buffers & PIPE_CLEAR_COLOR0) {
@@ -3747,8 +3799,10 @@ software_clear:
       mesa_logw("wildcat: clear %ux%u buffers %#x color %08x mask %08x "
                 "depth %08x alpha %u\n", target_width, target_height,
                 clear_buffers, argb, color_mask, depth_unorm, alpha_buffer);
-   wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm, color_mask,
-                    alpha_buffer);
+   if (!wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm,
+                         color_mask, alpha_buffer) &&
+       (clear_buffers & DRM_WILDCAT_CLEAR_COLOR))
+      wildcat_vbuf_mark_native_color(wvr);
 }
 
 /*
@@ -3802,6 +3856,8 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
    if (!wvr->cs.readback_supported || level || !box)
       return false;
    if (!fb->nr_cbufs || fb->cbufs[0].texture != resource)
+      return false;
+   if (wvr->native_color != resource)
       return false;
    if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
       return false;
@@ -3931,7 +3987,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    struct wildcat_vbuf_map map;
    unsigned off[4];
-   bool fill, fmt_has_alpha = false;
+   bool fill, requested_write, fmt_has_alpha = false;
    void *ptr;
 
    if (!wvr)
@@ -3944,6 +4000,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * the render target would fault.  Upgrading only the mappings that get
     * filled leaves every other transfer exactly as softpipe had it.
     */
+   requested_write = usage & PIPE_MAP_WRITE;
    fill = (usage & PIPE_MAP_READ) &&
           wildcat_readback_plan(wvr, resource, level, box, &map, off,
                                 &fmt_has_alpha);
@@ -3955,6 +4012,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    if (ptr && fill)
       wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box, *out_transfer,
                             ptr);
+   if (ptr && requested_write)
+      wildcat_vbuf_invalidate_native_color(wvr, resource);
    return ptr;
 }
 
@@ -4027,6 +4086,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
+   pipe_resource_reference(&wvr->native_color, NULL);
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
