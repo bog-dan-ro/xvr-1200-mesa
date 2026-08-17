@@ -3662,6 +3662,45 @@ unsupported_format:
    return true;
 }
 
+static bool
+wildcat_vbuf_draw_samples_depth(const struct softpipe_context *sp)
+{
+   unsigned sampler_mask;
+   unsigned count;
+
+   if (!sp->fs_variant)
+      return false;
+
+   sampler_mask = sp->fs_variant->info.samplers_declared;
+   count = MIN2(sp->num_sampler_views[MESA_SHADER_FRAGMENT],
+                PIPE_MAX_SAMPLERS);
+   for (unsigned unit = 0; unit < count; unit++) {
+      const struct pipe_sampler_view *view;
+
+      if (!(sampler_mask & (1u << unit)))
+         continue;
+      view = sp->sampler_views[MESA_SHADER_FRAGMENT][unit];
+      if (view && util_format_is_depth_or_stencil(view->format))
+         return true;
+   }
+
+   return false;
+}
+
+static void
+wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
+                                      struct wildcat_vbuf_render *wvr)
+{
+   const union pipe_color_union unused_color = {0};
+
+   if (!wvr->shadow_depth_clear_pending)
+      return;
+
+   wvr->fallback_clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL, &unused_color,
+                       wvr->shadow_depth_clear_value, 0);
+   wvr->shadow_depth_clear_pending = false;
+}
+
 static void
 wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -3682,6 +3721,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       const struct pipe_framebuffer_state *fb = &sp->framebuffer;
       const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
       bool stencil = dsa && dsa->stencil[0].enabled;
+      bool samples_depth;
       bool writes_depth;
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
@@ -3692,27 +3732,21 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       if (sp->dirty)
          softpipe_update_derived(sp, u_reduced_prim(info->mode));
       writes_depth = sp->fs_variant && sp->fs_variant->info.writes_z;
+      samples_depth = wildcat_vbuf_draw_samples_depth(sp);
 
-      if (stencil || writes_depth || software_color) {
+      if (stencil || writes_depth || samples_depth || software_color) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
 
-         if (wvr->shadow_depth_clear_pending) {
-            const union pipe_color_union unused_color = {0};
-
-            wvr->fallback_clear(pipe, PIPE_CLEAR_DEPTH, 0, 0, NULL,
-                                &unused_color,
-                                wvr->shadow_depth_clear_value, 0);
-            wvr->shadow_depth_clear_pending = false;
-         }
+         wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
 
          /* A mapped DrawPixels stencil image exists only in softpipe's zs
           * resource; there is no proved upload from that backing store to the
           * hardware stencil allocation.  Likewise, the fixed-function native
-          * backend cannot consume a fragment shader depth export.  Synchronize
-          * any hardware-owned color first, then execute those cases against
-          * the authoritative softpipe resources. */
+          * backend cannot consume a fragment shader depth export or a depth
+          * sampler view.  Synchronize any hardware-owned color first, then
+          * execute those cases against the authoritative softpipe resources. */
          if (writes_color && color && wvr->native_color == color) {
             const struct pipe_surface *cbuf = &fb->cbufs[0];
             struct pipe_transfer *transfer = NULL;
@@ -4221,6 +4255,92 @@ wildcat_sync_blit_source(struct pipe_context *pipe,
       pipe->texture_unmap(pipe, transfer);
 }
 
+static bool
+wildcat_translate_packed_zs_blit(struct pipe_context *pipe,
+                                 struct wildcat_vbuf_render *wvr,
+                                 const struct pipe_blit_info *info)
+{
+   struct pipe_transfer *src_transfer = NULL, *dst_transfer = NULL;
+   const struct pipe_box *src_box = &info->src.box;
+   const struct pipe_box *dst_box = &info->dst.box;
+   struct pipe_box src_map_box = *src_box;
+   enum pipe_format src_format = info->src.resource->format;
+   enum pipe_format dst_format = info->dst.resource->format;
+   unsigned width = abs(src_box->width);
+   unsigned height = abs(src_box->height);
+   bool flip_x = src_box->width < 0;
+   bool flip_y = src_box->height < 0;
+   void *src, *dst;
+   bool translated;
+
+   if ((info->mask & PIPE_MASK_ZS) != PIPE_MASK_ZS ||
+       info->mask & ~PIPE_MASK_ZS || info->filter != PIPE_TEX_FILTER_NEAREST ||
+       info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
+       info->num_window_rectangles || info->sample0_only || info->dst_sample ||
+       info->src.resource->nr_samples > 1 ||
+       info->dst.resource->nr_samples > 1 ||
+       !util_format_is_depth_and_stencil(src_format) ||
+       !util_format_is_depth_and_stencil(dst_format) ||
+       info->src.format != src_format || info->dst.format != dst_format ||
+       !width || !height || src_box->depth <= 0 ||
+       dst_box->width != width || dst_box->height != height ||
+       dst_box->depth != src_box->depth)
+      return false;
+
+   if (info->render_condition_enable &&
+       !softpipe_check_render_cond(wvr->softpipe))
+      return true;
+
+   if (flip_x) {
+      src_map_box.x += src_map_box.width;
+      src_map_box.width = width;
+   }
+   if (flip_y) {
+      src_map_box.y += src_map_box.height;
+      src_map_box.height = height;
+   }
+
+   src = pipe->texture_map(pipe, info->src.resource, info->src.level,
+                           PIPE_MAP_READ, &src_map_box, &src_transfer);
+   if (!src)
+      return false;
+   dst = pipe->texture_map(pipe, info->dst.resource, info->dst.level,
+                           PIPE_MAP_WRITE, dst_box, &dst_transfer);
+   if (!dst) {
+      pipe->texture_unmap(pipe, src_transfer);
+      return false;
+   }
+
+   translated = true;
+   for (unsigned z = 0; translated && z < src_box->depth; z++) {
+      uint8_t *dst_slice = (uint8_t *)dst +
+                           (uint64_t)z * dst_transfer->layer_stride;
+      const uint8_t *src_slice = (const uint8_t *)src +
+                                 (uint64_t)z * src_transfer->layer_stride;
+
+      for (unsigned y = 0; translated && y < height; y++) {
+         unsigned src_y = flip_y ? height - 1u - y : y;
+
+         if (!flip_x) {
+            translated = util_format_translate(
+               dst_format, dst_slice, dst_transfer->stride, 0, y,
+               src_format, src_slice, src_transfer->stride, 0, src_y,
+               width, 1);
+            continue;
+         }
+         for (unsigned x = 0; translated && x < width; x++)
+            translated = util_format_translate(
+               dst_format, dst_slice, dst_transfer->stride, x, y,
+               src_format, src_slice, src_transfer->stride,
+               width - 1u - x, src_y, 1, 1);
+      }
+   }
+
+   pipe->texture_unmap(pipe, dst_transfer);
+   pipe->texture_unmap(pipe, src_transfer);
+   return translated;
+}
+
 /*
  * Keep Gallium's internal off-screen blits off the native draw backend.
  *
@@ -4249,12 +4369,29 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (fb->zsbuf.texture == info->dst.resource)
       dst_bound = true;
 
+   /* Native depth clears deliberately defer the matching softpipe fill.  A
+    * depth CopyTexImage reads that shadow through this blit, so make the clear
+    * visible before the saved blitter samples the source resource. */
+   if ((info->mask & PIPE_MASK_Z) &&
+       fb->zsbuf.texture == info->src.resource)
+      wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+
    if (dst_bound) {
       wvr->fallback_blit(pipe, info);
       return;
    }
 
    wildcat_sync_blit_source(pipe, wvr, info);
+
+   /* softpipe intentionally cannot advertise shader stencil export to this
+    * fixed-function driver.  Perform exact, unscaled packed-ZS copies through
+    * Mesa's CPU format translator instead; it converts depth and stencil
+    * independently and preserves both components. */
+   if (wildcat_translate_packed_zs_blit(pipe, wvr, info)) {
+      wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
+      wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
+      return;
+   }
 
    /* The saved pipe hook alone is insufficient: softpipe's blitter eventually
     * calls pipe->draw_vbo, and the draw module also retains the rasterize stage
