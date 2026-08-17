@@ -28,6 +28,40 @@ extern "C" {
  */
 #define WILDCAT_CS_MAX_WORDS 32768u
 
+/*
+ * The command buffer is a RING, not a buffer.
+ *
+ * A single command BO forces a rendezvous with the engine on every submission:
+ * the client cannot refill it until the DMA has finished READING it, so it
+ * blocks -- 7.6 ms of a 45 ms Quake III frame, one submission per draw.  And
+ * nothing else needs that wait.  Every kernel path that has to observe queued
+ * draws (CLEAR, SWAP, FINISH, READBACK, every texture op) calls wc_ring_drain()
+ * itself, and the DMA ring applies its own backpressure when the engine falls
+ * behind.  The client's only real obligation is not to overwrite bytes the DMA
+ * has not read yet.
+ *
+ * So the BO is a circular arena and each submission takes exactly the words it
+ * needs from it, with a fence FIFO recording which source-consumed sequence
+ * owns which span.  A stall then happens only when the write cursor laps the
+ * engine -- with typical Quake III streams of ~1200 words, a 1 MiB arena holds
+ * more than a frame's worth, so it essentially never does.
+ *
+ * A ring of whole BOs was tried first and does not work: every submission needs
+ * a full WILDCAT_CS_MAX_WORDS slot, so 1 MiB buys only eight of them, one lap
+ * is eight submissions of ~0.05 ms, and 94.8% of submissions still stalled.
+ * Sizing the reservation to the actual stream is the whole point.
+ *
+ * WILDCAT_CS_ARENA_KB=128 shrinks the arena to one maximal stream, which
+ * reproduces the old rendezvous for an A/B on a single build.
+ */
+#define WILDCAT_CS_ARENA_MAX_WORDS (1024u * 1024u / 4u)
+#define WILDCAT_CS_FENCES 256u
+
+struct wildcat_cs_fence {
+   uint64_t end;		/* monotonic word position just past the span */
+   uint64_t seq;		/* its source-consumed sequence */
+};
+
 struct wildcat_cs {
    int drm_fd;
    bool depth_supported;
@@ -87,16 +121,63 @@ struct wildcat_cs {
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
    struct wc3c_stream stream;
+   /* Kernel-shaped copy of `entries`, built at submit time.  It lives here
+    * rather than on the stack because the ABI 1.23 table is 16 KiB. */
+   struct drm_wildcat_cmd_entry submit_entries[WC3C_MAX_ENTRIES];
 
-   /* Command BO, created lazily and reused for every submission. */
+   /*
+    * Cross-call batching (ABI 1.23).
+    *
+    * `batching` says wildcat_cs_begin may APPEND another complete state block
+    * to a stream that already holds committed primitives, so one submission
+    * carries many GL draws.  `stream_open` means exactly that: committed,
+    * un-submitted primitives are present.  Every path that must observe those
+    * primitives -- FINISH, SWAP, CLEAR, READBACK, every texture operation --
+    * flushes first, so the batch is invisible to the rest of the driver.
+    *
+    * A pre-1.23 kernel accepts only WC3C_MAX_ENTRIES_ABI_1_22 typed entries,
+    * which is one state block plus its primitives, so batching is simply off
+    * there and `entry_budget` clamps the stream.
+    */
+   bool batching;
+   bool stream_open;
+   unsigned batch_draws;
+   /*
+    * Texture vertex-mode field the CURRENT stream has established, i.e. what
+    * the kernel's per-submission validator believes is bound right now.  An
+    * appended state block's vertex-mode packet must declare exactly this, not
+    * the fresh-context zero; see wc3c_emit_default_state_cull_live.  Reset with
+    * the stream, because the validator resets with the submission.
+    */
+   uint32_t stream_tex_bits;
+
+   /* Circular command arena, created lazily and never reallocated. */
    uint32_t bo_handle;
-   uint32_t bo_words;
+   uint32_t bo_words;		/* arena capacity in words */
    void *bo_map;
    uint64_t bo_map_size;
+   uint64_t cmd_written;	/* monotonic word cursor */
+   struct wildcat_cs_fence fence[WILDCAT_CS_FENCES];
+   unsigned fence_head;		/* next free slot */
+   unsigned fence_count;
+   /* Times a submission had to wait because the write cursor lapped the
+    * engine.  Nonzero means the arena is too small for this workload. */
+   unsigned bo_stalls;
 
    /* Latest sequences returned by the kernel, for diagnostics. */
    uint64_t last_draw_seq;
    uint64_t last_render_seq;
+
+   /* Submission accounting: how many DRAW ioctls actually went out, and why
+    * the batch was cut.  These are what say whether batching is working. */
+   unsigned submit_count;
+   unsigned batch_full_entries;
+   unsigned batch_full_words;
+   unsigned batch_boundary;
+   unsigned batch_draws_max;
+   /* Wall time inside the DRAW submit ioctl and its wait.  Owned here because
+    * batching moves the submission away from the draw that caused it. */
+   int64_t submit_ns;
 
    /* Work has been submitted whose fragments have not been drained yet. */
    bool render_pending;
@@ -237,6 +318,18 @@ bool wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices);
 /* Append the flush trailer, upload and submit as DRM_WILDCAT_SUBMIT_DRAW,
  * then wait for the source-consumed fence.  Returns 0 on success. */
 int wildcat_cs_submit(struct wildcat_cs *cs);
+
+/* True when committed primitives are waiting in the stream for a submission. */
+bool wildcat_cs_batch_pending(const struct wildcat_cs *cs);
+
+/*
+ * Submit whatever the batch holds, if anything.  Returns 0 when there was
+ * nothing to do as well as on a successful submission, so a caller that merely
+ * needs prior draws to have reached the kernel can call it unconditionally.
+ * Every operation below already does; it is public for the layers above that
+ * take a shortcut around them (the softpipe divert, a framebuffer rebind).
+ */
+int wildcat_cs_flush(struct wildcat_cs *cs);
 
 /* DRM_WILDCAT_SUBMIT_FINISH plus DRM_WILDCAT_WAIT_RENDER: drain the fragment
  * pipeline for everything submitted so far.  Returns 0 on success. */
