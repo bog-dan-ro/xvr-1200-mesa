@@ -723,6 +723,39 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
    if (ret) {
       mesa_logw("wildcat: SUBMIT/DRAW failed: %s\n", strerror(errno));
+      /*
+       * EINVAL means the kernel validator refused a typed entry, and it does
+       * not say which.  Print the entry table once so the offending packet can
+       * be named without reloading the module with a debug print in it.
+       */
+      if (errno == EINVAL) {
+         static bool announced = false;
+
+         if (!announced) {
+            announced = true;
+            mesa_logw("wildcat: rejected stream has %u words in %u entries:\n",
+                      cs->stream.count, cs->stream.entry_count);
+            for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
+               mesa_logw("wildcat:   entry %2u type %2u flags %#x "
+                         "offset %4u words %3u hdr %08x\n",
+                         i, entries[i].type, entries[i].flags,
+                         entries[i].offset_words, entries[i].words,
+                         entries[i].offset_words < cs->stream.count ?
+                         cs->words[entries[i].offset_words] : 0);
+               for (uint32_t w = 0; w < entries[i].words &&
+                    entries[i].offset_words + w < cs->stream.count; w += 6) {
+                  char line[128];
+                  int len = 0;
+
+                  for (uint32_t k = w; k < w + 6 && k < entries[i].words &&
+                       entries[i].offset_words + k < cs->stream.count; k++)
+                     len += snprintf(line + len, sizeof(line) - len, " %08x",
+                                     cs->words[entries[i].offset_words + k]);
+                  mesa_logw("wildcat:     [%3u]%s\n", w, line);
+               }
+            }
+         }
+      }
       return ret;
    }
    cs->last_draw_seq = submit.out_sequence;
