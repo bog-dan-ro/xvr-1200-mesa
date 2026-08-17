@@ -260,19 +260,27 @@ struct wildcat_vbuf_render {
     */
    struct pipe_resource *native_color;
 
-   /* softpipe's own rasterize stage and backend, kept alive but unused so the
-    * software path stays available for a future per-draw fallback. */
+   /* softpipe's own rasterize stage, kept alive for off-screen blits and any
+    * future per-draw fallback. */
    struct draw_stage *fallback_stage;
+   struct draw_stage *native_stage;
 
    /* True when the last emitted draw flipped y; the readback has to undo
     * exactly what the draw did. */
    bool last_flip_y;
+
+   /* pipe->blit may use the draw module to render into an off-screen texture.
+    * That draw must stay on softpipe: the native backend only has the live
+    * scanout as a physical destination. */
+   bool software_blit;
 
    void *(*fallback_texture_map)(struct pipe_context *pipe,
                                  struct pipe_resource *resource,
                                  unsigned level, unsigned usage,
                                  const struct pipe_box *box,
                                  struct pipe_transfer **out_transfer);
+   void (*fallback_blit)(struct pipe_context *pipe,
+                         const struct pipe_blit_info *info);
    void (*fallback_flush)(struct pipe_context *pipe,
                           struct pipe_fence_handle **fence, unsigned flags);
    void (*fallback_clear)(struct pipe_context *pipe, unsigned buffers,
@@ -475,11 +483,18 @@ wildcat_vbuf_render(struct vbuf_render *vbr)
 static void wildcat_vbuf_destroy(struct vbuf_render *vbr);
 static void wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr);
 
+/* draw->render temporarily points back at softpipe during an off-screen blit.
+ * Keep the owning Wildcat context reachable by the nested pipe hooks on that
+ * same thread until the native draw backend is restored. */
+static thread_local struct wildcat_vbuf_render *wildcat_software_blit_wvr;
+
 /*
  * Recover the backend from a pipe_context.  The draw module owns it — it is
  * draw->render, which is what draw_set_render() installed — so no separate
- * per-context bookkeeping is needed.  The destroy hook identifies it as ours
- * rather than softpipe's.
+ * per-context bookkeeping is normally needed.  The destroy hook identifies it
+ * as ours rather than softpipe's.  The synchronous software-blit exception is
+ * carried in thread-local storage because draw->render is deliberately swapped
+ * to softpipe's backend for that interval.
  */
 static struct wildcat_vbuf_render *
 wildcat_vbuf_from_pipe(struct pipe_context *pipe)
@@ -487,8 +502,12 @@ wildcat_vbuf_from_pipe(struct pipe_context *pipe)
    struct draw_context *draw = softpipe_context(pipe)->draw;
    struct vbuf_render *render = draw ? draw->render : NULL;
 
-   if (!render || render->destroy != wildcat_vbuf_destroy)
+   if (!render || render->destroy != wildcat_vbuf_destroy) {
+      if (wildcat_software_blit_wvr &&
+          &wildcat_software_blit_wvr->softpipe->pipe == pipe)
+         return wildcat_software_blit_wvr;
       return NULL;
+   }
    return wildcat_vbuf_render(render);
 }
 
@@ -1578,6 +1597,15 @@ wildcat_vbuf_tex_release_all(struct wildcat_vbuf_render *wvr)
 {
    for (unsigned i = 0; i < WILDCAT_TEX_CACHE_SLOTS; i++)
       if (wvr->tex_cache[i].res)
+         wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
+}
+
+static void
+wildcat_vbuf_tex_invalidate_resource(struct wildcat_vbuf_render *wvr,
+                                     struct pipe_resource *resource)
+{
+   for (unsigned i = 0; i < WILDCAT_TEX_CACHE_SLOTS; i++)
+      if (wvr->tex_cache[i].res == resource)
          wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
 }
 
@@ -3618,6 +3646,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
+   if (wvr && wvr->software_blit) {
+      wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                             num_draws);
+      return;
+   }
+
    if (wvr && wildcat_hwtl_enabled() && num_draws == 1 && !indirect &&
        draws[0].count && info->instance_count) {
       struct softpipe_context *sp = wvr->softpipe;
@@ -4023,7 +4057,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    requested_write = usage & PIPE_MAP_WRITE;
-   fill = (usage & PIPE_MAP_READ) &&
+   fill = !wvr->software_blit && (usage & PIPE_MAP_READ) &&
           wildcat_readback_plan(wvr, resource, level, box, &map, off,
                                 &fmt_has_alpha);
    if (fill)
@@ -4037,6 +4071,97 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    if (ptr && requested_write)
       wildcat_vbuf_invalidate_native_color(wvr, resource);
    return ptr;
+}
+
+static void
+wildcat_sync_blit_source(struct pipe_context *pipe,
+                         struct wildcat_vbuf_render *wvr,
+                         const struct pipe_blit_info *info)
+{
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box = info->src.box;
+   void *ptr;
+
+   if (wvr->native_color != info->src.resource)
+      return;
+
+   /* A negative blit extent describes a flip.  A transfer box cannot carry
+    * that encoding, so map the same interval with a positive extent; the
+    * saved softpipe blitter will still apply the original flip afterwards. */
+   if (box.width < 0) {
+      box.x += box.width;
+      box.width = -box.width;
+   }
+   if (box.height < 0) {
+      box.y += box.height;
+      box.height = -box.height;
+   }
+   if (box.depth < 0) {
+      box.z += box.depth;
+      box.depth = -box.depth;
+   }
+   if (!box.width || !box.height || !box.depth)
+      return;
+
+   ptr = pipe->texture_map(pipe, info->src.resource, info->src.level,
+                           PIPE_MAP_READ, &box, &transfer);
+   if (ptr)
+      pipe->texture_unmap(pipe, transfer);
+}
+
+/*
+ * Keep Gallium's internal off-screen blits off the native draw backend.
+ *
+ * CopyTexImage is one such blit: softpipe temporarily renders a textured quad
+ * into the new texture.  Letting our draw hook consume that quad puts its
+ * pixels on the physical scanout instead and leaves the texture backing
+ * untouched.  A blit whose destination is already the current framebuffer is
+ * still an on-screen operation and retains the native path.
+ */
+static void
+wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *fb;
+   bool dst_bound = false;
+
+   if (!wvr)
+      return;
+
+   fb = &wvr->softpipe->framebuffer;
+   for (unsigned i = 0; i < fb->nr_cbufs; i++)
+      if (fb->cbufs[i].texture == info->dst.resource) {
+         dst_bound = true;
+         break;
+      }
+   if (fb->zsbuf.texture == info->dst.resource)
+      dst_bound = true;
+
+   if (dst_bound) {
+      wvr->fallback_blit(pipe, info);
+      return;
+   }
+
+   wildcat_sync_blit_source(pipe, wvr, info);
+
+   /* The saved pipe hook alone is insufficient: softpipe's blitter eventually
+    * calls pipe->draw_vbo, and the draw module also retains the rasterize stage
+    * installed by this backend.  Switch both pieces for the duration. */
+   wvr->software_blit = true;
+   wildcat_software_blit_wvr = wvr;
+   draw_set_rasterize_stage(wvr->softpipe->draw, wvr->fallback_stage);
+   draw_set_render(wvr->softpipe->draw, wvr->softpipe->vbuf_backend);
+   wvr->fallback_blit(pipe, info);
+   draw_set_rasterize_stage(wvr->softpipe->draw, wvr->native_stage);
+   draw_set_render(wvr->softpipe->draw, &wvr->base);
+   wildcat_software_blit_wvr = NULL;
+   wvr->software_blit = false;
+
+   /* Render-to-texture writes do not increment softpipe_resource::timestamp.
+    * Drop any resident hardware view explicitly so its next use maps the
+    * freshly flushed software destination instead of false-hitting old texels. */
+   wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
+   wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
 }
 
 static void
@@ -4199,11 +4324,14 @@ wildcat_vbuf_install(struct pipe_context *context)
    draw_wide_line_threshold(softpipe->draw, 10000000.0f);
 
    wvr->fallback_stage = softpipe->vbuf;
+   wvr->native_stage = stage;
    draw_set_rasterize_stage(softpipe->draw, stage);
    draw_set_render(softpipe->draw, &wvr->base);
 
    wvr->fallback_texture_map = context->texture_map;
    context->texture_map = wildcat_texture_map;
+   wvr->fallback_blit = context->blit;
+   context->blit = wildcat_blit;
    wvr->fallback_flush = context->flush;
    context->flush = wildcat_flush;
    wvr->fallback_clear = context->clear;
