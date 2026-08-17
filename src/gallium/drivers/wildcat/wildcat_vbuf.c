@@ -3719,7 +3719,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (wvr) {
       struct softpipe_context *sp = wvr->softpipe;
       const struct pipe_framebuffer_state *fb = &sp->framebuffer;
+      const struct pipe_blend_state *blend = sp->blend;
       const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
+      bool logicop = blend && blend->logicop_enable;
       bool stencil = dsa && dsa->stencil[0].enabled;
       bool samples_depth;
       bool writes_depth;
@@ -3734,14 +3736,17 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       writes_depth = sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
 
-      if (stencil || writes_depth || samples_depth || software_color) {
+      if (logicop || stencil || writes_depth || samples_depth ||
+          software_color) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
 
          wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
 
-         /* A mapped DrawPixels stencil image exists only in softpipe's zs
+         /* A logic operation reads and modifies destination color, so it must
+          * share one coherent color resource with the draw.  A mapped
+          * DrawPixels stencil image exists only in softpipe's zs
           * resource; there is no proved upload from that backing store to the
           * hardware stencil allocation.  Likewise, the fixed-function native
           * backend cannot consume a fragment shader depth export or a depth
