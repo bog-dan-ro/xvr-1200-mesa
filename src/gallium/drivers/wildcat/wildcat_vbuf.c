@@ -160,6 +160,7 @@ struct wc_hwtl_cache {
    unsigned csize;
    uint32_t chash;
    bool clamp;
+   unsigned tex_unit;
    unsigned nin;
    int pos_slot, col_slot, tex_slot;
 };
@@ -224,6 +225,9 @@ struct wildcat_vbuf_render {
 
    struct softpipe_context *softpipe;
    bool have_texcoord;
+   /* Logical fragment sampler whose state and coordinates are lowered onto
+    * the one reconstructed hardware texture path. */
+   unsigned texture_unit;
    bool warned_unsupported_tex;
    bool warned_readback;
    /* Texcoord scale onto the uploaded power-of-two image; 1.0 when the
@@ -684,16 +688,19 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
 
    /*
-    * Texture coordinate 0, only while a sampler view is bound.  The IVA packer
+    * Texture coordinate for the selected logical sampler, only while a sampler
+    * view is bound.  The IVA packer
     * puts the texcoord in the two LEADING floats of the hardware vertex, but
     * the draw module's layout is ours to choose, so it stays last here and
     * wildcat_vbuf_pack_vertex moves it to the front.
     */
    wvr->have_texcoord = false;
    if (wildcat_cs_textured(&wvr->cs)) {
-      slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD, 0);
+      slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                     wvr->texture_unit);
       if (slot < 0)
-         slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC, 0);
+         slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                        wvr->texture_unit);
       if (slot >= 0) {
          wvr->have_texcoord = true;
          draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
@@ -1838,7 +1845,7 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
 
 static bool
 wildcat_vbuf_texture_replace_shader(
-   const struct sp_fragment_shader_variant *fs)
+   const struct sp_fragment_shader_variant *fs, unsigned texture_unit)
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
@@ -1853,7 +1860,8 @@ wildcat_vbuf_texture_replace_shader(
    if (info->processor != MESA_SHADER_FRAGMENT ||
        info->num_inputs != 1 || info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
-       info->samplers_declared != 1 || info->const_buffers_declared != 0 ||
+       info->samplers_declared != (1u << texture_unit) ||
+       info->const_buffers_declared != 0 ||
        info->immediate_count != 0 || info->uses_kill ||
        (info->num_instructions != 2 && info->num_instructions != 3) ||
        info->opcode_count[TGSI_OPCODE_TEX] +
@@ -1897,7 +1905,7 @@ wildcat_vbuf_texture_replace_shader(
                  inst->Src[0].Register.Index ==
                     (coord_move ? coord_temp : 0) &&
                  inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
-                 inst->Src[1].Register.Index == 0;
+                 inst->Src[1].Register.Index == texture_unit;
       } else if (instruction == (coord_move ? 2u : 1u)) {
          match = op->Opcode == TGSI_OPCODE_END &&
                  op->NumDstRegs == 0 && op->NumSrcRegs == 0;
@@ -1912,7 +1920,7 @@ wildcat_vbuf_texture_replace_shader(
 
 static bool
 wildcat_vbuf_bitmap_mask_shader(
-   const struct sp_fragment_shader_variant *fs)
+   const struct sp_fragment_shader_variant *fs, unsigned texture_unit)
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
@@ -1926,7 +1934,8 @@ wildcat_vbuf_bitmap_mask_shader(
    if (info->processor != MESA_SHADER_FRAGMENT ||
        info->num_inputs != 1 || info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
-       info->samplers_declared != 1 || info->const_buffers_declared != 1 ||
+       info->samplers_declared != (1u << texture_unit) ||
+       info->const_buffers_declared != 1 ||
        info->immediate_count != 2 || info->num_instructions != 6 ||
        !info->uses_kill ||
        info->opcode_count[TGSI_OPCODE_TEX] != 1 ||
@@ -1975,7 +1984,7 @@ wildcat_vbuf_bitmap_mask_shader(
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Src[0].Register.File == TGSI_FILE_INPUT &&
                  inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
-                 inst->Src[1].Register.Index == 0;
+                 inst->Src[1].Register.Index == texture_unit;
          temporary = inst->Dst[0].Register.Index;
          break;
       case 1:
@@ -2098,6 +2107,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    unsigned level, width, height, depth, logical_w, logical_h, logical_d;
    unsigned pot_w, pot_h, pot_d, pipe_wrap_s, pipe_wrap_t, pipe_wrap_r;
    unsigned generation, map_count, first_layer, mirror_axes;
+   unsigned texture_unit;
    size_t plane_bytes, map_bytes, total_bytes;
    float s_scale, t_scale, r_scale, s_bias, t_bias, r_bias;
    bool converted = true, mirror_s, mirror_t, mirror_r;
@@ -2111,24 +2121,31 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
     * stale bindings the shader never samples), so a view-keyed decision kept
     * the unit sampling on untextured draws -- observed on hardware as
     * yellow*cyan (00/ff/00) on the teardown gate.  The fixed-function
-    * fragment program st generates samples unit 0 iff GL texturing is
-    * enabled, so its declared-samplers mask is the authority.  The upload
+    * fragment program st declares exactly the enabled logical unit, so its
+    * declared-samplers mask is the authority.  A lone unit 0 or unit 1 is
+    * lowered onto the reconstructed physical path as one closed state/coord
+    * pair; simultaneous samplers remain unsupported.  The upload
     * cache is deliberately kept: the allocation is still resident and a
     * later re-enable of the same image must not re-upload it.
     */
-   if (!sp->fs_variant || !(sp->fs_variant->info.samplers_declared & 1)) {
+   if (!sp->fs_variant ||
+       (sp->fs_variant->info.samplers_declared != 1 &&
+        sp->fs_variant->info.samplers_declared != 2)) {
       wildcat_cs_disable_texture(&wvr->cs);
       return;
    }
+   texture_unit = sp->fs_variant->info.samplers_declared == 2;
+   wvr->texture_unit = texture_unit;
 
-   if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > 0)
-      view = sp->sampler_views[MESA_SHADER_FRAGMENT][0];
-   if (sp->num_samplers[MESA_SHADER_FRAGMENT] > 0)
-      samp = sp->samplers[MESA_SHADER_FRAGMENT][0];
+   if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > texture_unit)
+      view = sp->sampler_views[MESA_SHADER_FRAGMENT][texture_unit];
+   if (sp->num_samplers[MESA_SHADER_FRAGMENT] > texture_unit)
+      samp = sp->samplers[MESA_SHADER_FRAGMENT][texture_unit];
    if (view && view->format == PIPE_FORMAT_R8_UNORM &&
-       wildcat_vbuf_bitmap_mask_shader(sp->fs_variant))
+       wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, texture_unit))
       mode = WILDCAT_TEX_MODE_BITMAP_MASK;
-   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant) ?
+   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant,
+                                                   texture_unit) ?
                  WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
    /* A pure sample-to-output shader consumes the sampler view's already
     * decoded and swizzled RGBA vector, so its hardware equivalent is RGBA
@@ -2138,10 +2155,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
                         WC3C_TEX_BASE_RGBA;
 
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: sync_texture views=%u view=%p tex=%p enabled=%u "
+      mesa_logw("wildcat: sync_texture unit=%u views=%u view=%p tex=%p enabled=%u "
                 "target=%u format=%u level=%u layer=%u mode=%u env=%u "
                 "base=%u\n",
-                sp->num_sampler_views[MESA_SHADER_FRAGMENT], (void *)view,
+                texture_unit, sp->num_sampler_views[MESA_SHADER_FRAGMENT],
+                (void *)view,
                 (void *)(view ? view->texture : NULL),
                 wvr->cs.texture.enabled, view ? view->target : 0,
                 view ? view->format : 0,
@@ -3172,6 +3190,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       key.cptr = cb->ptr;
       key.csize = cb->size;
       key.clamp = rast->clamp_vertex_color;
+      key.tex_unit = wvr->texture_unit;
       if (cb->ptr && cb->size && cb->size <= WC_HWTL_MAX_CONST_BYTES)
          key.chash = wc_hwtl_hash(cb->ptr, cb->size);
 
@@ -3180,6 +3199,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
           key.csize == wvr->hwtl_cache.csize &&
           key.chash == wvr->hwtl_cache.chash &&
           key.clamp == wvr->hwtl_cache.clamp &&
+          key.tex_unit == wvr->hwtl_cache.tex_unit &&
           key.csize <= WC_HWTL_MAX_CONST_BYTES) {
          nin = wvr->hwtl_cache.nin;
          pos = wvr->hwtl_pos;
@@ -3207,9 +3227,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
    /* Extracted whether or not texturing is on, so `textured` need not be part
     * of the cache key; it only decides whether the result is used. */
-   tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD, 0);
+   tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                      wvr->texture_unit);
    if (tex_slot < 0)
-      tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC, 0);
+      tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                         wvr->texture_unit);
    if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT ||
        !wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos) || !pos.linear) {
       wildcat_hwtl_fallback(wvr, "position is not an affine function of one "
