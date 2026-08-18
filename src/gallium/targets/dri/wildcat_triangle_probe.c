@@ -51,6 +51,7 @@
 #include "pipe/p_screen.h"
 #include "pipe/p_state.h"
 #include "util/blend.h"
+#include "util/format/u_format.h"
 #include "util/u_draw.h"
 #include "util/u_draw_quad.h"
 #include "util/u_inlines.h"
@@ -614,6 +615,16 @@ main(int argc, char **argv)
    printf("target=%ux%u native=%s\n", target_width, target_height,
           native ? native : "0");
    printf("fragment=%u\n", fragment_state);
+   /*
+    * The render target's alpha-ness, which the driver turns into
+    * wc3c_fragment_state::alpha_buffer and which therefore decides both the
+    * destination-alpha word and whether vertices carry alpha at all.  Reported
+    * rather than assumed by check_mesa_draw_stream.py: it is this probe's own
+    * choice of format (create_target), so the checker deriving it from here is
+    * still deriving the stream independently of the emitter.
+    */
+   printf("alpha_buffer=%u\n",
+          util_format_has_alpha(PIPE_FORMAT_R8G8B8A8_UNORM) ? 1u : 0u);
    pass = draw_triangle(screen, context);
 
    /*
