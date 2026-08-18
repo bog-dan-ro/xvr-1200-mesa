@@ -9,7 +9,7 @@
 #endif
 
 #define DRM_WILDCAT_ABI_MAJOR	1
-#define DRM_WILDCAT_ABI_MINOR	26	/* ABI 1.26: two units with fragment state */
+#define DRM_WILDCAT_ABI_MINOR	28	/* ABI 1.28: TEX_UPLOAD streams a large map */
 
 #define DRM_WILDCAT_UCODE_NONE		0
 #define DRM_WILDCAT_UCODE_PASSTHROUGH	1
@@ -86,6 +86,35 @@
  *
  * So the two feature bits mean "usable" only from 1.26 up; a client that wants
  * two units through anything resembling GL must check the minor as well.
+ *
+ * ABI 1.27 carries no new feature bit either: it widens the per-attribute
+ * primitive's accepted position word to the CULLING execution routine.
+ *
+ * 1.25 and 1.26 pinned the routine field to 0x20, the non-culling two-unit
+ * routine, because that is what a capture contained.  The vendor selects it from
+ * __TC3VertexFunctionTable[vertex-state mask] and culling is mask bit 8, so the
+ * culling two-unit routine is [0x8c] = 0x22 -- and the per-attribute producer
+ * takes the word from the same table every other producer does (the chain is
+ * cited above wc3c_emit_triangles_attr_exec in wildcat_3d_client.h).  Without
+ * this, a GL client had to keep every two-unit draw with GL_CULL_FACE enabled off
+ * the hardware path entirely.
+ *
+ * A client that wants to emit routine 0x22 must therefore require minor >= 27;
+ * against 1.26 the submission is refused, not silently drawn uncalled.
+ *
+ * ABI 1.28 carries no new feature bit: TEX_UPLOAD's size ceiling moves from the
+ * driver's 2 MiB DMA bounce buffer to what the sampler can actually describe,
+ * 2048 x 2048 x 4 bytes, and get_info.max_texture_bytes reports it.  A map that
+ * does not fit one bounce is streamed as several PassThrough segments, which is
+ * the vendor's own split (C3RestoreMap@0002699f, quoted in
+ * wc3d_build_texture_upload); the header and address are sent once and further
+ * segments carry only an envelope word and more texels.  TEX_READBACK keeps the
+ * bounce-sized ceiling, because its device-to-host transfer lands the whole map
+ * at once (C3SaveMap@000266db does the same), so max_texture_bytes is now an
+ * upload limit only.
+ *
+ * A client needs no new check: it already sizes its uploads from
+ * max_texture_bytes.  On an older kernel it simply sees the smaller number.
  */
 
 /*

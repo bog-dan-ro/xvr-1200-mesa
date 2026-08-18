@@ -164,8 +164,19 @@ wildcat_screen_create(struct sw_winsys *winsys,
     * failures.  GL 1.3 requires only 64, so 2048 is both honest and ample.
     */
    caps->max_texture_2d_size = 2048;
-   caps->max_texture_3d_levels = 12;	/* 2048 = 1 << 11, so 12 levels */
-   caps->max_texture_cube_levels = 12;
+   caps->max_texture_cube_levels = 12;	/* each face is its own 2D map */
+   /*
+    * A 3D texture is ONE map, so the per-map upload ceiling bounds it as a
+    * volume rather than as an area.  ABI 1.28 raised that ceiling to what the
+    * sampler can describe -- 2048 x 2048 x 4 = 16 MiB -- which a 3D texture
+    * reaches at 128 (128^3 x 4 = 8 MiB; 256^3 x 4 = 64 MiB does not fit).
+    *
+    * Claiming 2048 here is what made piglit's max-texture-size ask the host for
+    * a 1024 x 1024 x 1024 x 16 = 17 GiB mapping and fill the kernel log with
+    * __vm_enough_memory failures -- the one dmesg-warn in every curated run.
+    * GL 1.2 requires only 16.
+    */
+   caps->max_texture_3d_levels = 8;	/* 128 = 1 << 7, so 8 levels */
 
    wildcat_resource_screen_init(screen);
    wildcat_fence_screen_init(screen);

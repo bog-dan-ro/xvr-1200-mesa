@@ -85,6 +85,8 @@
 #include "util/u_memory.h"
 #include "util/u_prim.h"
 #include "util/format/u_format.h"
+#include "util/u_pack_color.h"
+#include "util/u_surface.h"
 
 #include "wildcat_cs.h"
 #include "wildcat_screen.h"
@@ -118,6 +120,10 @@
  * limit.
  */
 #define WILDCAT_TEX_CACHE_SLOTS 1024
+
+/* Deferred colour clears, one slot per colour resource; see struct
+ * wildcat_shadow_clear. */
+#define WILDCAT_SHADOW_CLEAR_SLOTS 4u
 
 /*
  * Hardware-T&L probe geometry.  Fixed-function GL 1.x uses position, colour,
@@ -396,9 +402,25 @@ struct wildcat_vbuf_render {
     * MPixel/s the hardware CLEAR does.  See
     * findings/profile/q3_profile_2026-08-17.md.
     */
-   bool shadow_color_clear_pending;
-   union pipe_color_union shadow_color_clear_value;
-   uint32_t shadow_color_clear_mask;
+   /*
+    * ONE ENTRY PER RESOURCE, not one per context.  A deferred clear belongs to
+    * the resource that was bound when it was deferred, and a double-buffered
+    * GLX client alternates between two of them: the winsys exchanges the
+    * resources on every SwapBuffers, so a single slot is overwritten by the
+    * next frame's clear and the previous buffer's clear is lost.  That is
+    * exactly what `gl-1.0-swapbuffers-behavior` and `gl-1.0-front-invalidate-
+    * back` caught -- both clear one buffer, swap, and read the other.
+    *
+    * Four slots cover a double- or triple-buffered chain plus an FBO with room
+    * to spare, so in practice an entry is refreshed by the next clear of the
+    * same resource and never evicted.  A game therefore still pays nothing:
+    * nothing ever reads its colour shadow, so nothing ever materialises one.
+    */
+   struct wildcat_shadow_clear {
+      struct pipe_resource *res;	/* referenced while pending */
+      union pipe_color_union value;
+      uint32_t mask;
+   } shadow_color[WILDCAT_SHADOW_CLEAR_SLOTS];
 
    /* softpipe's own rasterize stage, kept alive for off-screen blits and any
     * future per-draw fallback. */
@@ -791,6 +813,12 @@ wildcat_shadow_depth_enabled(void)
  * the old and new behaviour can be A/B'd on one build and there is an escape
  * hatch if a path turns out to depend on the shadow carrying the clear colour
  * without asking for it.
+ *
+ * The deferral it turns off is worth about 2% of a Quake III frame, measured as
+ * an interleaved same-build A/B: 32.9 / 33.6 fps deferred against 32.7 / 32.5
+ * filled.  It is kept, and made correct instead -- see struct
+ * wildcat_shadow_clear, which is one deferral PER RESOURCE rather than one per
+ * context.  A single slot lost the previous buffer's clear on every SwapBuffers.
  */
 static bool
 wildcat_shadow_color_enabled(void)
@@ -1723,6 +1751,22 @@ wildcat_vbuf_clear_write_mask(unsigned mask, bool alpha_buffer)
    return canonical;
 }
 
+/*
+ * Does the bound framebuffer have more than one sample per pixel?  Only
+ * pipe_resource::nr_samples answers this: pipe_framebuffer_state::samples is
+ * set for a no-attachment framebuffer only.
+ */
+static bool
+wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; i++)
+      if (fb->cbufs[i].texture && fb->cbufs[i].texture->nr_samples > 1)
+         return true;
+   return fb->zsbuf.texture && fb->zsbuf.texture->nr_samples > 1;
+}
+
 static bool
 wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                             struct wc3c_fragment_state *state)
@@ -1811,8 +1855,21 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    if (blend->logicop_enable)
       return wildcat_vbuf_fragment_unsupported(wvr,
          "color logic operations are not exposed");
-   if (blend->alpha_to_coverage || blend->alpha_to_one ||
-       blend->advanced_blend_func)
+   /*
+    * SAMPLE_ALPHA_TO_COVERAGE and SAMPLE_ALPHA_TO_ONE are multisample fragment
+    * operations: GL performs them only when SAMPLE_BUFFERS is one, so on a
+    * single-sample framebuffer they are defined no-ops rather than state this
+    * backend has to implement.  Refusing them dropped the whole batch, so the
+    * draw never landed at all -- which is exactly what
+    * `spec@!opengl 1.1@gl-1.3-alpha_to_coverage_nop` asserts against: it checks
+    * GL_SAMPLES and GL_SAMPLE_BUFFERS are 0, enables
+    * GL_SAMPLE_ALPHA_TO_COVERAGE, and requires all 129 quads of decreasing
+    * alpha to draw.  A framebuffer that really is multisampled is still
+    * refused.
+    */
+   if (blend->advanced_blend_func ||
+       ((blend->alpha_to_coverage || blend->alpha_to_one) &&
+        wildcat_vbuf_framebuffer_multisampled(wvr)))
       return wildcat_vbuf_fragment_unsupported(wvr,
          "multisample or advanced blending is not exposed");
    if (blend->independent_blend_enable && blend->max_rt)
@@ -5160,25 +5217,151 @@ wildcat_vbuf_draw_samples_depth(const struct softpipe_context *sp)
    return false;
 }
 
+/* The pending deferral for `res`, or NULL. */
+static struct wildcat_shadow_clear *
+wildcat_shadow_clear_find(struct wildcat_vbuf_render *wvr,
+                          const struct pipe_resource *res)
+{
+   if (!res)
+      return NULL;
+   for (unsigned i = 0; i < WILDCAT_SHADOW_CLEAR_SLOTS; i++)
+      if (wvr->shadow_color[i].res == res)
+         return &wvr->shadow_color[i];
+   return NULL;
+}
+
+/* A slot holding no deferral, or NULL if every one is busy. */
+static struct wildcat_shadow_clear *
+wildcat_shadow_clear_free_slot(struct wildcat_vbuf_render *wvr)
+{
+   for (unsigned i = 0; i < WILDCAT_SHADOW_CLEAR_SLOTS; i++)
+      if (!wvr->shadow_color[i].res)
+         return &wvr->shadow_color[i];
+   return NULL;
+}
+
+/* Forget a deferral without running it: the caller knows the shadow is about to
+ * be overwritten with something better (hardware content), or that softpipe has
+ * just cleared the resource itself. */
+static void
+wildcat_shadow_clear_forget(struct wildcat_vbuf_render *wvr,
+                            struct pipe_resource *res)
+{
+   struct wildcat_shadow_clear *e = wildcat_shadow_clear_find(wvr, res);
+
+   if (e)
+      pipe_resource_reference(&e->res, NULL);
+}
+
+/*
+ * Run a deferral against a resource that is NOT the bound framebuffer.
+ *
+ * fallback_clear() always targets the current framebuffer, so it cannot be used
+ * here; fill the resource's own storage through a write map instead.  Only a
+ * clear whose write mask covers every channel is ever deferred (see
+ * wildcat_clear), so an unmasked fill is exact.
+ */
+static void
+wildcat_shadow_clear_fill_offscreen(struct pipe_context *pipe,
+                                    struct wildcat_vbuf_render *wvr,
+                                    struct wildcat_shadow_clear *e)
+{
+   struct pipe_resource *res = e->res;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box = {
+      .x = 0, .y = 0, .z = 0,
+      .width = res->width0,
+      .height = res->height0,
+      .depth = 1,
+   };
+   union util_color uc;
+   void *ptr;
+
+   ptr = wvr->fallback_texture_map(pipe, res, 0, PIPE_MAP_WRITE, &box,
+                                   &transfer);
+   if (ptr) {
+      util_pack_color(e->value.f, res->format, &uc);
+      util_fill_rect(ptr, res->format, transfer->stride, 0, 0,
+                     box.width, box.height, &uc);
+      pipe->texture_unmap(pipe, transfer);
+   }
+   pipe_resource_reference(&e->res, NULL);
+}
+
 /*
  * Run a colour clear that was deferred because the hardware was going to own
  * the buffer.  Call this before ANY path that reads softpipe's colour shadow.
  *
+ * `res` names the resource whose deferral to run; NULL means the bound colour
+ * attachment.  A deferral for the bound attachment goes through
+ * fallback_clear(), which is what softpipe's own tile cache expects; any other
+ * resource is filled through a map, because fallback_clear() cannot address it.
+ *
  * Deliberately ownership-neutral, unlike the depth version: a plain map for
  * reading must not transfer ownership to software, and the one caller that
  * really is taking ownership (the softpipe divert) already marks it after the
- * render.  Clearing the flag first keeps this idempotent.
+ * render.  Dropping the entry first keeps this idempotent.
  */
+static void
+wildcat_vbuf_materialize_shadow_color_res(struct pipe_context *pipe,
+                                          struct wildcat_vbuf_render *wvr,
+                                          struct pipe_resource *res)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   struct pipe_resource *bound =
+      fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
+   struct wildcat_shadow_clear *e;
+
+   if (!res)
+      res = bound;
+   e = wildcat_shadow_clear_find(wvr, res);
+   if (!e)
+      return;
+
+   if (res == bound) {
+      union pipe_color_union value = e->value;
+      uint32_t mask = e->mask;
+
+      pipe_resource_reference(&e->res, NULL);
+      wvr->fallback_clear(pipe, PIPE_CLEAR_COLOR0, mask, 0, NULL, &value,
+                          0.0, 0);
+   } else {
+      wildcat_shadow_clear_fill_offscreen(pipe, wvr, e);
+   }
+}
+
 static void
 wildcat_vbuf_materialize_shadow_color(struct pipe_context *pipe,
                                       struct wildcat_vbuf_render *wvr)
 {
-   if (!wvr->shadow_color_clear_pending)
-      return;
+   wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, NULL);
+}
 
-   wvr->shadow_color_clear_pending = false;
-   wvr->fallback_clear(pipe, PIPE_CLEAR_COLOR0, wvr->shadow_color_clear_mask,
-                       0, NULL, &wvr->shadow_color_clear_value, 0.0, 0);
+/*
+ * Record a deferral for `res`, evicting the least-recently-taken slot by
+ * running it if every slot is busy.  Refreshing the same resource replaces its
+ * value, which is what a second glClear of the same buffer means.
+ */
+static void
+wildcat_shadow_clear_defer(struct pipe_context *pipe,
+                           struct wildcat_vbuf_render *wvr,
+                           struct pipe_resource *res,
+                           const union pipe_color_union *value, uint32_t mask)
+{
+   struct wildcat_shadow_clear *e = wildcat_shadow_clear_find(wvr, res);
+
+   if (!e)
+      e = wildcat_shadow_clear_free_slot(wvr);
+   if (!e) {
+      /* Every slot is busy, which needs more distinct colour resources with an
+       * unread deferred clear than any client here produces.  Run slot 0's so
+       * its content is not silently lost, and take it. */
+      e = &wvr->shadow_color[0];
+      wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, e->res);
+   }
+   pipe_resource_reference(&e->res, res);
+   e->value = *value;
+   e->mask = mask;
 }
 
 static void
@@ -5348,7 +5531,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                pipe->texture_unmap(pipe, transfer);
                /* The shadow now holds the hardware's pixels, which is
                 * strictly better than the clear colour it was owed. */
-               wvr->shadow_color_clear_pending = false;
+               wildcat_shadow_clear_forget(wvr, color);
             }
          }
 
@@ -5540,7 +5723,16 @@ software_clear:
       if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH) &&
           !wildcat_shadow_depth_enabled())
          sw_buffers &= ~(unsigned)PIPE_CLEAR_DEPTH;
+      /*
+       * A masked clear is never deferred.  A deferral can end up being run
+       * against a resource that is no longer the bound framebuffer, and the
+       * only way to fill one of those is through its own map
+       * (wildcat_shadow_clear_fill_offscreen), which cannot honour a per-channel
+       * write mask.  Masked clears are rare; paying softpipe's fill for them
+       * keeps `masked-clear` exact.
+       */
       if (hw_clear_ok && (buffers & PIPE_CLEAR_COLOR0) &&
+          (color_clear_mask & PIPE_MASK_RGBA) == PIPE_MASK_RGBA &&
           !wildcat_shadow_color_enabled())
          sw_buffers &= ~(unsigned)PIPE_CLEAR_COLOR0;
       if (sw_buffers)
@@ -5554,11 +5746,13 @@ software_clear:
          wvr->shadow_depth_clear_value = depth;
       }
       if (sw_buffers & PIPE_CLEAR_COLOR0) {
-         wvr->shadow_color_clear_pending = false;
+         wildcat_shadow_clear_forget(
+            wvr, wvr->softpipe->framebuffer.nr_cbufs ?
+                 wvr->softpipe->framebuffer.cbufs[0].texture : NULL);
       } else if (hw_clear_ok && (buffers & PIPE_CLEAR_COLOR0)) {
-         wvr->shadow_color_clear_pending = true;
-         wvr->shadow_color_clear_value = *color;
-         wvr->shadow_color_clear_mask = color_clear_mask;
+         wildcat_shadow_clear_defer(
+            pipe, wvr, wvr->softpipe->framebuffer.cbufs[0].texture, color,
+            color_clear_mask);
       }
       if (!hw_clear_ok) {
          if (sw_buffers & PIPE_CLEAR_COLOR0)
@@ -5913,15 +6107,18 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * pixels, so a deferred clear must be materialised first.  When `fill` is
     * true the hardware content overwrites the shadow anyway, so the deferral
     * is simply dropped -- the same trade the depth readback makes.
+    *
+    * This is where a deferral aimed at a buffer that is no longer bound gets
+    * run, which is the whole reason the deferral is per resource: a
+    * double-buffered client clears the buffer it is about to leave, swaps, and
+    * then reads it.
     */
    if ((usage & PIPE_MAP_READ) && !wvr->software_render &&
-       wvr->shadow_color_clear_pending &&
-       wvr->softpipe->framebuffer.nr_cbufs &&
-       resource == wvr->softpipe->framebuffer.cbufs[0].texture) {
+       wildcat_shadow_clear_find(wvr, resource)) {
       if (fill)
-         wvr->shadow_color_clear_pending = false;
+         wildcat_shadow_clear_forget(wvr, resource);
       else
-         wildcat_vbuf_materialize_shadow_color(pipe, wvr);
+         wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, resource);
    }
 
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
@@ -5991,26 +6188,20 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       wildcat_screen_invalidate_scanout(wvr->screen);
 
    /*
-    * A deferred colour clear belongs to the surface that was bound when it was
-    * deferred.  fallback_clear() always targets the CURRENT framebuffer, so
-    * carrying the deferral across a rebind would paint the clear colour onto
-    * the wrong resource.  Materialise it against the outgoing framebuffer if
-    * the colour attachment is actually changing, and only then rebind.
+    * A rebind needs to do nothing to a deferred colour clear any more: the
+    * deferral is recorded against its own resource, so it survives the
+    * attachment change and is run by whatever first reads that resource.
+    *
+    * This code used to materialise it against the outgoing framebuffer, and to
+    * DROP it when the outgoing resource was hardware-owned -- on the reasoning
+    * that a read would be filled from the hardware instead.  That reasoning does
+    * not hold: wildcat_readback_plan() fills a read only for the resource that
+    * is currently cbufs[0], which is exactly the one the rebind moved away from.
+    * A double-buffered GLX client rebinds on every SwapBuffers, so the clear it
+    * aimed at the buffer it was leaving was lost every frame, and
+    * `gl-1.0-swapbuffers-behavior` and `gl-1.0-front-invalidate-back` both
+    * failed on it.
     */
-   if (wvr->shadow_color_clear_pending) {
-      struct pipe_resource *cur =
-         wvr->softpipe->framebuffer.nr_cbufs ?
-         wvr->softpipe->framebuffer.cbufs[0].texture : NULL;
-      struct pipe_resource *next =
-         fb && fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
-
-      if (cur != next) {
-         if (cur && wvr->native_color != cur)
-            wildcat_vbuf_materialize_shadow_color(pipe, wvr);
-         else
-            wvr->shadow_color_clear_pending = false;
-      }
-   }
 
    wvr->binding_framebuffer = true;
    wvr->fallback_set_framebuffer_state(pipe, fb);
@@ -6307,6 +6498,8 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    pipe_resource_reference(&wvr->software_color, NULL);
    pipe_resource_reference(&wvr->native_depth, NULL);
    pipe_resource_reference(&wvr->software_depth, NULL);
+   for (unsigned i = 0; i < WILDCAT_SHADOW_CLEAR_SLOTS; i++)
+      pipe_resource_reference(&wvr->shadow_color[i].res, NULL);
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
