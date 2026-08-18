@@ -201,6 +201,16 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->tex_pool_bytes = info->tex_pool_bytes;
    cs->multi_texture_supported =
       info->abi_major == 1 && info->abi_minor >= 15 && info->tex_pool_bytes;
+   /*
+    * The two feature bits are necessary but not sufficient: on 1.24 and 1.25 the
+    * validator refuses any two-unit stream that also carries depth or fragment
+    * state, which every GL draw does.  1.26 is the first kernel where the
+    * advertised feature is actually usable, so the minor is part of the test.
+    */
+   cs->two_unit_supported = cs->texture_supported &&
+      (features & DRM_WILDCAT_FEATURE_MULTITEXTURE) &&
+      (features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS) &&
+      info->abi_major == 1 && info->abi_minor >= 26;
    cs->bo_words = wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
@@ -346,7 +356,7 @@ wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
 }
 
 void
-wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
+wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
                         const uint32_t addresses[6], uint32_t width,
                         uint32_t height, uint32_t depth,
                         uint32_t min_filter, uint32_t mag_filter,
@@ -354,22 +364,23 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
                         uint32_t border_color, uint32_t env_mode,
                         uint32_t base_format)
 {
-   cs->texture.address = addresses[0];
-   memcpy(cs->texture.cube_address, &addresses[1],
-          sizeof(cs->texture.cube_address));
-   cs->texture.width = width;
-   cs->texture.height = height;
-   cs->texture.depth = depth;
-   cs->texture.target = target;
-   cs->texture.enabled = 1;
-   cs->texture.min_filter = min_filter;
-   cs->texture.mag_filter = mag_filter;
-   cs->texture.wrap_s = wrap_s;
-   cs->texture.wrap_t = wrap_t;
-   cs->texture.wrap_r = wrap_r;
-   cs->texture.border_color = border_color;
-   cs->texture.env_mode = env_mode;
-   cs->texture.base_format = base_format;
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+
+   tex->address = addresses[0];
+   memcpy(tex->cube_address, &addresses[1], sizeof(tex->cube_address));
+   tex->width = width;
+   tex->height = height;
+   tex->depth = depth;
+   tex->target = target;
+   tex->enabled = 1;
+   tex->min_filter = min_filter;
+   tex->mag_filter = mag_filter;
+   tex->wrap_s = wrap_s;
+   tex->wrap_t = wrap_t;
+   tex->wrap_r = wrap_r;
+   tex->border_color = border_color;
+   tex->env_mode = env_mode;
+   tex->base_format = base_format;
    /*
     * Gallium has no fixed-function texture environment: the GL state tracker
     * compiles glTexEnv into the fragment shader, so there is nothing to read
@@ -379,14 +390,26 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
 }
 
 void
+wildcat_cs_disable_texture_unit(struct wildcat_cs *cs, uint32_t unit)
+{
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+
+   tex->enabled = 0;
+   tex->width = 0;
+   tex->height = 0;
+   tex->depth = 0;
+   tex->address = 0;
+   memset(tex->cube_address, 0, sizeof(tex->cube_address));
+   /* Unit 1 alone is not a state the emitter builds, so unit 0 going away
+    * takes it with it rather than leaving an impossible pair behind. */
+   if (!unit)
+      wildcat_cs_disable_texture_unit(cs, 1);
+}
+
+void
 wildcat_cs_disable_texture(struct wildcat_cs *cs)
 {
-   cs->texture.enabled = 0;
-   cs->texture.width = 0;
-   cs->texture.height = 0;
-   cs->texture.depth = 0;
-   cs->texture.address = 0;
-   memset(cs->texture.cube_address, 0, sizeof(cs->texture.cube_address));
+   wildcat_cs_disable_texture_unit(cs, 0);
 }
 
 bool
@@ -395,9 +418,21 @@ wildcat_cs_textured(const struct wildcat_cs *cs)
    return cs->texture.enabled != 0;
 }
 
-static uint32_t
+uint32_t
+wildcat_cs_units(const struct wildcat_cs *cs)
+{
+   if (!cs->texture.enabled)
+      return 0;
+   return cs->texture1.enabled ? 2u : 1u;
+}
+
+uint32_t
 wildcat_cs_texcoords(const struct wildcat_cs *cs)
 {
+   /* Two units carry one (s,t) pair each; that is what the packed ABI 1.24
+    * layout and the per-attribute ABI 1.25 stream both mean by four. */
+   if (wildcat_cs_units(cs) == 2u)
+      return 4u;
    return cs->texture.enabled ?
       wc3c_tex_coord_components(cs->texture.target) : 0;
 }
@@ -594,6 +629,17 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES &&
        !cs->points_lines_supported)
       return -1;
+   /*
+    * Two units are triangle-list only.  The point and line execution tables
+    * were derived for one and three coordinates, so the kernel refuses a
+    * four-coordinate layout on either -- and it refuses the whole SUBMISSION,
+    * taking every batched draw with it.  Refusing here costs this one draw
+    * instead; the layer above keeps a two-sampler non-triangle draw off the
+    * two-unit path in the first place (wildcat_vbuf_sync_texture).
+    */
+   if (cs->texture1.enabled &&
+       cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES)
+      return -1;
 
    /*
     * Batching.  When primitives are already committed and another state block
@@ -641,16 +687,33 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       struct wc3c_fragment_state textured = *fragment;
 
       textured.texture = wildcat_cs_texture_vertex_bits(cs);
-      wc3c_emit_texture_state_raster(&cs->stream, &cs->texture, &textured,
-                                     &cs->primitive_raster);
+      textured.texture_units = wildcat_cs_units(cs);
+      wc3c_emit_texture_state_units(&cs->stream, &cs->texture,
+                                    cs->texture1.enabled ? &cs->texture1 : NULL,
+                                    &textured, &cs->primitive_raster);
       /* This block is what moves the validator's binding, so it is also what
-       * the NEXT appended state block has to declare. */
+       * the NEXT appended state block has to declare -- including bit 0x20,
+       * which the kernel checks against its own unit count on every VMODES
+       * packet, not just the first. */
       cs->stream_tex_bits = textured.texture == 1u ? 0x00060000u :
                             textured.texture;
+      if (textured.texture_units == 2u)
+         cs->stream_tex_bits |= 0x20u;
       cs->texture.prev_enabled = cs->texture.enabled;
+      /*
+       * Exactly the word wc3c_emit_texture_state_units builds for register 166,
+       * unit 1's shifted nibble and its 0x80000000 flag included.  Storing only
+       * unit 0's part would make the emitter's "register 27 actually changed"
+       * gate fire on every two-unit draw, which is not what the vendor does.
+       */
       cs->texture.prev_wrap = cs->texture.enabled ?
          wc3c_tex_repeat_mask(cs->texture.target, cs->texture.wrap_s,
                               cs->texture.wrap_t, cs->texture.wrap_r) : 0;
+      if (cs->texture.enabled && cs->texture1.enabled)
+         cs->texture.prev_wrap |= 0x80000000u |
+            (wc3c_tex_repeat_mask(WC3C_TEX_TARGET_2D, cs->texture1.wrap_s,
+                                  cs->texture1.wrap_t,
+                                  cs->texture1.wrap_r) << 4);
       if (cs->stream.failed)
          return -1;
    }
@@ -662,9 +725,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->polygon_offset_supported &&
        (wc3c_polygon_offset_armed(&cs->poly_offset) ||
         cs->poly_offset.prev_armed)) {
-      wc3c_emit_polygon_offset_state_raster(
+      /* Emitted AFTER the texture block and before the primitives, so it is one
+       * of the blocks whose routing word has to be the live one. */
+      wc3c_emit_polygon_offset_state_units(
          &cs->stream, &cs->poly_offset, cs->texture.enabled,
-         &cs->primitive_raster);
+         &cs->primitive_raster, wildcat_cs_units(cs));
       cs->poly_offset.prev_armed =
          wc3c_polygon_offset_armed(&cs->poly_offset);
       if (cs->stream.failed)
@@ -675,6 +740,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       struct wc3c_fragment_state textured = *fragment;
 
       textured.texture = wildcat_cs_texture_vertex_bits(cs);
+      /* The fragment block is the LAST thing to move the vertex mode, so it is
+       * the block that decides whether the two-unit routine survives; it has to
+       * recompose the same word the texture block did. */
+      textured.texture_units = wildcat_cs_units(cs);
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
@@ -710,6 +779,12 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
    uint32_t stride, iva;
 
+   /* The per-attribute stream interleaves four command words per vertex, so its
+    * cost is not the packed one; ask the emitter's own helper rather than
+    * restating it here. */
+   if (wildcat_cs_units(cs) == 2u)
+      return wc3c_triangles_attr_words(n_vertices, cs->rgba_vertices);
+
    if (!wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
                            &stride, &iva))
       return WILDCAT_CS_MAX_WORDS;
@@ -737,6 +812,21 @@ wildcat_cs_primitive_payload(struct wildcat_cs *cs, uint32_t n_vertices)
    if (!wildcat_cs_room_for(cs, n_vertices))
       return NULL;
 
+   /*
+    * The per-attribute stream cannot be packed in place -- a command word sits
+    * before every attribute -- so it stages instead and the emitter copies.  See
+    * struct wildcat_cs's attr_scratch.  The layout the caller writes is the same
+    * either way, which is what lets one packer feed both.
+    */
+   if (wildcat_cs_units(cs) == 2u) {
+      uint32_t floats, iva;
+
+      if (!wc3c_vertex_layout(4u, cs->rgba_vertices, &floats, &iva) ||
+          (size_t)n_vertices * floats > ARRAY_SIZE(cs->attr_scratch))
+         return NULL;
+      return (uint32_t *)(void *)cs->attr_scratch;
+   }
+
    /* Two framing words precede the packed vertices.  Do not advance count:
     * an attribute decoder may still decline the draw while filling this area. */
    return &cs->words[cs->stream.count + 2];
@@ -754,6 +844,48 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 {
    if (!wildcat_cs_room_for(cs, n_vertices))
       return -1;
+
+   /*
+    * Two units take the per-attribute stream, which is the ONLY one that carries
+    * two coordinate sets: the packed four-component code is a single projective
+    * (s,t,r,q) and unit 1 gets nothing from it, measured on hardware
+    * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).
+    * Its execution routine is fixed at 0x20 inside the emitter -- the same
+    * routine the STR path already proves -- so the cull selector does not enter
+    * here; culling itself still comes from the CLIPCULL packets.
+    */
+   if (wildcat_cs_units(cs) == 2u) {
+      uint32_t floats, iva;
+
+      if (!wc3c_vertex_layout(4u, cs->rgba_vertices, &floats, &iva))
+         return -1;
+      /*
+       * THE STAGED PAYLOAD IS BYTE-SWAPPED; UNDO THAT BEFORE THE EMITTER READS
+       * IT AS FLOATS.
+       *
+       * wildcat_pack_float writes stream-order (little-endian) words, because
+       * the packed emitters only ever memcpy the payload and never load a float
+       * from it -- worth a measured 7.8% of a frame.  This emitter is the one
+       * that breaks that assumption: it interleaves a command word before every
+       * attribute, so it reads each float and re-encodes it, and submit then
+       * swaps every word of the entry (the entry is deliberately absent from
+       * wildcat_cs_entry_carries_payload).  Handing it pre-swapped bytes put the
+       * little-endian encoding where a host-order word belongs and the hardware
+       * saw garbage positions: the draw was accepted and drew nothing.
+       *
+       * wildcat_le32 is its own inverse, so this converts back to host order and
+       * is a no-op on a little-endian host.
+       */
+      if (vertices == (const float *)(const void *)cs->attr_scratch) {
+         uint32_t *w = (uint32_t *)(void *)cs->attr_scratch;
+
+         for (uint32_t i = 0, n = n_vertices * floats; i < n; i++)
+            w[i] = wildcat_le32(w[i]);
+      }
+      wc3c_emit_triangles_attr(&cs->stream, vertices, n_vertices,
+                               cs->rgba_vertices);
+      return cs->stream.failed ? -1 : 0;
+   }
 
    /* The cull and target class pick the execution function as well as the
     * three cull packets.  Ordinary/2D masks select 0x10, 0x1a or 0x1b;

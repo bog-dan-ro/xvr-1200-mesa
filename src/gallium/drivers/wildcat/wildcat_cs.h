@@ -85,6 +85,17 @@ struct wildcat_cs {
     * a pipe_resource from a texel.
     */
    struct wc3c_texture_state texture;
+   /*
+    * Texture unit 1 (ABI 1.24).  Enabled only together with unit 0, only for a
+    * 2D target on both, and only for triangle lists -- every other combination
+    * the kernel refuses outright, so wildcat_cs_begin refuses it here rather
+    * than losing a whole submission to -EINVAL.
+    *
+    * The unit index IS the Cougar index (C3TexSetMasks' allocMask = 1 << unit,
+    * routed 0x5c000001 / 0x5c000002), so this is not a second slot in a pool: it
+    * is the other half of the chip sampling its own image.
+    */
+   struct wc3c_texture_state texture1;
    /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
    struct wc3c_polygon_offset_state poly_offset;
    bool polygon_offset_supported;
@@ -117,6 +128,31 @@ struct wildcat_cs {
     * kernel is older and only one texture can be live, at address 0. */
    uint64_t tex_pool_bytes;
    bool multi_texture_supported;
+   /*
+    * Two texture units in one pass (ABI 1.24) AND the per-attribute stream that
+    * feeds them independent coordinates (ABI 1.25).  Both are required together:
+    * 1.24 alone can bind two units but hands them one coordinate set, which is a
+    * different picture from what any two-sampler program asks for.
+    */
+   bool two_unit_supported;
+
+   /*
+    * Vertex staging for the per-attribute stream, and the reason it exists.
+    *
+    * The packed layouts let the caller pack straight into the future payload
+    * (wildcat_cs_primitive_payload), and wc3c_emit_primitive_iva then skips its
+    * memcpy because the bytes are already where they belong -- worth 17% of a
+    * frame once.  The per-attribute emitter CANNOT do that: it writes a command
+    * word before every attribute, so the floats are not contiguous in the
+    * stream.  So two units stage here and pay one copy of 10-11 floats per
+    * vertex, which findings/phase7_dri/multitexture_call_chain_2026-08-17.md
+    * section 10b measured as affordable against halving the fragment count.
+    *
+    * Sized for the largest primitive the hardware takes in the widest layout:
+    * [s0,t0,s1,t1,r,g,b,a,x,y,z].
+    */
+   float attr_scratch[WC3C_MAX_PRIM_TRI_VERTICES *
+		      WC3C_ST2_RGBA_FLOATS_PER_VERTEX];
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -258,9 +294,11 @@ bool wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t target,
                                uint32_t width, uint32_t height,
                                uint32_t depth);
 
-/* Point texture unit 0 at an allocation `wildcat_cs_tex_alloc` returned and
- * apply the GL sampler state for the next draws. */
-void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
+/* Point texture unit `unit` (0 or 1) at an allocation `wildcat_cs_tex_alloc`
+ * returned and apply the GL sampler state for the next draws.  Unit 1 is only
+ * ever consumed alongside an enabled unit 0; see struct wildcat_cs. */
+void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit,
+                             uint32_t target,
                              const uint32_t addresses[6], uint32_t width,
                              uint32_t height, uint32_t depth,
                              uint32_t min_filter, uint32_t mag_filter,
@@ -268,8 +306,20 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t target,
                              uint32_t wrap_r, uint32_t border_color,
                              uint32_t env_mode, uint32_t base_format);
 
-/* Turn texturing off for subsequent draws (keeps every allocation). */
+/* Turn one unit off for subsequent draws (keeps every allocation).  Turning
+ * unit 0 off turns unit 1 off with it: unit 1 alone is not a state this driver
+ * builds, and the emitter refuses it. */
+void wildcat_cs_disable_texture_unit(struct wildcat_cs *cs, uint32_t unit);
+
+/* Turn texturing off entirely for subsequent draws. */
 void wildcat_cs_disable_texture(struct wildcat_cs *cs);
+
+/* How many texture units the next draw will sample: 0, 1 or 2. */
+uint32_t wildcat_cs_units(const struct wildcat_cs *cs);
+
+/* Texture coordinate floats per vertex the next draw's layout carries: 0 when
+ * untextured, 2 for one 2D unit, 3 for one 3D/cube unit, 4 for two units. */
+uint32_t wildcat_cs_texcoords(const struct wildcat_cs *cs);
 
 /* Store the GL polygon-offset state; emitted by the next begin. */
 void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,

@@ -164,7 +164,7 @@ struct wc_hwtl_cache {
    bool clamp;
    unsigned tex_unit;
    unsigned nin;
-   int pos_slot, col_slot, tex_slot;
+   int pos_slot, col_slot, tex_slot[2];
 };
 
 /* One vertex-shader output, as a function of the vertex-shader inputs. */
@@ -226,21 +226,46 @@ struct wildcat_vbuf_render {
    struct vbuf_render base;
 
    struct softpipe_context *softpipe;
-   bool have_texcoord;
-   /* Logical fragment sampler whose state and coordinates are lowered onto
-    * the one reconstructed hardware texture path. */
-   unsigned texture_unit;
+   /*
+    * Texture units, indexed by HARDWARE unit -- which is also the Cougar index
+    * (C3TexSetMasks' allocMask = 1 << unit).  `texture_units` is how many are
+    * live, 0, 1 or 2, and `texture_unit[i]` is the LOGICAL fragment sampler
+    * lowered onto hardware unit i.  A lone sampler 1 still lands on hardware
+    * unit 0, which is what keeps a one-unit draw on the proven single-unit
+    * stream whichever logical unit the state tracker named.
+    */
+   unsigned texture_units;
+   unsigned texture_unit[2];
+   /*
+    * Semantic INDEX of the varying carrying each hardware unit's coordinate.
+    * For one unit it is the logical sampler, the assumption the driver has
+    * always made; for two it is read off the recognized program's inputs, so a
+    * state tracker that paired them differently would be caught rather than
+    * silently sampled with the wrong coordinate.  The semantic NAME is not
+    * stored: the lookups try TEXCOORD then GENERIC, which is what the
+    * recognizer accepted.
+    */
+   unsigned coord_index[2];
+   bool have_texcoord[2];
+   /*
+    * Where each unit's coordinate lands in the DRAW MODULE's vertex, in floats.
+    * Recorded while the layout is built rather than computed from the unit
+    * index: a unit whose varying is absent emits no attribute at all, so unit
+    * 1's coordinate is not at a fixed offset -- it moves forward when unit 0 has
+    * none.  (The historical single-unit constant 8 was position + colour.)
+    */
+   unsigned coord_offset[2];
    bool warned_unsupported_tex;
    bool warned_readback;
    bool warned_depth_readback;
-   /* Texcoord scale onto the uploaded power-of-two image; 1.0 when the
-    * texture is already POT and normalized. */
-   float tex_s_scale;
-   float tex_t_scale;
-   float tex_r_scale;
-   float tex_s_bias;
-   float tex_t_bias;
-   float tex_r_bias;
+   /* Texcoord scale onto the uploaded power-of-two image, per hardware unit;
+    * 1.0 when the texture is already POT and normalized. */
+   float tex_s_scale[2];
+   float tex_t_scale[2];
+   float tex_r_scale[2];
+   float tex_s_bias[2];
+   float tex_t_bias[2];
+   float tex_r_bias[2];
    /* The exact st/mesa glBitmap shader is represented as white RGB plus a
     * binary alpha mask.  Fragment state consumes this flag to discard the
     * clear mask pixels while MODULATE preserves the saved raster colour. */
@@ -350,7 +375,9 @@ struct wildcat_vbuf_render {
    float hwtl_in[WC_HWTL_NPROBE][WC_HWTL_MAX_IN][4];
    float hwtl_out[WC_HWTL_NPROBE][WC_HWTL_MAX_OUT][4];
    struct wc_hwtl_cache hwtl_cache;
-   struct wc_hwtl_slot hwtl_pos, hwtl_col, hwtl_tex;
+   struct wc_hwtl_slot hwtl_pos, hwtl_col;
+   /* One recovered coordinate map per HARDWARE unit; see texture_unit[]. */
+   struct wc_hwtl_slot hwtl_tex[2];
    bool warned_hwtl;
    bool warned_hwtl_format;
 
@@ -580,7 +607,8 @@ wildcat_vbuf_render(struct vbuf_render *vbr)
 }
 
 static void wildcat_vbuf_destroy(struct vbuf_render *vbr);
-static void wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr);
+static void wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
+                                     enum mesa_prim prim);
 
 /* draw->render temporarily points back at softpipe during a software render.
  * Keep the owning Wildcat context reachable by the nested pipe hooks on that
@@ -802,7 +830,7 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    {
       int64_t t0 = os_time_get_nano();
 
-      wildcat_vbuf_sync_texture(wvr);
+      wildcat_vbuf_sync_texture(wvr, wvr->prim);
       wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
    }
 
@@ -822,21 +850,23 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
 
    /*
-    * Texture coordinate for the selected logical sampler, only while a sampler
-    * view is bound.  The IVA packer
-    * puts the texcoord in the two LEADING floats of the hardware vertex, but
-    * the draw module's layout is ours to choose, so it stays last here and
-    * wildcat_vbuf_pack_vertex moves it to the front.
+    * One texture coordinate per live hardware unit, only while that unit is
+    * bound.  The packers put the coordinates in the LEADING floats of the
+    * hardware vertex, but the draw module's layout is ours to choose, so they
+    * stay last here and wildcat_vbuf_pack_vertex moves them to the front -- in
+    * hardware-unit order, which is the order both the packed ABI 1.24 layout and
+    * the per-attribute ABI 1.25 stream expect.
     */
-   wvr->have_texcoord = false;
-   if (wildcat_cs_textured(&wvr->cs)) {
+   wvr->have_texcoord[0] = wvr->have_texcoord[1] = false;
+   for (unsigned u = 0; u < wvr->texture_units; u++) {
       slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
-                                     wvr->texture_unit);
+                                     wvr->coord_index[u]);
       if (slot < 0)
          slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
-                                        wvr->texture_unit);
+                                        wvr->coord_index[u]);
       if (slot >= 0) {
-         wvr->have_texcoord = true;
+         wvr->have_texcoord[u] = true;
+         wvr->coord_offset[u] = vinfo->num_attribs * 4u;
          draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
       }
    }
@@ -850,7 +880,10 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
                 "texcoord %s\n",
                 vinfo->num_attribs, vinfo->size,
                 wvr->have_color ? "present" : "absent",
-                wvr->have_texcoord ? "present" : "absent");
+                wvr->texture_units == 0 ? "none" :
+                wvr->have_texcoord[0] && (wvr->texture_units < 2 ||
+                                          wvr->have_texcoord[1]) ?
+                   "present" : "partly absent");
    return vinfo;
 }
 
@@ -1233,11 +1266,13 @@ wildcat_packed_float(const uint32_t *src)
 #endif
 }
 
+/* Ask the command-stream layer rather than restating its rule: it owns the
+ * "four coordinate floats for two units" answer, and a second copy here is what
+ * would drift. */
 static unsigned
 wildcat_vbuf_texcoord_count(const struct wildcat_vbuf_render *wvr)
 {
-   return wildcat_cs_textured(&wvr->cs) ?
-      wc3c_tex_coord_components(wvr->cs.texture.target) : 0;
+   return wildcat_cs_texcoords(&wvr->cs);
 }
 
 static unsigned
@@ -1271,21 +1306,34 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
    const unsigned position = colour + (rgba ? 4 : 3);
 
    if (textured) {
-      /* Attribute order in the draw module's vertex is position, colour,
-       * texcoord; the hardware wants s,t first.  The scale maps GL's
-       * coordinate space onto the power-of-two texture actually uploaded:
-       * w/pot_w for a normalized 2D texture, 1/pot_w for a RECT one, whose
-       * coordinates arrive in texels (see wildcat_vbuf_sync_texture). */
-      wildcat_pack_float(&out[0], wvr->have_texcoord ?
-                         v[8] * wvr->tex_s_scale + wvr->tex_s_bias :
-                         wvr->tex_s_bias);
-      wildcat_pack_float(&out[1], wvr->have_texcoord ?
-                         v[9] * wvr->tex_t_scale + wvr->tex_t_bias :
-                         wvr->tex_t_bias);
-      if (texcoords == 3)
-         wildcat_pack_float(&out[2], wvr->have_texcoord ?
-                            v[10] * wvr->tex_r_scale + wvr->tex_r_bias :
-                            wvr->tex_r_bias);
+      /*
+       * Attribute order in the draw module's vertex is position, colour, then
+       * one coordinate per live unit; the hardware wants the coordinates first,
+       * in hardware-unit order -- [s0,t0] for one unit and [s0,t0,s1,t1] for
+       * two, which is the layout both the packed ABI 1.24 vertex and the
+       * per-attribute ABI 1.25 stream take.  The scale maps GL's coordinate
+       * space onto the power-of-two texture actually uploaded: w/pot_w for a
+       * normalized 2D texture, 1/pot_w for a RECT one, whose coordinates arrive
+       * in texels (see wildcat_vbuf_sync_texture_unit).
+       */
+      for (unsigned u = 0; u < wvr->texture_units; u++) {
+         const float *c = v + wvr->coord_offset[u];
+         const bool have = wvr->have_texcoord[u];
+         uint32_t *o = &out[u * 2u];
+
+         wildcat_pack_float(&o[0], have ?
+                            c[0] * wvr->tex_s_scale[u] + wvr->tex_s_bias[u] :
+                            wvr->tex_s_bias[u]);
+         wildcat_pack_float(&o[1], have ?
+                            c[1] * wvr->tex_t_scale[u] + wvr->tex_t_bias[u] :
+                            wvr->tex_t_bias[u]);
+         /* Only a lone 3D/cube unit has a third component; two units are
+          * 2D-only, so this cannot collide with unit 1's pair. */
+         if (texcoords == 3)
+            wildcat_pack_float(&o[2], have ?
+                               c[2] * wvr->tex_r_scale[u] + wvr->tex_r_bias[u] :
+                               wvr->tex_r_bias[u]);
+      }
    }
    out += colour;
 
@@ -2166,6 +2214,205 @@ wildcat_vbuf_texture_replace_shader(
    return match && instruction == info->num_instructions;
 }
 
+/*
+ * The two-unit GL_MODULATE fragment programs, recognized token by token.
+ *
+ * Gallium has no fixed-function texture environment -- the GL state tracker
+ * compiles glTexEnv into the fragment program -- so nothing but the tokens can
+ * tell a two-unit GL_MODULATE from any other two-sampler shader, and the tokens
+ * cannot be derived.  These are the ones Quake III really emits, captured with
+ * WILDCAT_DUMP_FS=1 and recorded in
+ * findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10d:
+ *
+ *   0: MOV TEMP[0], IN[1].xyxw          coordinate for unit 0
+ *   1: TXP TEMP[0], TEMP[0], SAMP[0], 2D
+ *   2: MOV TEMP[1], IN[2].xyxw          coordinate for unit 1
+ *   3: TXP TEMP[1], TEMP[1], SAMP[1], 2D
+ *   4: MUL TEMP[0].xyz, TEMP[0], IN[0]  unit 0 modulates the vertex colour
+ *   5: MUL OUT[0].xyz, TEMP[1].xyzx, TEMP[0].xyzx      unit 1 modulates that
+ *   6: MOV OUT[0].w, IN[0].xxxw         alpha comes straight from the vertex
+ *   7: END
+ *
+ * i.e. out.rgb = tex1(coord1) * (tex0(coord0) * colour), out.a = colour.a.
+ *
+ * THE ALPHA IS WHAT PINS THE ENVIRONMENT, and there are exactly two forms:
+ *
+ *   8 instructions, both MULs masked .xyz plus `MOV OUT[0].w, IN[colour].w`
+ *       The RGB/LUMINANCE arm.  Passing the incoming alpha through unchanged is
+ *       alpha_operand 0x81.  This is what Quake III emits, because its textures
+ *       have no alpha.
+ *   7 instructions, both MULs unmasked and no alpha MOV
+ *       The RGBA arm, alpha_operand 0x21: the textures' alpha is multiplied in
+ *       like every other channel.  This is what an RGBA texture gives.
+ *
+ * So the environment comes from the SHADER, not from the sampler views -- an
+ * RGBA8 upload of an RGB texture still takes the RGB equation, because it is the
+ * state tracker that decided whether alpha participates.  `*base_rgb` reports
+ * which arm matched.
+ *
+ * On success `coord_input[u]` is the fragment INPUT index carrying hardware unit
+ * u's coordinate, so the caller can resolve its semantic rather than assume one.
+ * TEX is accepted alongside TXP for the same reason the single-unit recognizer
+ * accepts it: with q = 1, which is all a fixed-function coordinate carries and
+ * all the q-less ST layout can express, they compute the same fetch.
+ *
+ * Anything that is not an exact match returns false and falls back, silently and
+ * safely -- the same discipline as wildcat_vbuf_texture_replace_shader.
+ */
+static bool
+wildcat_vbuf_two_unit_modulate_shader(
+   const struct sp_fragment_shader_variant *fs, unsigned coord_input[2],
+   bool *base_rgb)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0, product_mask;
+   int temp[2] = { -1, -1 };
+   int colour_input = -1;
+   bool alpha_from_vertex;
+   bool match = true;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 3 || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != 0x3u ||
+       info->const_buffers_declared != 0 ||
+       info->immediate_count != 0 || info->uses_kill ||
+       (info->num_instructions != 8 && info->num_instructions != 7))
+      return false;
+   alpha_from_vertex = info->num_instructions == 8;
+   product_mask = alpha_from_vertex ? TGSI_WRITEMASK_XYZ :
+                                      TGSI_WRITEMASK_XYZW;
+   if (info->opcode_count[TGSI_OPCODE_MOV] !=
+          (alpha_from_vertex ? 3u : 2u) ||
+       info->opcode_count[TGSI_OPCODE_TEX] +
+             info->opcode_count[TGSI_OPCODE_TXP] != 2 ||
+       info->opcode_count[TGSI_OPCODE_MUL] != 2 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+
+   /* The colour input is named by its semantic, not by its position. */
+   for (unsigned i = 0; i < info->num_inputs; i++)
+      if (info->input_semantic_name[i] == TGSI_SEMANTIC_COLOR &&
+          info->input_semantic_index[i] == 0)
+         colour_input = (int)i;
+   if (colour_input < 0)
+      return false;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+      unsigned unit;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      switch (instruction++) {
+      case 0:
+      case 2:
+         /* The coordinate copy.  Only x, y and w are consumed by a 2D fetch, so
+          * only those three swizzles are constrained; the captured .xyxw puts a
+          * duplicate in z, which nothing reads. */
+         unit = instruction == 1u ? 0u : 1u;
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W &&
+                 inst->Src[0].Register.Index != (unsigned)colour_input;
+         if (!match)
+            break;
+         temp[unit] = inst->Dst[0].Register.Index;
+         coord_input[unit] = inst->Src[0].Register.Index;
+         match = unit == 0u || (temp[1] != temp[0] &&
+                                coord_input[1] != coord_input[0]);
+         break;
+      case 1:
+      case 3:
+         /* The fetch, from the temporary just written, through the sampler whose
+          * index IS the hardware unit (and the Cougar). */
+         unit = instruction == 2u ? 0u : 1u;
+         match = (op->Opcode == TGSI_OPCODE_TEX ||
+                  op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[unit] &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[unit] &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == unit;
+         break;
+      case 4:
+         /* unit 0 * vertex colour.  The write mask is the arm: masked .xyz
+          * leaves alpha for instruction 6, unmasked consumes it here. */
+         match = op->Opcode == TGSI_OPCODE_MUL &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[0] &&
+                 inst->Dst[0].Register.WriteMask == product_mask &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[0] &&
+                 inst->Src[1].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[1].Register.Index == (unsigned)colour_input;
+         break;
+      case 5:
+         /* unit 1 * that, into the output. */
+         match = op->Opcode == TGSI_OPCODE_MUL &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == product_mask &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[1] &&
+                 inst->Src[1].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[1].Register.Index == temp[0];
+         break;
+      case 6:
+         if (!alpha_from_vertex) {
+            match = op->Opcode == TGSI_OPCODE_END &&
+                    op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+            break;
+         }
+         /* Alpha passed through from the vertex colour.  THIS is the RGB
+          * MODULATE arm's 0x81 operand; the RGBA arm multiplied it above. */
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.Index == (unsigned)colour_input &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
+         break;
+      case 7:
+         match = alpha_from_vertex && op->Opcode == TGSI_OPCODE_END &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   if (!match || instruction != info->num_instructions)
+      return false;
+   *base_rgb = alpha_from_vertex;
+   return true;
+}
+
 static bool
 wildcat_vbuf_bitmap_mask_shader(
    const struct sp_fragment_shader_variant *fs, unsigned texture_unit)
@@ -2330,16 +2577,30 @@ wildcat_vbuf_texture_base_format(enum pipe_format format,
 }
 
 /*
- * Publish sampler view zero as canonical RGBA8 hardware storage.
+ * Publish one logical sampler view as canonical RGBA8 hardware storage on
+ * hardware unit `hw_unit`.  Returns false when this unit cannot be expressed, in
+ * which case the CALLER decides what to tear down -- a failed unit 1 leaves a
+ * perfectly good unit 0 behind, but the pair is no longer the program the shader
+ * asked for, so the whole draw drops to untextured.
  *
  * Formats, including the legacy A/L/LA/I families and block-compressed color
  * formats, are decoded by Mesa's format library and then passed through the
  * sampler view's swizzle.  1D is lowered to 2D height one; 3D uses the native
  * 8x8x8 volume transport; cube uses the vendor's six-map bind record.  The
  * selected first mip level is uploaded, with each axis edge-padded to a POT.
+ *
+ * `env_mode` comes from the recognized SHADER, never from the resource.  So does
+ * `base_format_override` when it is non-NULL: it is the program's own answer to
+ * "does the texture's alpha participate", which an RGBA8 upload of an RGB texture
+ * would otherwise get wrong in the safe direction and a legacy LUMINANCE resource
+ * in the unsafe one.  NULL means "derive it from the view", which is what the
+ * single-unit path has always done.
  */
-static void
-wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
+static bool
+wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
+                               unsigned hw_unit, unsigned logical_unit,
+                               uint32_t env_mode,
+                               const uint32_t *base_format_override)
 {
    struct softpipe_context *sp = wvr->softpipe;
    struct pipe_sampler_view *view = NULL;
@@ -2349,67 +2610,17 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    struct wildcat_tex_entry *entry;
    const struct util_format_unpack_description *unpack;
    uint32_t wrap_s, wrap_t, wrap_r, min_filter, mag_filter, border_color;
-   uint32_t env_mode, base_format;
+   uint32_t base_format;
    uint32_t target;
    uint8_t *rgba = NULL, *src;
    unsigned level, width, height, depth, logical_w, logical_h, logical_d;
    unsigned pot_w, pot_h, pot_d, pipe_wrap_s, pipe_wrap_t, pipe_wrap_r;
    unsigned generation, map_count, first_layer, mirror_axes;
-   unsigned texture_unit;
+   unsigned texture_unit = logical_unit;
    size_t plane_bytes, map_bytes, total_bytes;
    float s_scale, t_scale, r_scale, s_bias, t_bias, r_bias;
    bool converted = true, mirror_s, mirror_t, mirror_r;
    enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
-
-   wvr->bitmap_mask = false;
-
-   /*
-    * The SHADER, not the bound views, says whether texturing is on:
-    * glDisable(GL_TEXTURE_2D) leaves the sampler view bound (Gallium permits
-    * stale bindings the shader never samples), so a view-keyed decision kept
-    * the unit sampling on untextured draws -- observed on hardware as
-    * yellow*cyan (00/ff/00) on the teardown gate.  The fixed-function
-    * fragment program st declares exactly the enabled logical unit, so its
-    * declared-samplers mask is the authority.  A lone unit 0 or unit 1 is
-    * lowered onto the reconstructed physical path as one closed state/coord
-    * pair; simultaneous samplers remain unsupported.  The upload
-    * cache is deliberately kept: the allocation is still resident and a
-    * later re-enable of the same image must not re-upload it.
-    */
-   /*
-    * WILDCAT_DUMP_FS dumps any fragment program whose declared-sampler mask this
-    * driver does not handle, once per distinct mask.  Gallium has no
-    * fixed-function texture environment -- the GL state tracker compiles
-    * glTexEnv into the shader -- so the ONLY way to know a two-unit GL_MODULATE
-    * from any other two-sampler program is to recognize the exact tokens the
-    * state tracker emits, and they cannot be guessed.  This is how to obtain
-    * them: run the app with WILDCAT_DUMP_FS=1 and read the TGSI back.
-    */
-   if (sp->fs_variant && sp->fs_variant->tokens &&
-       sp->fs_variant->info.samplers_declared != 1 &&
-       sp->fs_variant->info.samplers_declared != 2 &&
-       sp->fs_variant->info.samplers_declared != 0 &&
-       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
-      static unsigned dumped_masks;
-      unsigned mask = sp->fs_variant->info.samplers_declared;
-
-      if (mask < 32 && !(dumped_masks & (1u << mask))) {
-         dumped_masks |= 1u << mask;
-         mesa_logw("wildcat: UNHANDLED fragment program, samplers_declared="
-                   "%#x, %u inputs, %u instructions:\n", mask,
-                   sp->fs_variant->info.num_inputs,
-                   sp->fs_variant->info.num_instructions);
-         tgsi_dump(sp->fs_variant->tokens, 0);
-      }
-   }
-   if (!sp->fs_variant ||
-       (sp->fs_variant->info.samplers_declared != 1 &&
-        sp->fs_variant->info.samplers_declared != 2)) {
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
-   }
-   texture_unit = sp->fs_variant->info.samplers_declared == 2;
-   wvr->texture_unit = texture_unit;
 
    if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > texture_unit)
       view = sp->sampler_views[MESA_SHADER_FRAGMENT][texture_unit];
@@ -2418,21 +2629,20 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
    if (view && view->format == PIPE_FORMAT_R8_UNORM &&
        wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, texture_unit))
       mode = WILDCAT_TEX_MODE_BITMAP_MASK;
-   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant,
-                                                   texture_unit) ?
-                 WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
    /* A pure sample-to-output shader consumes the sampler view's already
     * decoded and swizzled RGBA vector, so its hardware equivalent is RGBA
     * REPLACE regardless of the resource's original legacy base format. */
    base_format = env_mode == WC3C_TEXENV_REPLACE ? WC3C_TEX_BASE_RGBA :
+                 base_format_override ? *base_format_override :
                  view ? wildcat_vbuf_texture_base_format(view->format, mode) :
                         WC3C_TEX_BASE_RGBA;
 
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: sync_texture unit=%u views=%u view=%p tex=%p enabled=%u "
-                "target=%u format=%u level=%u layer=%u mode=%u env=%u "
-                "base=%u\n",
-                texture_unit, sp->num_sampler_views[MESA_SHADER_FRAGMENT],
+      mesa_logw("wildcat: sync_texture hw=%u logical=%u views=%u view=%p "
+                "tex=%p enabled=%u target=%u format=%u level=%u layer=%u "
+                "mode=%u env=%u base=%u\n",
+                hw_unit, texture_unit,
+                sp->num_sampler_views[MESA_SHADER_FRAGMENT],
                 (void *)view,
                 (void *)(view ? view->texture : NULL),
                 wvr->cs.texture.enabled, view ? view->target : 0,
@@ -2441,10 +2651,14 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
                 view ? view->u.tex.first_layer : 0, mode, env_mode,
                 base_format);
 
-   if (!view || !view->texture || !wvr->cs.texture_supported) {
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
-   }
+   if (!view || !view->texture || !wvr->cs.texture_supported)
+      return false;
+   /* Two units are 2D-only in the hardware's vertex mode, and unit 1's bind
+    * record carries no cube map: refuse anything else up front rather than
+    * discovering it in the emitter, which would fail the whole stream. */
+   if (hw_unit && view->target != PIPE_TEXTURE_2D &&
+       view->target != PIPE_TEXTURE_RECT && view->target != PIPE_TEXTURE_1D)
+      return false;
 
    res = view->texture;
    level = view->u.tex.first_level;
@@ -2492,8 +2706,7 @@ unsupported:
                    "logged)\n", res->target, res->format);
          wvr->warned_unsupported_tex = true;
       }
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
+      return false;
    }
 
    pipe_wrap_s = samp ? samp->wrap_s : PIPE_TEX_WRAP_REPEAT;
@@ -2556,19 +2769,20 @@ unsupported:
        * proven silent trap where every fragment samples texel (0,0).
        */
       entry->last_use = ++wvr->tex_clock;
-      wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
+      wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                               border_color, env_mode, base_format);
-      wvr->tex_s_scale = entry->s_scale;
-      wvr->tex_t_scale = entry->t_scale;
-      wvr->tex_r_scale = entry->r_scale;
-      wvr->tex_s_bias = entry->s_bias;
-      wvr->tex_t_bias = entry->t_bias;
-      wvr->tex_r_bias = entry->r_bias;
-      wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
+      wvr->tex_s_scale[hw_unit] = entry->s_scale;
+      wvr->tex_t_scale[hw_unit] = entry->t_scale;
+      wvr->tex_r_scale[hw_unit] = entry->r_scale;
+      wvr->tex_s_bias[hw_unit] = entry->s_bias;
+      wvr->tex_t_bias[hw_unit] = entry->t_bias;
+      wvr->tex_r_bias[hw_unit] = entry->r_bias;
+      if (!hw_unit)
+         wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
       wildcat_drops.tex_hits++;
-      return;
+      return true;
    }
 
    /* Refuse before doing the CPU work, not after: an oversize texture cannot
@@ -2586,8 +2800,7 @@ unsupported:
                    wvr->cs.max_texture_bytes);
          wvr->warned_unsupported_tex = true;
       }
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
+      return false;
    }
 
    plane_bytes = (size_t)pot_w * pot_h * 4u;
@@ -2676,20 +2889,154 @@ unsupported:
                    converted ? strerror(errno) : "map/format/allocation");
          wvr->warned_unsupported_tex = true;
       }
-      wildcat_cs_disable_texture(&wvr->cs);
-      return;
+      return false;
    }
-   wildcat_cs_bind_texture(&wvr->cs, entry->target, entry->address,
+   wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                            border_color, env_mode, base_format);
-   wvr->tex_s_scale = s_scale;
-   wvr->tex_t_scale = t_scale;
-   wvr->tex_r_scale = r_scale;
-   wvr->tex_s_bias = s_bias;
-   wvr->tex_t_bias = t_bias;
-   wvr->tex_r_bias = r_bias;
-   wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
+   wvr->tex_s_scale[hw_unit] = s_scale;
+   wvr->tex_t_scale[hw_unit] = t_scale;
+   wvr->tex_r_scale[hw_unit] = r_scale;
+   wvr->tex_s_bias[hw_unit] = s_bias;
+   wvr->tex_t_bias[hw_unit] = t_bias;
+   wvr->tex_r_bias[hw_unit] = r_bias;
+   if (!hw_unit)
+      wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
+   return true;
+}
+
+/*
+ * Decide which logical samplers this draw uses, and publish each on its own
+ * hardware unit.
+ *
+ * THE SHADER, NOT THE BOUND VIEWS, SAYS WHETHER TEXTURING IS ON:
+ * glDisable(GL_TEXTURE_2D) leaves the sampler view bound (Gallium permits stale
+ * bindings the shader never samples), so a view-keyed decision kept the unit
+ * sampling on untextured draws -- observed on hardware as yellow*cyan
+ * (00/ff/00) on the teardown gate.  The fixed-function fragment program declares
+ * exactly the enabled logical units, so its declared-samplers mask is the
+ * authority.  The upload cache is deliberately kept across a disable: the
+ * allocation is still resident and a later re-enable must not re-upload it.
+ *
+ * A lone sampler 0 or sampler 1 is lowered onto hardware unit 0 as one closed
+ * state/coordinate pair, which keeps the byte-identical single-unit stream
+ * whichever logical unit the state tracker named.  Mask 0x3 is the two-unit
+ * path, but ONLY for the exact recognized GL_MODULATE program and only for
+ * triangle lists -- the hardware's four-coordinate layout exists on no other
+ * primitive, and there is no way to know any other two-sampler program's
+ * environment.
+ */
+static void
+wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
+                          enum mesa_prim prim)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   unsigned mask, coord_input[2] = { 0, 0 };
+   uint32_t env_mode, base_format;
+   bool two_units, base_format_rgb = false;
+
+   wvr->bitmap_mask = false;
+   wvr->texture_units = 0;
+   wvr->texture_unit[0] = 0;
+   wvr->texture_unit[1] = 1;
+
+   mask = sp->fs_variant ? sp->fs_variant->info.samplers_declared : 0;
+   two_units = mask == 3 &&
+               prim == MESA_PRIM_TRIANGLES &&
+               wvr->cs.two_unit_supported &&
+               wildcat_vbuf_two_unit_modulate_shader(sp->fs_variant,
+                                                     coord_input,
+                                                     &base_format_rgb);
+   if (!sp->fs_variant || (mask != 1 && mask != 2 && !two_units)) {
+      /*
+       * WILDCAT_DUMP_FS dumps any fragment program this driver cannot express,
+       * once per distinct sampler mask.  Gallium has no fixed-function texture
+       * environment -- the GL state tracker compiles glTexEnv into the shader --
+       * so the ONLY way to know a two-unit GL_MODULATE from any other
+       * two-sampler program is to recognize the exact tokens the state tracker
+       * emits, and they cannot be guessed.  This is how to obtain them: run the
+       * app with WILDCAT_DUMP_FS=1 and read the TGSI back.
+       *
+       * The condition is "could not express", not "unknown mask": a mask 3
+       * program that the recognizer REJECTS is exactly the case that needs its
+       * tokens read, and gating on the mask alone hid it.
+       */
+      if (mask && sp->fs_variant && sp->fs_variant->tokens &&
+          debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+         static unsigned dumped_masks;
+
+         if (mask < 32 && !(dumped_masks & (1u << mask))) {
+            dumped_masks |= 1u << mask;
+            mesa_logw("wildcat: UNHANDLED fragment program, samplers_declared="
+                      "%#x, %u inputs, %u instructions:\n", mask,
+                      sp->fs_variant->info.num_inputs,
+                      sp->fs_variant->info.num_instructions);
+            tgsi_dump(sp->fs_variant->tokens, 0);
+         }
+      }
+      if (mask)
+         wildcat_drops.untextured_draws++;
+      wildcat_cs_disable_texture(&wvr->cs);
+      return;
+   }
+
+   if (two_units) {
+      /*
+       * Both units MODULATE; whether over base format RGB or RGBA is what the
+       * recognizer just decided from the program's alpha handling, not from the
+       * resources.  The coordinate varyings are resolved by the recognized
+       * inputs' semantics, not assumed.
+       */
+      env_mode = WC3C_TEXENV_MODULATE;
+      base_format = base_format_rgb ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA;
+      for (unsigned u = 0; u < 2; u++) {
+         unsigned in = coord_input[u];
+         const struct tgsi_shader_info *info = &sp->fs_variant->info;
+
+         if (in >= info->num_inputs ||
+             (info->input_semantic_name[in] != TGSI_SEMANTIC_TEXCOORD &&
+              info->input_semantic_name[in] != TGSI_SEMANTIC_GENERIC)) {
+            wildcat_drops.untextured_draws++;
+            wildcat_cs_disable_texture(&wvr->cs);
+            return;
+         }
+         wvr->texture_unit[u] = u;
+         wvr->coord_index[u] = info->input_semantic_index[in];
+      }
+      if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
+                                          env_mode, &base_format) ||
+          !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
+                                          env_mode, &base_format)) {
+         /* One good unit is not this program: fall back to untextured rather
+          * than paint half the equation. */
+         wildcat_drops.untextured_draws++;
+         wildcat_cs_disable_texture(&wvr->cs);
+         return;
+      }
+      wvr->texture_units = 2;
+      return;
+   }
+
+   /*
+    * ONE unit, so unit 1 has to be taken down explicitly.  cs->texture1 is
+    * sticky -- it is state, not a per-draw argument -- so a draw that follows a
+    * two-unit one and merely binds unit 0 would keep emitting a two-unit block
+    * with unit 1 still pointing at whatever it sampled last.  Observed exactly
+    * that way: glnativemultitex's one-unit frame produced a two-unit stream.
+    */
+   wildcat_cs_disable_texture_unit(&wvr->cs, 1);
+   wvr->texture_unit[0] = mask == 2;
+   wvr->coord_index[0] = wvr->texture_unit[0];
+   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant,
+                                                  wvr->texture_unit[0]) ?
+                 WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
+   if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0], env_mode,
+                                       NULL)) {
+      wildcat_cs_disable_texture(&wvr->cs);
+      return;
+   }
+   wvr->texture_units = 1;
 }
 
 static void
@@ -3432,8 +3779,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    const struct pipe_rasterizer_state *rast = sp->rasterizer;
    const struct pipe_viewport_state *vp;
    struct draw_context *draw = sp->draw;
-   struct wc_hwtl_slot pos = {0}, col = {0}, tex = {0};
-   struct wc_hwtl_attr pos_attr, col_attr, tex_attr;
+   struct wc_hwtl_slot pos = {0}, col = {0}, tex[2] = { {0}, {0} };
+   struct wc_hwtl_attr pos_attr, col_attr, tex_attr[2];
    struct wildcat_vbuf_map map;
    unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
@@ -3441,9 +3788,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    const void *idx = NULL;
    unsigned nin, ntris, emitted = 0, stride = 0, texcoords = 0;
    unsigned max_index = UINT_MAX, i, j;
-   int pos_slot, col_slot, tex_slot;
+   int pos_slot, col_slot, tex_slot[2];
+   unsigned units;
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
-   bool pos_is_2d, col_is_constant, col_is_passthrough, tex_is_passthrough;
+   bool pos_is_2d, col_is_constant, col_is_passthrough;
+   bool tex_is_passthrough[2];
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -3491,11 +3840,40 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    {
       int64_t t0 = os_time_get_nano();
 
-      wildcat_vbuf_sync_texture(wvr);
+      /* wvr->prim belongs to the draw module's last batch; this path never goes
+       * through set_primitive, and wc_hwtl_triangle_count above has already
+       * established that this draw becomes a triangle list. */
+      wildcat_vbuf_sync_texture(wvr, MESA_PRIM_TRIANGLES);
       wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
    }
    textured = wildcat_cs_textured(&wvr->cs);
    texcoords = wildcat_vbuf_texcoord_count(wvr);
+   units = wildcat_cs_units(&wvr->cs);
+   /*
+    * TWO UNITS CANNOT CULL ON THIS PATH.
+    *
+    * The per-attribute stream is the only one that carries two coordinate sets,
+    * and its position command is pinned to 0x78000401 -- execution routine 0x20,
+    * the NON-culling two-unit routine (the culling one is 0x22, selected by
+    * vertex-state mask 0x8c).  The vendor's own producer builds that word from
+    * `aSegmentIds[mode + 0xc] & 0x8ffffbfe | table[...] | 1`
+    * (__TCDrawArraysGeneric@0016e992), so it is parameterized by exactly this
+    * selection and 0x78000401 is simply what a non-culling capture produced --
+    * but nothing has yet proved 0x22 in this stream on hardware, and the kernel
+    * validator accepts only the pinned word.
+    *
+    * So a culled two-unit draw goes to the draw module, which culls on the CPU
+    * and leaves the hardware cull off (wildcat_vbuf_draw_elements sets
+    * wildcat_cs_set_cull false) -- correct picture, no hardware T&L.  Lifting
+    * this needs the routine proved on hardware and the validator widened; until
+    * then it is a measured cost, not a wrong image.
+    */
+   if (units == 2 && sp->rasterizer->cull_face != PIPE_FACE_NONE) {
+      wildcat_hwtl_fallback(wvr, "two texture units with backface culling: the "
+                            "per-attribute stream's execution routine is the "
+                            "non-culling one");
+      return false;
+   }
 
    /*
     * Probe the shader, unless the last probe still applies.  Everything the
@@ -3510,7 +3888,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       key.cptr = cb->ptr;
       key.csize = cb->size;
       key.clamp = rast->clamp_vertex_color;
-      key.tex_unit = wvr->texture_unit;
+      /* Both units, because both coordinate maps are recovered by the probe and
+       * both are keyed on the same shader.  Packed rather than a second field:
+       * the key is compared field by field just below. */
+      key.tex_unit = wvr->texture_unit[0] | (units == 2 ?
+                        0x100u | (wvr->texture_unit[1] << 4) : 0u);
       if (cb->ptr && cb->size && cb->size <= WC_HWTL_MAX_CONST_BYTES)
          key.chash = wc_hwtl_hash(cb->ptr, cb->size);
 
@@ -3524,10 +3906,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
          nin = wvr->hwtl_cache.nin;
          pos = wvr->hwtl_pos;
          col = wvr->hwtl_col;
-         tex = wvr->hwtl_tex;
+         tex[0] = wvr->hwtl_tex[0];
+         tex[1] = wvr->hwtl_tex[1];
          pos_slot = wvr->hwtl_cache.pos_slot;
          col_slot = wvr->hwtl_cache.col_slot;
-         tex_slot = wvr->hwtl_cache.tex_slot;
+         tex_slot[0] = wvr->hwtl_cache.tex_slot[0];
+         tex_slot[1] = wvr->hwtl_cache.tex_slot[1];
          wildcat_drops.hwtl_probe_hits++;
          goto probed;
       }
@@ -3547,11 +3931,15 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
    /* Extracted whether or not texturing is on, so `textured` need not be part
     * of the cache key; it only decides whether the result is used. */
-   tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
-                                      wvr->texture_unit);
-   if (tex_slot < 0)
-      tex_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
-                                         wvr->texture_unit);
+   for (i = 0; i < 2; i++) {
+      unsigned index = wvr->coord_index[i];
+
+      tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                            index);
+      if (tex_slot[i] < 0)
+         tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                               index);
+   }
    if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT ||
        !wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos) || !pos.linear) {
       wildcat_hwtl_fallback(wvr, "position is not an affine function of one "
@@ -3566,16 +3954,19 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_hwtl_fallback(wvr, "the colour output is not affine");
       return false;
    }
-   if (tex_slot >= 0 && (unsigned)tex_slot < WC_HWTL_MAX_OUT)
-      wc_hwtl_extract(wvr, nin, (unsigned)tex_slot, 0, &tex);
+   for (i = 0; i < 2; i++)
+      if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
+         wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i]);
 
    wvr->hwtl_pos = pos;
    wvr->hwtl_col = col;
-   wvr->hwtl_tex = tex;
+   wvr->hwtl_tex[0] = tex[0];
+   wvr->hwtl_tex[1] = tex[1];
    wvr->hwtl_cache.nin = nin;
    wvr->hwtl_cache.pos_slot = pos_slot;
    wvr->hwtl_cache.col_slot = col_slot;
-   wvr->hwtl_cache.tex_slot = tex_slot;
+   wvr->hwtl_cache.tex_slot[0] = tex_slot[0];
+   wvr->hwtl_cache.tex_slot[1] = tex_slot[1];
    wvr->hwtl_cache.valid = true;
 
 probed:
@@ -3584,9 +3975,11 @@ probed:
     * NOT cached -- the fragment constant changes independently of the vertex
     * shader's constants. */
    wildcat_vbuf_flat_color(wvr, col_slot >= 0);
-   if (!textured)
-      tex_slot = -1;
-   if (tex_slot >= 0) {
+   for (i = 0; i < 2; i++) {
+      if (!textured || i >= units)
+         tex_slot[i] = -1;
+      if (tex_slot[i] < 0)
+         continue;
       /*
        * The ST layout has no q, so a projective texture coordinate cannot be
        * expressed.  Every real vertex fetches w = 1, so the q output is
@@ -3594,8 +3987,9 @@ probed:
        * w column plus the constant term come to 1 -- which is what an ordinary
        * passthrough (a[3][3] = 1, bias = 0) gives.
        */
-      if (!tex.present || tex.a[3][0] != 0.0f || tex.a[3][1] != 0.0f ||
-          tex.a[3][2] != 0.0f || tex.a[3][3] + tex.bias[3] != 1.0f) {
+      if (!tex[i].present || tex[i].a[3][0] != 0.0f ||
+          tex[i].a[3][1] != 0.0f || tex[i].a[3][2] != 0.0f ||
+          tex[i].a[3][3] + tex[i].bias[3] != 1.0f) {
          wildcat_hwtl_fallback(wvr, "the texture coordinate is projective or "
                                "not affine");
          return false;
@@ -3605,12 +3999,15 @@ probed:
    /* Resolve each attribute to a base pointer and a stride. */
    {
       const struct sp_velems_state *ve = sp->velems;
-      const unsigned needed[3] = { pos.src,
-                                   col.present && col.linear ? col.src : pos.src,
-                                   tex.present && tex.linear ? tex.src : pos.src };
-      struct wc_hwtl_attr *dst[3] = { &pos_attr, &col_attr, &tex_attr };
+      const unsigned needed[4] = {
+         pos.src,
+         col.present && col.linear ? col.src : pos.src,
+         tex[0].present && tex[0].linear ? tex[0].src : pos.src,
+         tex[1].present && tex[1].linear ? tex[1].src : pos.src };
+      struct wc_hwtl_attr *dst[4] = { &pos_attr, &col_attr, &tex_attr[0],
+                                      &tex_attr[1] };
 
-      for (i = 0; i < 3; i++) {
+      for (i = 0; i < 4; i++) {
          const struct pipe_vertex_element *e;
          const struct pipe_vertex_buffer *vb;
          const uint8_t *base;
@@ -3660,8 +4057,9 @@ probed:
             dst[i]->max_index = (size - span) / e->src_stride;
          }
       }
-      max_index = MIN3(pos_attr.max_index, col_attr.max_index,
-                       tex_attr.max_index);
+      max_index = MIN2(MIN3(pos_attr.max_index, col_attr.max_index,
+                            tex_attr[0].max_index),
+                       tex_attr[1].max_index);
    }
    if (!wc_hwtl_position_format(pos_attr.format)) {
       wildcat_hwtl_fallback(wvr, "the position array is not 2 or 3 floats");
@@ -3781,7 +4179,9 @@ probed:
       col_is_constant = cc != NULL;
    }
    col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
-   tex_is_passthrough = tex_slot < 0 || (tex.linear && wc_hwtl_is_identity(&tex));
+   for (i = 0; i < 2; i++)
+      tex_is_passthrough[i] = tex_slot[i] < 0 ||
+         (tex[i].linear && wc_hwtl_is_identity(&tex[i]));
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
                 "RGBA=%u alpha-test=%u func=%u ref=%u\n",
@@ -3828,38 +4228,36 @@ probed:
             unsigned base = 0;
 
             if (textured) {
-               if (tex_slot < 0) {
-                  wildcat_pack_float(&o[0], 0.0f);
-                  wildcat_pack_float(&o[1], 0.0f);
-                  if (texcoords == 3)
-                     wildcat_pack_float(&o[2], 0.0f);
-               } else {
-                  if (!wc_hwtl_fetch(&tex_attr, vi, in))
-                     goto unsupported_format;
-                  if (tex_is_passthrough) {
-                     wildcat_pack_float(&o[0],
-                                        in[0] * wvr->tex_s_scale +
-                                        wvr->tex_s_bias);
-                     wildcat_pack_float(&o[1],
-                                        in[1] * wvr->tex_t_scale +
-                                        wvr->tex_t_bias);
+               /* One (s,t) pair per hardware unit, in unit order: [s0,t0] for
+                * one unit, [s0,t0,s1,t1] for two, and a lone 3D/cube unit's
+                * third component instead.  Two units are 2D-only, so the r
+                * arm and unit 1's pair never coexist. */
+               for (unsigned u = 0; u < units; u++) {
+                  uint32_t *ot = &o[u * 2u];
+                  const float *src_v;
+
+                  if (tex_slot[u] < 0) {
+                     wildcat_pack_float(&ot[0], 0.0f);
+                     wildcat_pack_float(&ot[1], 0.0f);
                      if (texcoords == 3)
-                        wildcat_pack_float(&o[2],
-                                           in[2] * wvr->tex_r_scale +
-                                           wvr->tex_r_bias);
-                  } else {
-                     wc_hwtl_apply(&tex, in, v);
-                     wildcat_pack_float(&o[0],
-                                        v[0] * wvr->tex_s_scale +
-                                        wvr->tex_s_bias);
-                     wildcat_pack_float(&o[1],
-                                        v[1] * wvr->tex_t_scale +
-                                        wvr->tex_t_bias);
-                     if (texcoords == 3)
-                        wildcat_pack_float(&o[2],
-                                           v[2] * wvr->tex_r_scale +
-                                           wvr->tex_r_bias);
+                        wildcat_pack_float(&ot[2], 0.0f);
+                     continue;
                   }
+                  if (!wc_hwtl_fetch(&tex_attr[u], vi, in))
+                     goto unsupported_format;
+                  if (tex_is_passthrough[u]) {
+                     src_v = in;
+                  } else {
+                     wc_hwtl_apply(&tex[u], in, v);
+                     src_v = v;
+                  }
+                  wildcat_pack_float(&ot[0], src_v[0] * wvr->tex_s_scale[u] +
+                                             wvr->tex_s_bias[u]);
+                  wildcat_pack_float(&ot[1], src_v[1] * wvr->tex_t_scale[u] +
+                                             wvr->tex_t_bias[u]);
+                  if (texcoords == 3)
+                     wildcat_pack_float(&ot[2], src_v[2] * wvr->tex_r_scale[u] +
+                                                wvr->tex_r_bias[u]);
                }
                base = texcoords;
             }
@@ -3939,7 +4337,7 @@ unsupported_format:
                 "(position %u, colour %u, texcoord %u); the rest of the draw "
                 "is dropped (further ones are counted, not logged)\n",
                 (unsigned)pos_attr.format, (unsigned)col_attr.format,
-                (unsigned)tex_attr.format);
+                (unsigned)tex_attr[0].format);
    }
    return true;
 }
@@ -5168,12 +5566,15 @@ wildcat_vbuf_install(struct pipe_context *context)
    /* Never leave these zero: the packer multiplies every texcoord by them,
     * so a zeroed scale would silently collapse the whole image to texel
     * (0,0) -- the exact failure mode the configuration-word bug had. */
-   wvr->tex_s_scale = 1.0f;
-   wvr->tex_t_scale = 1.0f;
-   wvr->tex_r_scale = 1.0f;
-   wvr->tex_s_bias = 0.0f;
-   wvr->tex_t_bias = 0.0f;
-   wvr->tex_r_bias = 0.0f;
+   for (unsigned u = 0; u < 2; u++) {
+      wvr->tex_s_scale[u] = 1.0f;
+      wvr->tex_t_scale[u] = 1.0f;
+      wvr->tex_r_scale[u] = 1.0f;
+      wvr->tex_s_bias[u] = 0.0f;
+      wvr->tex_t_bias[u] = 0.0f;
+      wvr->tex_r_bias[u] = 0.0f;
+      wvr->texture_unit[u] = u;
+   }
    wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
