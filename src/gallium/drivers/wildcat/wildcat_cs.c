@@ -875,12 +875,21 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
        *
        * wildcat_le32 is its own inverse, so this converts back to host order and
        * is a no-op on a little-endian host.
+       *
+       * Reversing in place with wildcat_store_le32 rather than the value-based
+       * wildcat_le32 is the same operation in one instruction instead of five:
+       * the plain load reads the little-endian bytes as a reversed word and the
+       * ASI store reverses them back.  It is worth the two lines -- profiling
+       * `glnativemultitex bench -c 1` put wildcat_le32's shift-and-mask pair
+       * (wildcat_cs.c:27 and :28) at 67% of wildcat_cs_triangles, which is 13%
+       * of a two-unit frame spent undoing a byte order this function's own
+       * caller had just applied.
        */
       if (vertices == (const float *)(const void *)cs->attr_scratch) {
          uint32_t *w = (uint32_t *)(void *)cs->attr_scratch;
 
          for (uint32_t i = 0, n = n_vertices * floats; i < n; i++)
-            w[i] = wildcat_le32(w[i]);
+            wildcat_store_le32(&w[i], w[i]);
       }
       wc3c_emit_triangles_attr(&cs->stream, vertices, n_vertices,
                                cs->rgba_vertices);

@@ -4317,15 +4317,23 @@ probed:
                base = texcoords;
             }
 
+            /* Not memcpy: SPARC GCC emits a 16-byte copy out of line, so
+             * either of these cost a call into libc per vertex -- 6.3% of this
+             * function in the `bench -c 0` profile.  Four assignments of a
+             * float[4] the compiler can see are aligned cost four loads and
+             * four stores. */
             if (col_is_constant) {
-               memcpy(v, flat, sizeof(v));
+               v[0] = flat[0]; v[1] = flat[1];
+               v[2] = flat[2]; v[3] = flat[3];
             } else {
                if (!wc_hwtl_fetch(&col_attr, vi, in))
                   goto unsupported_format;
-               if (col_is_passthrough)
-                  memcpy(v, in, sizeof(v));
-               else
+               if (col_is_passthrough) {
+                  v[0] = in[0]; v[1] = in[1];
+                  v[2] = in[2]; v[3] = in[3];
+               } else {
                   wc_hwtl_apply(&col, in, v);
+               }
                /* The draw module clamps colour outputs under this flag, so
                 * the hardware path has to produce the same values -- except
                 * where the values provably cannot leave [0,1]; see
