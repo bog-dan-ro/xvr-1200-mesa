@@ -156,18 +156,6 @@
  * draw at 136 draws per frame.  Consecutive draws in a view share a matrix, so
  * most of those probes are recomputing an answer we already had.
  */
-struct wc_hwtl_cache {
-   bool valid;
-   const void *vs;
-   const void *cptr;
-   unsigned csize;
-   uint32_t chash;
-   bool clamp;
-   unsigned tex_unit;
-   unsigned nin;
-   int pos_slot, col_slot, tex_slot[2];
-};
-
 /* One vertex-shader output, as a function of the vertex-shader inputs. */
 struct wc_hwtl_slot {
    bool present;
@@ -175,6 +163,72 @@ struct wc_hwtl_slot {
    unsigned src;	/* input slot, when linear */
    float a[4][4];	/* out[i] = sum_j a[i][j] * in[src][j] + bias[i] */
    float bias[4];
+};
+
+/*
+ * WAYS, and why TWO and not eight.
+ *
+ * The note above measured the interpreter at ~12% of an ioquake3 frame; the
+ * 2026-08-18 profile (`q3profile.sh cg`) confirms it -- the cluster
+ * fetch_src_file_channel + fetch_source + get_index_registers + store_dest +
+ * exec_instruction + wc_hwtl_extract is 11.7% with one texture unit and **17.0%
+ * with two**, still the largest driver cost after the pack loop.
+ *
+ * The two-unit half of that was ALTERNATION, not capacity.  Quake III mixes
+ * single-texture draws (HUD, sky) with two-unit ones, `tex_unit` is part of the
+ * key, and with one entry consecutive draws evicted each other: 72516 probes a
+ * run at a 55% hit rate with multitexture on, against 49219 at 75% with it off --
+ * a WORSE hit rate on FEWER draws.
+ *
+ * Two ways hold both configurations.  EIGHT measured SLOWER on the single-unit
+ * path -- 29.5 fps against 30.0 over three runs each -- even though it probed 11%
+ * less, because the memoised maps are ~400 bytes per way and the pack loop streams
+ * about a megabyte through the caches every frame: spreading the payload over 3.3
+ * KB turned a copy that was always hot into one that is usually cold.  The
+ * capacity that helps is the smallest that stops the alternation.
+ */
+#define WC_HWTL_CACHE_WAYS 2u
+
+/*
+ * THE KEY IS ITS OWN STRUCT, and that is not cosmetic.
+ *
+ * A draw builds a key with `= {0}` before the lookup.  While the maps were part
+ * of the same struct that zeroed ~1.6 KB on EVERY draw -- about 250 KB a frame at
+ * ioquake3's draw rate -- and it cost 0.5 fps, more than the extra ways saved.
+ * Keeping the key small keeps that initialisation to a few dozen bytes and keeps
+ * the scan's working set to one or two cache lines.
+ */
+struct wc_hwtl_key {
+   bool valid;
+   const void *vs;
+   /*
+    * The shader's token pointer and its shape, alongside its address.
+    *
+    * The address alone is the identity only while the shader lives.  With one
+    * entry a freed-and-recycled draw_vertex_shader could false-hit for a single
+    * draw; with eight ways a stale key can sit there much longer, and the
+    * constant-buffer pointer is Quake III's persistent one, so it does not
+    * discriminate.  Two more compares -- the tokens the shader was built from and
+    * its input/output/instruction counts -- mean a recycled address has to match
+    * a different shader's token allocation AND its shape to be believed.  It is a
+    * narrowing, not a proof: there is no refcount to take on a
+    * draw_vertex_shader, unlike the texture cache which pins its resource.
+    */
+   const void *vs_tokens;
+   unsigned vs_shape;
+   const void *cptr;
+   unsigned csize;
+   uint32_t chash;
+   bool clamp;
+   unsigned tex_unit;
+};
+
+struct wc_hwtl_cache {
+   struct wc_hwtl_key key;
+   unsigned nin;
+   int pos_slot, col_slot, tex_slot[2];
+   /* The recovered maps live in the entry, so one way is self-contained. */
+   struct wc_hwtl_slot pos, col, tex[2];
 };
 
 enum wildcat_tex_mode {
@@ -375,10 +429,12 @@ struct wildcat_vbuf_render {
     */
    float hwtl_in[WC_HWTL_NPROBE][WC_HWTL_MAX_IN][4];
    float hwtl_out[WC_HWTL_NPROBE][WC_HWTL_MAX_OUT][4];
-   struct wc_hwtl_cache hwtl_cache;
-   struct wc_hwtl_slot hwtl_pos, hwtl_col;
-   /* One recovered coordinate map per HARDWARE unit; see texture_unit[]. */
-   struct wc_hwtl_slot hwtl_tex[2];
+   /* Each way holds a key and the maps recovered under it; see
+    * WC_HWTL_CACHE_WAYS.  `hwtl_victim` is the round-robin replacement index and
+    * `hwtl_fill` the entry the probe in flight will fill. */
+   struct wc_hwtl_cache hwtl_cache[WC_HWTL_CACHE_WAYS];
+   unsigned hwtl_victim;
+   struct wc_hwtl_cache *hwtl_fill;
    bool warned_hwtl;
    bool warned_hwtl_format;
 
@@ -3915,11 +3971,19 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * recovered maps depend on is in the key; see struct wc_hwtl_cache.
     */
    {
-      struct wc_hwtl_cache key = {0};
+      struct wc_hwtl_key key = {0};
       const struct draw_buffer_info *cb =
          &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
 
       key.vs = draw->vs.vertex_shader;
+      if (draw->vs.vertex_shader) {
+         const struct draw_vertex_shader *dvs = draw->vs.vertex_shader;
+
+         key.vs_tokens = dvs->state.tokens;
+         key.vs_shape = (dvs->info.num_inputs & 0xffu) |
+            ((dvs->info.num_outputs & 0xffu) << 8) |
+            ((dvs->info.num_instructions & 0xffffu) << 16);
+      }
       key.cptr = cb->ptr;
       key.csize = cb->size;
       key.clamp = rast->clamp_vertex_color;
@@ -3931,27 +3995,37 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       if (cb->ptr && cb->size && cb->size <= WC_HWTL_MAX_CONST_BYTES)
          key.chash = wc_hwtl_hash(cb->ptr, cb->size);
 
-      if (wvr->hwtl_cache.valid && key.vs == wvr->hwtl_cache.vs &&
-          key.cptr == wvr->hwtl_cache.cptr &&
-          key.csize == wvr->hwtl_cache.csize &&
-          key.chash == wvr->hwtl_cache.chash &&
-          key.clamp == wvr->hwtl_cache.clamp &&
-          key.tex_unit == wvr->hwtl_cache.tex_unit &&
-          key.csize <= WC_HWTL_MAX_CONST_BYTES) {
-         nin = wvr->hwtl_cache.nin;
-         pos = wvr->hwtl_pos;
-         col = wvr->hwtl_col;
-         tex[0] = wvr->hwtl_tex[0];
-         tex[1] = wvr->hwtl_tex[1];
-         pos_slot = wvr->hwtl_cache.pos_slot;
-         col_slot = wvr->hwtl_cache.col_slot;
-         tex_slot[0] = wvr->hwtl_cache.tex_slot[0];
-         tex_slot[1] = wvr->hwtl_cache.tex_slot[1];
-         wildcat_drops.hwtl_probe_hits++;
-         goto probed;
+      if (key.csize <= WC_HWTL_MAX_CONST_BYTES) {
+         for (unsigned w = 0; w < WC_HWTL_CACHE_WAYS; w++) {
+            const struct wc_hwtl_cache *c = &wvr->hwtl_cache[w];
+
+            if (!c->key.valid || c->key.vs != key.vs ||
+                c->key.vs_tokens != key.vs_tokens ||
+                c->key.vs_shape != key.vs_shape ||
+                c->key.cptr != key.cptr || c->key.csize != key.csize ||
+                c->key.chash != key.chash || c->key.clamp != key.clamp ||
+                c->key.tex_unit != key.tex_unit)
+               continue;
+            nin = c->nin;
+            pos = c->pos;
+            col = c->col;
+            tex[0] = c->tex[0];
+            tex[1] = c->tex[1];
+            pos_slot = c->pos_slot;
+            col_slot = c->col_slot;
+            tex_slot[0] = c->tex_slot[0];
+            tex_slot[1] = c->tex_slot[1];
+            wildcat_drops.hwtl_probe_hits++;
+            goto probed;
+         }
       }
-      wvr->hwtl_cache = key;		/* valid is set once the probe passes */
-      wvr->hwtl_cache.valid = false;
+      /* Miss: take the next way round-robin.  valid stays false until the probe
+       * has passed, so a fallback below leaves the way empty rather than
+       * poisoned. */
+      wvr->hwtl_fill = &wvr->hwtl_cache[wvr->hwtl_victim];
+      wvr->hwtl_victim = (wvr->hwtl_victim + 1u) % WC_HWTL_CACHE_WAYS;
+      wvr->hwtl_fill->key = key;
+      wvr->hwtl_fill->key.valid = false;
    }
 
    nin = wc_hwtl_run_probe(wvr);
@@ -3993,16 +4067,20 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
          wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i]);
 
-   wvr->hwtl_pos = pos;
-   wvr->hwtl_col = col;
-   wvr->hwtl_tex[0] = tex[0];
-   wvr->hwtl_tex[1] = tex[1];
-   wvr->hwtl_cache.nin = nin;
-   wvr->hwtl_cache.pos_slot = pos_slot;
-   wvr->hwtl_cache.col_slot = col_slot;
-   wvr->hwtl_cache.tex_slot[0] = tex_slot[0];
-   wvr->hwtl_cache.tex_slot[1] = tex_slot[1];
-   wvr->hwtl_cache.valid = true;
+   {
+      struct wc_hwtl_cache *e = wvr->hwtl_fill;
+
+      e->pos = pos;
+      e->col = col;
+      e->tex[0] = tex[0];
+      e->tex[1] = tex[1];
+      e->nin = nin;
+      e->pos_slot = pos_slot;
+      e->col_slot = col_slot;
+      e->tex_slot[0] = tex_slot[0];
+      e->tex_slot[1] = tex_slot[1];
+      e->key.valid = true;
+   }
 
 probed:
    /* Same rule as the draw-module path: no COLOR varying means the colour is
