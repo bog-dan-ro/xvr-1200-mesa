@@ -983,8 +983,19 @@ wildcat_cs_commit_triangle_payload(struct wildcat_cs *cs,
 static void
 wildcat_cs_dump(const struct wildcat_cs *cs)
 {
-   printf("wildcat: DRAW stream %u words, %u entries (host order)\n",
-          cs->stream.count, cs->stream.entry_count);
+   /*
+    * "Host order" is true of the COMMAND words and misleading about the rest:
+    * wildcat_pack_float already wrote the primitive payload as little-endian
+    * words (see wildcat_cs_entry_carries_payload and the submit path), so on a
+    * big-endian host a payload word prints byte-reversed.  Saying which host
+    * produced the dump is what lets check_mesa_draw_stream.py decode those
+    * floats on either one -- and what makes "the packer left the payload
+    * little-endian" a thing a dump can be checked for at all.
+    */
+   printf("wildcat: DRAW stream %u words, %u entries (host order, host %s; "
+          "primitive payload words are little-endian)\n",
+          cs->stream.count, cs->stream.entry_count,
+          UTIL_ARCH_BIG_ENDIAN ? "big-endian" : "little-endian");
    for (uint32_t i = 0; i < cs->stream.count; i++) {
       printf(" %08x", cs->words[i]);
       if ((i % 8) == 7)
