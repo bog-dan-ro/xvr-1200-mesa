@@ -135,6 +135,13 @@ struct wildcat_cs {
     * different picture from what any two-sampler program asks for.
     */
    bool two_unit_supported;
+   /*
+    * ABI 1.27: two units WITH backface culling.  Execution routine 0x22 plus the
+    * 0xc6 per-face cull function; a 1.26 kernel pins the non-culling routine and
+    * refuses the submission, so a two-unit draw that culls goes to the draw
+    * module there instead.
+    */
+   bool two_unit_cull_supported;
 
    /*
     * Vertex staging for the per-attribute stream, and the reason it exists.

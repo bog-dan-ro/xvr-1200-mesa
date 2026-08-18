@@ -211,6 +211,13 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_MULTITEXTURE) &&
       (features & DRM_WILDCAT_FEATURE_MULTITEX_COORDS) &&
       info->abi_major == 1 && info->abi_minor >= 26;
+   /*
+    * ABI 1.27 widened the per-attribute position word to the culling execution
+    * routine 0x22.  A 1.26 kernel pins 0x20 and REFUSES the whole submission, so
+    * without this a two-unit draw that culls has to stay off the hardware path.
+    */
+   cs->two_unit_cull_supported = cs->two_unit_supported &&
+      info->abi_major == 1 && info->abi_minor >= 27;
    cs->bo_words = wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
@@ -747,6 +754,18 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
+      /*
+       * ABI 1.27, TWO UNITS ONLY, and it has to be LAST: the per-face cull
+       * functions.  Execution routine 0x22 does not cull by itself -- it
+       * consults this register -- and both the texture block and this one write
+       * it, so the live pair has to come after them.  With one unit the cull
+       * routines carry the test in microcode and the register is inert, which is
+       * why every single-unit stream is untouched.  Measured both ways:
+       * wc3dmultitex `cull`.
+       */
+      if (wildcat_cs_units(cs) == 2u && cs->cull.enabled &&
+          cs->two_unit_cull_supported)
+         wc3c_emit_cull_functions(&cs->stream, &cs->cull, 1);
       if (cs->stream.failed)
          return -1;
       cs->batch_draws++;
@@ -850,9 +869,9 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * two coordinate sets: the packed four-component code is a single projective
     * (s,t,r,q) and unit 1 gets nothing from it, measured on hardware
     * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).
-    * Its execution routine is fixed at 0x20 inside the emitter -- the same
-    * routine the STR path already proves -- so the cull selector does not enter
-    * here; culling itself still comes from the CLIPCULL packets.
+    * Its execution routine is 0x20 without culling and 0x22 with it, from
+    * __TC3VertexFunctionTable[0x84] and [0x8c]; 0x22 also needs the 0xc6 per-face
+    * cull function wildcat_cs_begin emits, and neither half culls alone.
     */
    if (wildcat_cs_units(cs) == 2u) {
       uint32_t floats, iva;
@@ -891,8 +910,12 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
          for (uint32_t i = 0, n = n_vertices * floats; i < n; i++)
             wildcat_store_le32(&w[i], w[i]);
       }
-      wc3c_emit_triangles_attr(&cs->stream, vertices, n_vertices,
-                               cs->rgba_vertices);
+      wc3c_emit_triangles_attr_exec(&cs->stream, vertices, n_vertices,
+                                    cs->rgba_vertices,
+                                    cs->cull.enabled &&
+                                    cs->two_unit_cull_supported ?
+                                    WC3C_EXEC_FUNCTION_CULL_STR :
+                                    WC3C_EXEC_FUNCTION_STR);
       return cs->stream.failed ? -1 : 0;
    }
 
