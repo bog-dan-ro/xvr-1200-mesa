@@ -3892,28 +3892,21 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
    /*
-    * TWO UNITS CANNOT CULL ON THIS PATH.
+    * TWO UNITS AND CULLING NEED ABI 1.27.
     *
     * The per-attribute stream is the only one that carries two coordinate sets,
-    * and its position command is pinned to 0x78000401 -- execution routine 0x20,
-    * the NON-culling two-unit routine (the culling one is 0x22, selected by
-    * vertex-state mask 0x8c).  The vendor's own producer builds that word from
-    * `aSegmentIds[mode + 0xc] & 0x8ffffbfe | table[...] | 1`
-    * (__TCDrawArraysGeneric@0016e992), so it is parameterized by exactly this
-    * selection and 0x78000401 is simply what a non-culling capture produced --
-    * but nothing has yet proved 0x22 in this stream on hardware, and the kernel
-    * validator accepts only the pinned word.
-    *
-    * So a culled two-unit draw goes to the draw module, which culls on the CPU
-    * and leaves the hardware cull off (wildcat_vbuf_draw_elements sets
-    * wildcat_cs_set_cull false) -- correct picture, no hardware T&L.  Lifting
-    * this needs the routine proved on hardware and the validator widened; until
-    * then it is a measured cost, not a wrong image.
+    * and its position command's execution routine is 0x20 without culling and
+    * 0x22 with it (__TC3VertexFunctionTable[0x84] and [0x8c]).  A 1.26 kernel
+    * pins 0x20 and refuses anything else, so there the draw goes to the draw
+    * module, which culls on the CPU and leaves the hardware cull off
+    * (wildcat_vbuf_draw_elements sets wildcat_cs_set_cull false) -- the right
+    * picture without hardware T&L, which cost 38859 Quake III draws a run.
     */
-   if (units == 2 && sp->rasterizer->cull_face != PIPE_FACE_NONE) {
-      wildcat_hwtl_fallback(wvr, "two texture units with backface culling: the "
-                            "per-attribute stream's execution routine is the "
-                            "non-culling one");
+   if (units == 2 && sp->rasterizer->cull_face != PIPE_FACE_NONE &&
+       !wvr->cs.two_unit_cull_supported) {
+      wildcat_hwtl_fallback(wvr, "two texture units with backface culling needs "
+                            "ABI 1.27 (this kernel pins the non-culling "
+                            "execution routine)");
       return false;
    }
 
