@@ -231,6 +231,34 @@ struct wc_hwtl_cache {
    struct wc_hwtl_slot pos, col, tex[2];
 };
 
+/*
+ * One vertex program the token recogniser has been checked against.
+ *
+ * The recogniser (wc_hwtl_recognise) reads the transform out of the constant
+ * buffer instead of interpreting the shader, which is the whole point -- but a
+ * map that is never checked is a guess with extra steps.  The interpreter runs
+ * ONCE for a program, the two answers are compared, and only then is the
+ * recogniser trusted for it.  A disagreement poisons the program instead: the
+ * interpreter keeps serving it, exactly as before.
+ *
+ * Keyed the same way the cache key identifies a shader -- the token allocation
+ * plus its shape -- with the same caveat: there is no refcount to take on a
+ * draw_vertex_shader, so a freed-and-recycled token allocation of the same
+ * shape would be treated as already checked.  What that costs is one skipped
+ * cross-check on a program the recogniser has itself verified token by token,
+ * which is the standing the fragment-program recognisers already have.
+ *
+ * Per context, not global: the table is mutable state on a hot-ish path and
+ * wildcat_vbuf_render is the natural owner, so no two threads share it.
+ */
+#define WC_HWTL_CHECKED_MAX 8u
+
+struct wc_hwtl_checked {
+   const void *tokens;
+   unsigned shape;
+   bool trusted;	/* false: checked and DISAGREED -- never read it again */
+};
+
 enum wildcat_tex_mode {
    WILDCAT_TEX_MODE_RGBA,
    WILDCAT_TEX_MODE_BITMAP_MASK,
@@ -435,6 +463,10 @@ struct wildcat_vbuf_render {
    struct wc_hwtl_cache hwtl_cache[WC_HWTL_CACHE_WAYS];
    unsigned hwtl_victim;
    struct wc_hwtl_cache *hwtl_fill;
+   /* Vertex programs the token recogniser has been cross-checked against the
+    * interpreter for; see wc_hwtl_checked_find(). */
+   struct wc_hwtl_checked hwtl_checked[WC_HWTL_CHECKED_MAX];
+   unsigned hwtl_nchecked;
    bool warned_hwtl;
    bool warned_hwtl_format;
 
@@ -512,6 +544,12 @@ static struct {
    /* Vertex-shader probes actually run, against those a cached result served. */
    unsigned hwtl_probes;
    unsigned hwtl_probe_hits;
+   /* Cache misses the token recogniser served without running the interpreter,
+    * programs it was cross-checked against successfully, and programs where it
+    * disagreed and was switched off.  See wc_hwtl_recognise(). */
+   unsigned hwtl_reads;
+   unsigned hwtl_verified;
+   unsigned hwtl_read_rejected;
    uint64_t tex_upload_bytes;
    int64_t tex_upload_ns;	/* the ioctl alone */
    int64_t tex_sync_ns;	/* the whole path: map, POT pad, swizzle, ioctl */
@@ -614,9 +652,16 @@ static void wildcat_report_drops(void)
              wildcat_drops.hwtl_draws, wildcat_drops.hwtl_triangles,
              wildcat_drops.hwtl_fallbacks, wildcat_drops.hwtl_bad_format,
              wildcat_drops.hwtl_probes, wildcat_drops.hwtl_probe_hits,
-             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) ?
+             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
+              wildcat_drops.hwtl_reads) ?
              100.0 * wildcat_drops.hwtl_probe_hits /
-             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits) : 0.0);
+             (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
+              wildcat_drops.hwtl_reads) : 0.0);
+   mesa_logw("wildcat: vertex-program reader: %u misses served from the "
+             "tokens without interpreting, %u programs cross-checked against "
+             "the interpreter and agreed, %u disagreed and are interpreted\n",
+             wildcat_drops.hwtl_reads, wildcat_drops.hwtl_verified,
+             wildcat_drops.hwtl_read_rejected);
    if (wildcat_drops.submit_count)
       mesa_logw("wildcat: %u DRAW submissions for %u draws = %.1f draws each "
                 "(largest %u); batch cut by entries=%u words=%u boundary=%u; "
@@ -3595,6 +3640,519 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
 }
 
 /*
+ * READ the transform out of the tokens instead of interpreting the shader.
+ *
+ * The probe above is ~100 us and runs 34-38 times per ioquake3 frame; the
+ * 2026-08-18 profile put the TGSI interpreter cluster at 10-11% of the frame in
+ * both cvar settings, the largest driver cost after the pack loop
+ * (findings/profile/hwtl_probe_cost_2026-08-18.md).  A fixed-function GL 1.x
+ * transform is not an opaque program: it is a MUL/MAD chain over four constant
+ * columns plus a MOV per passthrough varying, and the matrix can simply be READ
+ * out of the constant buffer.
+ *
+ * The precedent is wildcat_vbuf_two_unit_modulate_shader on the fragment side,
+ * and so is the discipline: the tokens cannot be guessed, so they were captured
+ * with WILDCAT_DUMP_VS=1 (below) from ioquake3.  Three distinct vertex programs
+ * appear in `demo four`, recorded in
+ * findings/profile/hwtl_token_read_2026-08-18.md:
+ *
+ *   #0  3 in, 3 out, 7 instructions -- position, colour, one texcoord
+ *         0: MUL TEMP[0], CONST[0][0], IN[0].xxxx
+ *         1: MAD TEMP[0], CONST[0][1], IN[0].yyyy, TEMP[0]
+ *         2: MAD TEMP[0], CONST[0][2], IN[0].zzzz, TEMP[0]
+ *         3: MAD OUT[0], CONST[0][3], IN[0].wwww, TEMP[0]
+ *         4: MOV OUT[1], IN[1]
+ *         5: MOV OUT[2], IN[2]
+ *         6: END
+ *   #1  2 in, 2 out, 6 instructions -- the same without the colour MOV
+ *   #2  1 in, 1 out, 2 instructions -- MOV OUT[0], IN[0] then END, the
+ *       already-transformed 2D path, which reads no constants at all
+ *
+ * So the shape recognised here is: an OPTIONAL four-instruction MVP chain,
+ * then zero or more full-width passthrough MOVs from an input to an output,
+ * then END.  That covers all three, and a two-texcoord program (which is what
+ * multitexture emits) falls out as one more MOV without a new case.
+ *
+ * WHAT MAKES IT TRUSTWORTHY.  Two things, and the second is not optional:
+ *
+ *  - every register index, swizzle, write mask, modifier and opcode is checked,
+ *    so an accepted program computes out = C[b]*x + C[b+1]*y + C[b+2]*z +
+ *    C[b+3]*w by TGSI's own semantics, with no constant term.  Anything else
+ *    fails and the interpreter runs, unchanged;
+ *  - the check vertices in wc_hwtl_extract() are what turn "it looked like a
+ *    transform" into "the matrix reproduces the shader", and the recogniser
+ *    needs an equivalent.  It gets one: the FIRST time a program is recognised
+ *    the interpreter still runs, both maps are computed, and they must agree
+ *    (wc_hwtl_checked).  Only then is the interpreter skipped for it.
+ *
+ * WILDCAT_HWTL_READ=0 turns the recogniser off, which makes the A/B a single
+ * build in the same way WILDCAT_HWTL=0 does for the whole path.
+ */
+
+/* A recognised vertex program, as a map from inputs to outputs. */
+struct wc_hwtl_prog {
+   unsigned nin;
+   int mvp_out;			/* output the MAD chain writes, or -1 */
+   unsigned mvp_in;		/* the input it transforms */
+   const float *mvp;		/* CONST[base..base+3]: four columns */
+   int copy_in[WC_HWTL_MAX_OUT];	/* output <- this input, or -1 */
+};
+
+static bool
+wildcat_hwtl_read_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_HWTL_READ", true) ? 1 : 0;
+   return cached != 0;
+}
+
+/* CONST[0][index], unswizzled and unmodified.  Constant buffer 0 only: a
+ * second buffer would be a pointer this code does not hold. */
+static bool
+wc_hwtl_src_is_const(const struct tgsi_full_src_register *s, unsigned index)
+{
+   return s->Register.File == TGSI_FILE_CONSTANT &&
+          !s->Register.Indirect && !s->Register.Absolute &&
+          !s->Register.Negate && s->Register.Index == (int)index &&
+          (!s->Register.Dimension ||
+           (!s->Dimension.Indirect && s->Dimension.Index == 0)) &&
+          s->Register.SwizzleX == TGSI_SWIZZLE_X &&
+          s->Register.SwizzleY == TGSI_SWIZZLE_Y &&
+          s->Register.SwizzleZ == TGSI_SWIZZLE_Z &&
+          s->Register.SwizzleW == TGSI_SWIZZLE_W;
+}
+
+/* IN[input] broadcast from one component -- the .xxxx / .yyyy / .zzzz / .wwww
+ * of the chain.  `component` is a TGSI_SWIZZLE_ value. */
+static bool
+wc_hwtl_src_is_input_splat(const struct tgsi_full_src_register *s,
+                           unsigned input, unsigned component)
+{
+   return s->Register.File == TGSI_FILE_INPUT &&
+          !s->Register.Indirect && !s->Register.Dimension &&
+          !s->Register.Absolute && !s->Register.Negate &&
+          s->Register.Index == (int)input &&
+          s->Register.SwizzleX == component &&
+          s->Register.SwizzleY == component &&
+          s->Register.SwizzleZ == component &&
+          s->Register.SwizzleW == component;
+}
+
+/* A source read straight through, from `file`, with no swizzle or modifier. */
+static bool
+wc_hwtl_src_is_plain(const struct tgsi_full_src_register *s, unsigned file)
+{
+   return s->Register.File == file &&
+          !s->Register.Indirect && !s->Register.Dimension &&
+          !s->Register.Absolute && !s->Register.Negate &&
+          s->Register.Index >= 0 &&
+          s->Register.SwizzleX == TGSI_SWIZZLE_X &&
+          s->Register.SwizzleY == TGSI_SWIZZLE_Y &&
+          s->Register.SwizzleZ == TGSI_SWIZZLE_Z &&
+          s->Register.SwizzleW == TGSI_SWIZZLE_W;
+}
+
+/* A whole-register destination in `file`. */
+static bool
+wc_hwtl_dst_is_plain(const struct tgsi_full_dst_register *d, unsigned file)
+{
+   return d->Register.File == file && !d->Register.Indirect &&
+          !d->Register.Dimension && d->Register.Index >= 0 &&
+          d->Register.WriteMask == TGSI_WRITEMASK_XYZW;
+}
+
+static bool
+wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
+{
+   const struct draw_vertex_shader *dvs = draw->vs.vertex_shader;
+   const struct draw_buffer_info *cb =
+      &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0, mvp_len = 0, mvp_base = 0;
+   int temp = -1;
+   bool match = true, ended = false;
+
+   if (!dvs || !dvs->state.tokens)
+      return false;
+   info = &dvs->info;
+   if (info->processor != MESA_SHADER_VERTEX)
+      return false;
+   if (!info->num_inputs || info->num_inputs > WC_HWTL_MAX_IN ||
+       !info->num_outputs || info->num_outputs > WC_HWTL_MAX_OUT)
+      return false;
+   /*
+    * Everything the straight-line reading below cannot account for.  The
+    * per-instruction checks would reject most of these anyway (an immediate or
+    * a system value is a source file this walk never accepts); stating them up
+    * front is cheap and makes the accepted set explicit rather than implied.
+    */
+   if (info->immediate_count || info->num_system_values || info->uses_kill ||
+       info->uses_instanceid || info->uses_vertexid ||
+       info->uses_vertexid_nobase || info->uses_basevertex ||
+       info->indirect_files || info->dim_indirect_files ||
+       info->samplers_declared || info->images_declared ||
+       info->shader_buffers_declared || (info->const_buffers_declared & ~1u))
+      return false;
+
+   prog->mvp_out = -1;
+   prog->mvp_in = 0;
+   prog->mvp = NULL;
+   prog->nin = info->num_inputs;
+   for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
+      prog->copy_in[i] = -1;
+
+   if (tgsi_parse_init(&parse, dvs->state.tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      if (ended || op->Saturate) {
+         match = false;
+         break;
+      }
+      /* The chain, if there is one, is the first thing in the program: it is
+       * the only construct that writes the temporary. */
+      if (instruction == 0)
+         mvp_len = op->Opcode == TGSI_OPCODE_MUL ? 4u : 0u;
+
+      if (instruction < mvp_len) {
+         const unsigned k = instruction;	/* also the source component */
+         const bool last = k == 3u;
+
+         if (k == 0) {
+            /* MUL TEMP[t], CONST[0][b], IN[m].xxxx -- t, b and m are read off
+             * here and every later instruction is checked against them. */
+            match = op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                    wc_hwtl_dst_is_plain(&inst->Dst[0], TGSI_FILE_TEMPORARY) &&
+                    inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+                    inst->Src[0].Register.Index >= 0 &&
+                    inst->Src[1].Register.File == TGSI_FILE_INPUT &&
+                    inst->Src[1].Register.Index >= 0 &&
+                    inst->Src[1].Register.Index < (int)info->num_inputs;
+            if (!match)
+               break;
+            temp = inst->Dst[0].Register.Index;
+            mvp_base = (unsigned)inst->Src[0].Register.Index;
+            prog->mvp_in = (unsigned)inst->Src[1].Register.Index;
+            match = wc_hwtl_src_is_const(&inst->Src[0], mvp_base) &&
+                    wc_hwtl_src_is_input_splat(&inst->Src[1], prog->mvp_in,
+                                               TGSI_SWIZZLE_X);
+         } else {
+            /* MAD <dst>, CONST[0][b+k], IN[m].<k><k><k><k>, TEMP[t] */
+            match = op->Opcode == TGSI_OPCODE_MAD &&
+                    op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                    wc_hwtl_src_is_const(&inst->Src[0], mvp_base + k) &&
+                    wc_hwtl_src_is_input_splat(&inst->Src[1], prog->mvp_in, k) &&
+                    wc_hwtl_src_is_plain(&inst->Src[2], TGSI_FILE_TEMPORARY) &&
+                    inst->Src[2].Register.Index == temp;
+            if (!match)
+               break;
+            if (!last) {
+               match = wc_hwtl_dst_is_plain(&inst->Dst[0],
+                                            TGSI_FILE_TEMPORARY) &&
+                       inst->Dst[0].Register.Index == temp;
+            } else {
+               match = wc_hwtl_dst_is_plain(&inst->Dst[0], TGSI_FILE_OUTPUT) &&
+                       inst->Dst[0].Register.Index < (int)info->num_outputs;
+               if (match)
+                  prog->mvp_out = inst->Dst[0].Register.Index;
+            }
+         }
+      } else if (op->Opcode == TGSI_OPCODE_MOV) {
+         /* MOV OUT[o], IN[m] -- a varying passed straight through. */
+         match = op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 wc_hwtl_dst_is_plain(&inst->Dst[0], TGSI_FILE_OUTPUT) &&
+                 inst->Dst[0].Register.Index < (int)info->num_outputs &&
+                 wc_hwtl_src_is_plain(&inst->Src[0], TGSI_FILE_INPUT) &&
+                 inst->Src[0].Register.Index < (int)info->num_inputs;
+         if (!match)
+            break;
+         /* An output written twice would make the LAST write the answer.
+          * Refuse rather than reason about the order. */
+         match = prog->copy_in[inst->Dst[0].Register.Index] < 0 &&
+                 inst->Dst[0].Register.Index != prog->mvp_out;
+         prog->copy_in[inst->Dst[0].Register.Index] =
+            inst->Src[0].Register.Index;
+      } else if (op->Opcode == TGSI_OPCODE_END) {
+         match = op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+         ended = true;
+      } else {
+         match = false;
+      }
+      instruction++;
+   }
+   tgsi_parse_free(&parse);
+   if (!match || !ended || instruction != info->num_instructions)
+      return false;
+   /* A truncated chain would leave the temporary half-written and the output
+    * unwritten; nothing above can reach END mid-chain, but say so. */
+   if (mvp_len && prog->mvp_out < 0)
+      return false;
+
+   if (mvp_len) {
+      /*
+       * Four vec4s of host floats at CONST[mvp_base], from the very pointer
+       * the interpreter would be handed.  The bound must be checked: a shader
+       * may name a constant the application never uploaded, and reading past
+       * the buffer is not something a wrong answer would make obvious.
+       *
+       * The alignment test is not decoration either -- sparc64 traps on an
+       * unaligned float load.  Mesa's constant uploader gives far more than
+       * four bytes, so this only ever costs the test.
+       */
+      unsigned span = (mvp_base + 4u) * 16u;
+
+      if (!cb->ptr || cb->size < span || ((uintptr_t)cb->ptr & 3u) != 0)
+         return false;
+      prog->mvp = (const float *)cb->ptr + mvp_base * 4u;
+      /*
+       * The interpreter path rejects a shader that produced a NaN or an
+       * infinity (wc_hwtl_run_probe), and reading the matrix must not lose
+       * that: once a program is trusted, a LATER draw could upload a
+       * degenerate matrix and nothing else would look at it.  Sixteen tests on
+       * a cache miss; the probe they replace was 100 us.
+       */
+      for (unsigned i = 0; i < 16u; i++)
+         if (!isfinite(prog->mvp[i]))
+            return false;
+   }
+   return true;
+}
+
+/*
+ * One output's affine map, read out of the recognised program.
+ *
+ * The form is wc_hwtl_extract()'s exactly:
+ *     out[i] = sum_j a[i][j] * in[src][j] + bias[i]
+ *
+ * The chain computes out = C[b]*x + C[b+1]*y + C[b+2]*z + C[b+3]*w, so
+ * C[b+j] is the column scaled by input component j and a[i][j] = mvp[j*4 + i].
+ * A passthrough MOV is the identity.  bias is zero in both cases: neither form
+ * has a constant term, which is also why the all-zero probe vertex returns zero
+ * and the interpreter agrees.
+ *
+ * Returns false for an output the program does not write, leaving `out` zeroed
+ * -- i.e. `present` false, which is what wc_hwtl_extract() leaves on failure.
+ */
+static bool
+wc_hwtl_prog_slot(const struct wc_hwtl_prog *prog, int slot,
+                  struct wc_hwtl_slot *out)
+{
+   bool any = false;
+   unsigned i, j;
+
+   memset(out, 0, sizeof(*out));
+   if (slot < 0 || (unsigned)slot >= WC_HWTL_MAX_OUT)
+      return false;
+   if (slot == prog->mvp_out) {
+      for (i = 0; i < 4; i++)
+         for (j = 0; j < 4; j++) {
+            out->a[i][j] = prog->mvp[j * 4u + i];
+            if (out->a[i][j] != 0.0f)
+               any = true;
+         }
+      out->src = prog->mvp_in;
+   } else if (prog->copy_in[slot] >= 0) {
+      for (i = 0; i < 4; i++)
+         out->a[i][i] = 1.0f;
+      out->src = (unsigned)prog->copy_in[slot];
+      any = true;
+   } else {
+      return false;
+   }
+   out->present = true;
+   /* wc_hwtl_extract() reports an output that depends on no input as constant
+    * with src 0.  A zero matrix is the one way this form can do that; matching
+    * it keeps the two answers comparable field for field. */
+   if (!any) {
+      out->linear = false;
+      out->src = 0;
+   } else {
+      out->linear = true;
+   }
+   return true;
+}
+
+/*
+ * Do the read and the interpretation agree?
+ *
+ * A tolerance rather than bit equality.  The two are expected to agree
+ * exactly -- the interpreter's basis vertex multiplies one column by 1.0f and
+ * adds three products with 0.0f, which is exact -- but pinning the gate to the
+ * last bit would make a compiler's contraction choice, not a wrong matrix, the
+ * thing that poisons a program.
+ */
+static bool
+wc_hwtl_slot_same(const struct wc_hwtl_slot *a, const struct wc_hwtl_slot *b)
+{
+   unsigned i, j;
+
+   if (a->present != b->present)
+      return false;
+   if (!a->present)
+      return true;
+   if (a->linear != b->linear)
+      return false;
+   if (a->linear && a->src != b->src)
+      return false;
+   for (i = 0; i < 4; i++) {
+      if (fabsf(a->bias[i] - b->bias[i]) >
+          1e-6f * (fabsf(a->bias[i]) + 1.0f))
+         return false;
+      if (!a->linear)
+         continue;
+      for (j = 0; j < 4; j++)
+         if (fabsf(a->a[i][j] - b->a[i][j]) >
+             1e-6f * (fabsf(a->a[i][j]) + 1.0f))
+            return false;
+   }
+   return true;
+}
+
+static bool
+wc_hwtl_agrees(const struct wc_hwtl_prog *prog, int slot,
+               const struct wc_hwtl_slot *probed)
+{
+   struct wc_hwtl_slot read;
+
+   wc_hwtl_prog_slot(prog, slot, &read);
+   return wc_hwtl_slot_same(&read, probed);
+}
+
+/* The checked-programs table.  NULL when this program has not been checked. */
+static struct wc_hwtl_checked *
+wc_hwtl_checked_find(struct wildcat_vbuf_render *wvr, const void *tokens,
+                     unsigned shape)
+{
+   for (unsigned i = 0; i < wvr->hwtl_nchecked; i++)
+      if (wvr->hwtl_checked[i].tokens == tokens &&
+          wvr->hwtl_checked[i].shape == shape)
+         return &wvr->hwtl_checked[i];
+   return NULL;
+}
+
+static void
+wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
+                    unsigned shape, bool trusted)
+{
+   struct wc_hwtl_checked *e;
+
+   if (wvr->hwtl_nchecked >= WC_HWTL_CHECKED_MAX)
+      return;
+   e = &wvr->hwtl_checked[wvr->hwtl_nchecked++];
+   e->tokens = tokens;
+   e->shape = shape;
+   e->trusted = trusted;
+}
+
+/*
+ * WILDCAT_DUMP_VS -- the vertex-side counterpart of WILDCAT_DUMP_FS.
+ *
+ * The probe above costs ~100 us and runs 34-38 times per ioquake3 frame, which
+ * the 2026-08-18 profile measured at 10-11% of the frame.  A fixed-function GL
+ * 1.x transform is a handful of DP4/MUL/MAD instructions over a constant
+ * matrix, so it can be READ instead of interpreted -- but only against the
+ * tokens the Mesa state tracker really emits, and exactly as with the fragment
+ * environment those cannot be guessed.  This is how they are obtained: run the
+ * app with WILDCAT_DUMP_VS=1 and read back, for each distinct vertex program,
+ *
+ *   - the TGSI,
+ *   - the constant buffer as vec4s, and
+ *   - the affine maps the probe recovered from it,
+ *
+ * so a constant index can be matched to a matrix row by inspection rather than
+ * by assumption.  Dumped once per distinct token allocation.
+ */
+#define WC_HWTL_DUMP_MAX	8u
+#define WC_HWTL_DUMP_CONSTS	16u
+
+static void
+wc_hwtl_dump_slot(const char *what, int slot, const struct wc_hwtl_slot *s)
+{
+   if (slot < 0) {
+      mesa_logw("wildcat:   %s: absent", what);
+      return;
+   }
+   if (!s->present) {
+      mesa_logw("wildcat:   %s: output %d, NOT affine", what, slot);
+      return;
+   }
+   if (!s->linear) {
+      mesa_logw("wildcat:   %s: output %d, constant "
+                "[%.6f %.6f %.6f %.6f]", what, slot,
+                s->bias[0], s->bias[1], s->bias[2], s->bias[3]);
+      return;
+   }
+   mesa_logw("wildcat:   %s: output %d = M * in[%u] + b", what, slot, s->src);
+   for (unsigned i = 0; i < 4; i++)
+      mesa_logw("wildcat:     M[%u] = [%.6f %.6f %.6f %.6f]  b[%u] = %.6f",
+                i, s->a[i][0], s->a[i][1], s->a[i][2], s->a[i][3],
+                i, s->bias[i]);
+}
+
+static void
+wc_hwtl_dump_vs(const struct draw_context *draw,
+                const struct wc_hwtl_cache *e)
+{
+   static const void *dumped[WC_HWTL_DUMP_MAX];
+   static unsigned ndumped;
+   static int enabled = -1;
+   const struct draw_vertex_shader *dvs = draw->vs.vertex_shader;
+   const struct draw_buffer_info *cb =
+      &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+   const float *c = cb->ptr;
+   unsigned nvec4;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WILDCAT_DUMP_VS", false) ? 1 : 0;
+   if (!enabled)
+      return;
+   if (!dvs || !dvs->state.tokens)
+      return;
+   for (unsigned i = 0; i < ndumped; i++)
+      if (dumped[i] == dvs->state.tokens)
+         return;
+   if (ndumped >= WC_HWTL_DUMP_MAX)
+      return;
+   dumped[ndumped++] = dvs->state.tokens;
+
+   mesa_logw("wildcat: VERTEX program #%u, %u inputs, %u outputs, "
+             "%u instructions, const buffer %u bytes:", ndumped - 1u,
+             dvs->info.num_inputs, dvs->info.num_outputs,
+             dvs->info.num_instructions, cb->size);
+   tgsi_dump(dvs->state.tokens, 0);
+
+   for (unsigned i = 0; i < dvs->info.num_inputs; i++)
+      mesa_logw("wildcat:   IN[%u] semantic %u index %u", i,
+                dvs->info.input_semantic_name[i],
+                dvs->info.input_semantic_index[i]);
+   for (unsigned i = 0; i < dvs->info.num_outputs; i++)
+      mesa_logw("wildcat:   OUT[%u] semantic %u index %u", i,
+                dvs->info.output_semantic_name[i],
+                dvs->info.output_semantic_index[i]);
+
+   nvec4 = c ? MIN2(cb->size / 16u, WC_HWTL_DUMP_CONSTS) : 0u;
+   for (unsigned i = 0; i < nvec4; i++)
+      mesa_logw("wildcat:   CONST[%u] = [%.6f %.6f %.6f %.6f]", i,
+                c[i * 4 + 0], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]);
+
+   mesa_logw("wildcat:   recovered maps (nin %u):", e->nin);
+   wc_hwtl_dump_slot("pos", e->pos_slot, &e->pos);
+   wc_hwtl_dump_slot("col", e->col_slot, &e->col);
+   wc_hwtl_dump_slot("tex0", e->tex_slot[0], &e->tex[0]);
+   wc_hwtl_dump_slot("tex1", e->tex_slot[1], &e->tex[1]);
+}
+
+/*
  * Read one attribute of one vertex as four floats.  Returns false for a format
  * this path does not decode; the caller then falls back rather than guess.
  *
@@ -4028,44 +4586,112 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wvr->hwtl_fill->key.valid = false;
    }
 
-   nin = wc_hwtl_run_probe(wvr);
-   if (!nin) {
-      wildcat_hwtl_fallback(wvr, "the vertex shader cannot be probed");
-      return false;
-   }
-   wildcat_drops.hwtl_probes++;
-   pos_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
-   col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_COLOR, 0);
-   if (col_slot < 0)
-      col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
-   /* Extracted whether or not texturing is on, so `textured` need not be part
-    * of the cache key; it only decides whether the result is used. */
-   for (i = 0; i < 2; i++) {
-      unsigned index = wvr->coord_index[i];
+   /*
+    * Recover the maps: READ them out of the tokens if the program is one the
+    * recogniser knows, otherwise interpret it.  See wc_hwtl_recognise().
+    *
+    * `verify` is the first sighting of a recognised program: BOTH run, and the
+    * read is believed only once it has reproduced the interpreter.
+    */
+   {
+      struct wc_hwtl_prog prog;
+      struct wc_hwtl_checked *checked = NULL;
+      bool read = false, verify = false;
 
-      tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
-                                            index);
-      if (tex_slot[i] < 0)
-         tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+      if (wildcat_hwtl_read_enabled() && wc_hwtl_recognise(draw, &prog)) {
+         checked = wc_hwtl_checked_find(wvr, wvr->hwtl_fill->key.vs_tokens,
+                                        wvr->hwtl_fill->key.vs_shape);
+         if (!checked)
+            read = verify = true;
+         else
+            read = checked->trusted;
+      }
+
+      if (!read || verify) {
+         nin = wc_hwtl_run_probe(wvr);
+         if (!nin) {
+            wildcat_hwtl_fallback(wvr, "the vertex shader cannot be probed");
+            return false;
+         }
+         wildcat_drops.hwtl_probes++;
+      } else {
+         nin = prog.nin;
+         wildcat_drops.hwtl_reads++;
+      }
+
+      pos_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
+      col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_COLOR, 0);
+      if (col_slot < 0)
+         col_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_BCOLOR, 0);
+      /* Recovered whether or not texturing is on, so `textured` need not be
+       * part of the cache key; it only decides whether the result is used. */
+      for (i = 0; i < 2; i++) {
+         unsigned index = wvr->coord_index[i];
+
+         tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
                                                index);
+         if (tex_slot[i] < 0)
+            tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                                  index);
+      }
+
+      if (!read || verify) {
+         if (pos_slot >= 0 && (unsigned)pos_slot < WC_HWTL_MAX_OUT)
+            wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos);
+         /* Check set 1 for colour: it is the clamped output. */
+         if (col_slot >= 0 && (unsigned)col_slot < WC_HWTL_MAX_OUT)
+            wc_hwtl_extract(wvr, nin, (unsigned)col_slot,
+                            rast->clamp_vertex_color ? 1u : 0u, &col);
+         for (i = 0; i < 2; i++)
+            if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
+               wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i]);
+      }
+
+      if (verify) {
+         /*
+          * The recogniser's own check vertices.  Every map this draw will use
+          * has to come out of the constant buffer the same as the interpreter
+          * computed it, or the program is poisoned and keeps being
+          * interpreted for the life of this context.
+          *
+          * nin is compared too: it is the input count the fetch loop indexes
+          * with, so a disagreement there is as much a wrong answer as a wrong
+          * matrix.
+          */
+         bool agree = prog.nin == nin &&
+                      wc_hwtl_agrees(&prog, pos_slot, &pos) &&
+                      wc_hwtl_agrees(&prog, col_slot, &col) &&
+                      wc_hwtl_agrees(&prog, tex_slot[0], &tex[0]) &&
+                      wc_hwtl_agrees(&prog, tex_slot[1], &tex[1]);
+
+         wc_hwtl_checked_add(wvr, wvr->hwtl_fill->key.vs_tokens,
+                             wvr->hwtl_fill->key.vs_shape, agree);
+         if (agree) {
+            wildcat_drops.hwtl_verified++;
+         } else {
+            wildcat_drops.hwtl_read_rejected++;
+            mesa_logw("wildcat: the vertex-program reader disagreed with the "
+                      "interpreter for this shader; it will be interpreted "
+                      "(please report the WILDCAT_DUMP_VS=1 output)\n");
+         }
+      } else if (read) {
+         wc_hwtl_prog_slot(&prog, pos_slot, &pos);
+         wc_hwtl_prog_slot(&prog, col_slot, &col);
+         wc_hwtl_prog_slot(&prog, tex_slot[0], &tex[0]);
+         wc_hwtl_prog_slot(&prog, tex_slot[1], &tex[1]);
+      }
    }
-   if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT ||
-       !wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos) || !pos.linear) {
+
+   if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT || !pos.present ||
+       !pos.linear) {
       wildcat_hwtl_fallback(wvr, "position is not an affine function of one "
                             "vertex attribute");
       return false;
    }
-   /* Check set 1 for colour: it is the clamped output. */
-   if (col_slot >= 0 && (unsigned)col_slot < WC_HWTL_MAX_OUT)
-      wc_hwtl_extract(wvr, nin, (unsigned)col_slot,
-                      rast->clamp_vertex_color ? 1u : 0u, &col);
    if (col_slot >= 0 && !col.present) {
       wildcat_hwtl_fallback(wvr, "the colour output is not affine");
       return false;
    }
-   for (i = 0; i < 2; i++)
-      if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
-         wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i]);
 
    {
       struct wc_hwtl_cache *e = wvr->hwtl_fill;
@@ -4080,6 +4706,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       e->tex_slot[0] = tex_slot[0];
       e->tex_slot[1] = tex_slot[1];
       e->key.valid = true;
+      wc_hwtl_dump_vs(draw, e);
    }
 
 probed:
