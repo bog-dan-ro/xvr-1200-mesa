@@ -68,6 +68,7 @@
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
 #include "softpipe/sp_state.h"
+#include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_parse.h"
 /* softpipe_resource(): its `timestamp` field is the write counter the resident
  * texture cache keys on.  Softpipe bumps it in transfer_unmap for every
@@ -2375,6 +2376,32 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr)
     * cache is deliberately kept: the allocation is still resident and a
     * later re-enable of the same image must not re-upload it.
     */
+   /*
+    * WILDCAT_DUMP_FS dumps any fragment program whose declared-sampler mask this
+    * driver does not handle, once per distinct mask.  Gallium has no
+    * fixed-function texture environment -- the GL state tracker compiles
+    * glTexEnv into the shader -- so the ONLY way to know a two-unit GL_MODULATE
+    * from any other two-sampler program is to recognize the exact tokens the
+    * state tracker emits, and they cannot be guessed.  This is how to obtain
+    * them: run the app with WILDCAT_DUMP_FS=1 and read the TGSI back.
+    */
+   if (sp->fs_variant && sp->fs_variant->tokens &&
+       sp->fs_variant->info.samplers_declared != 1 &&
+       sp->fs_variant->info.samplers_declared != 2 &&
+       sp->fs_variant->info.samplers_declared != 0 &&
+       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+      static unsigned dumped_masks;
+      unsigned mask = sp->fs_variant->info.samplers_declared;
+
+      if (mask < 32 && !(dumped_masks & (1u << mask))) {
+         dumped_masks |= 1u << mask;
+         mesa_logw("wildcat: UNHANDLED fragment program, samplers_declared="
+                   "%#x, %u inputs, %u instructions:\n", mask,
+                   sp->fs_variant->info.num_inputs,
+                   sp->fs_variant->info.num_instructions);
+         tgsi_dump(sp->fs_variant->tokens, 0);
+      }
+   }
    if (!sp->fs_variant ||
        (sp->fs_variant->info.samplers_declared != 1 &&
         sp->fs_variant->info.samplers_declared != 2)) {
