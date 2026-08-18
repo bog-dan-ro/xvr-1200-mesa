@@ -76,6 +76,7 @@
 #include "softpipe/sp_texture.h"
 #include "util/blend.h"
 #include "util/log.h"
+#include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
 #include "util/os_time.h"
@@ -3555,6 +3556,35 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
  * computed once per draw, so the common aligned array now takes plain loads
  * and only a genuinely misaligned one pays memcpy.
  */
+/*
+ * UNORM8 decode, without the integer-to-float conversion.
+ *
+ * sparc64 has no register path from an integer register to a float register, so
+ * `p[0] * (1.0f / 255.0f)` compiles to a store to the stack, a load into an FP
+ * register, fitos, fmuls and a store of the result -- five operations with two
+ * dependent L1 accesses, per channel, per vertex.  Profiling
+ * `glnativemultitex bench -c 0` found those arms at ~16% of wildcat_hwtl_draw,
+ * with the store/load pair visible in the annotation
+ * (`st %g1,[%fp+0x4f7]` / `ld [%fp+0x4f7],%f8`).
+ *
+ * The table holds all 256 results, so the decode becomes one load.  It is filled
+ * at run time with the SAME expression it replaces, on the same FPU: the values
+ * are therefore bit-identical by construction rather than by an argument about
+ * how the compiler folds a constant.  util_call_once makes that safe for
+ * concurrent contexts and costs one relaxed load per install.
+ */
+static float wc_hwtl_unorm8[256];
+static util_once_flag wc_hwtl_unorm8_once = UTIL_ONCE_FLAG_INIT;
+
+static void
+wc_hwtl_unorm8_init(void)
+{
+   unsigned i;
+
+   for (i = 0; i < 256; i++)
+      wc_hwtl_unorm8[i] = i * (1.0f / 255.0f);
+}
+
 static ALWAYS_INLINE bool
 wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
 {
@@ -3600,21 +3630,21 @@ wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
          memcpy(out, p, sizeof(float));
       return true;
    case PIPE_FORMAT_R8G8B8A8_UNORM:
-      out[0] = p[0] * (1.0f / 255.0f);
-      out[1] = p[1] * (1.0f / 255.0f);
-      out[2] = p[2] * (1.0f / 255.0f);
-      out[3] = p[3] * (1.0f / 255.0f);
+      out[0] = wc_hwtl_unorm8[p[0]];
+      out[1] = wc_hwtl_unorm8[p[1]];
+      out[2] = wc_hwtl_unorm8[p[2]];
+      out[3] = wc_hwtl_unorm8[p[3]];
       return true;
    case PIPE_FORMAT_B8G8R8A8_UNORM:
-      out[0] = p[2] * (1.0f / 255.0f);
-      out[1] = p[1] * (1.0f / 255.0f);
-      out[2] = p[0] * (1.0f / 255.0f);
-      out[3] = p[3] * (1.0f / 255.0f);
+      out[0] = wc_hwtl_unorm8[p[2]];
+      out[1] = wc_hwtl_unorm8[p[1]];
+      out[2] = wc_hwtl_unorm8[p[0]];
+      out[3] = wc_hwtl_unorm8[p[3]];
       return true;
    case PIPE_FORMAT_R8G8B8_UNORM:
-      out[0] = p[0] * (1.0f / 255.0f);
-      out[1] = p[1] * (1.0f / 255.0f);
-      out[2] = p[2] * (1.0f / 255.0f);
+      out[0] = wc_hwtl_unorm8[p[0]];
+      out[1] = wc_hwtl_unorm8[p[1]];
+      out[2] = wc_hwtl_unorm8[p[2]];
       out[3] = 1.0f;
       return true;
    default:
@@ -3638,6 +3668,18 @@ wc_hwtl_format_size(enum pipe_format f)
    case PIPE_FORMAT_R8G8B8_UNORM:	return 3;
    default:				return 0;
    }
+}
+
+/*
+ * The formats wc_hwtl_fetch decodes into [0,1] by construction: an 8-bit
+ * unsigned channel over 255, plus R8G8B8's literal 1.0f alpha.  Everything else
+ * it accepts is float and carries whatever the application wrote.
+ */
+static bool
+wc_hwtl_format_is_unorm8(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_R8G8B8A8_UNORM || f == PIPE_FORMAT_B8G8R8A8_UNORM ||
+          f == PIPE_FORMAT_R8G8B8_UNORM;
 }
 
 /* The IVA carries three position floats and nothing else, so only these two
@@ -3791,7 +3833,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    int pos_slot, col_slot, tex_slot[2];
    unsigned units;
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
-   bool pos_is_2d, col_is_constant, col_is_passthrough;
+   bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2];
 
    if (!wvr->cs.hwtl_supported) {
@@ -4179,6 +4221,19 @@ probed:
       col_is_constant = cc != NULL;
    }
    col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
+   /*
+    * Clamping cannot move a value that is already in [0,1], and a UNORM8 array
+    * read straight through is: every arm of wc_hwtl_fetch that decodes one
+    * produces p[i]/255 or the literal 1.0f.  So the SATURATE loop below runs
+    * only when the source can leave the range -- a float array, or any
+    * transform that is not the identity.
+    *
+    * It is worth deciding here rather than per vertex: the clamp compiles to
+    * four FP compare-and-branch pairs a vertex, and the annotation of
+    * `bench -c 0` put one `fbule,pn` at 8.9% of wildcat_hwtl_draw.
+    */
+   col_needs_clamp = rast->clamp_vertex_color && !col_is_constant &&
+      !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format));
    for (i = 0; i < 2; i++)
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
          (tex[i].linear && wc_hwtl_is_identity(&tex[i]));
@@ -4272,8 +4327,10 @@ probed:
                else
                   wc_hwtl_apply(&col, in, v);
                /* The draw module clamps colour outputs under this flag, so
-                * the hardware path has to produce the same values. */
-               if (rast->clamp_vertex_color)
+                * the hardware path has to produce the same values -- except
+                * where the values provably cannot leave [0,1]; see
+                * col_needs_clamp. */
+               if (col_needs_clamp)
                   for (i = 0; i < 4; i++)
                      v[i] = SATURATE(v[i]);
             }
@@ -5530,6 +5587,8 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    if (wildcat_native_mode() == WILDCAT_NATIVE_OFF)
       return;
+
+   util_call_once(&wc_hwtl_unorm8_once, wc_hwtl_unorm8_init);
 
    {
       static bool drop_report_registered;
