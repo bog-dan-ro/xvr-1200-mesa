@@ -594,6 +594,9 @@ static struct {
    unsigned batch_draws_max;
    unsigned bo_stalls;
    unsigned bo_words;
+   /* Vertices whose texture coordinate carried a q != 1, i.e. draws that used
+    * glTexCoord4f/TXP projectively.  See wildcat_vbuf_rcp_q(). */
+   unsigned proj_texcoord_vertices;
 } wildcat_drops;
 
 static void wildcat_report_drops(void)
@@ -711,6 +714,11 @@ static void wildcat_report_drops(void)
              wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize);
+   if (wildcat_drops.proj_texcoord_vertices)
+      mesa_logw("wildcat: projective texture coordinates: %u vertices with "
+                "q != 1, divided at the vertex (exact while q is constant "
+                "across a primitive, an approximation if it is not)\n",
+                wildcat_drops.proj_texcoord_vertices);
    if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
@@ -1450,6 +1458,44 @@ wildcat_vbuf_hw_stride(const struct wildcat_vbuf_render *wvr, bool rgba)
  * they normalize the draw module's window coordinates onto the hardware target,
  * placing the framebuffer where that map says it lives.  For a framebuffer that
  * IS the target both biases vanish and this is the original arithmetic. */
+/*
+ * The reciprocal of a texture coordinate's q, for the projective divide.
+ *
+ * GL's effective coordinate is s/q -- that is what glTexCoord4f's fourth
+ * component and TGSI's TXP mean -- so the divide has to happen before the
+ * power-of-two scale and bias the packers apply.  Ignoring q, which this driver
+ * did until 2026-08-19, samples q times the intended coordinate.
+ *
+ * Dividing HERE, at the vertex, is EXACT whenever q is constant across the
+ * primitive, and that is what projective GL 1.x code actually produces: piglit's
+ * texwrap sets one q for a whole quad and pre-multiplies s and t by it
+ * (texwrap.c:922-923, glTexCoord4f at :949-952).  It is an approximation only
+ * when q differs between a primitive's vertices, because GL then wants the
+ * interpolated s divided by the interpolated q, and there is nowhere
+ * per-fragment in this pipeline to do that.
+ *
+ * Diverting such a draw to softpipe instead was considered and rejected.  A
+ * divert marks the colour surface software-owned, and that ownership is sticky
+ * (see the divert site and wvr->software_color), so a single projective draw
+ * would move an entire application onto the CPU permanently.  An approximation
+ * that is exact for everything anything actually draws is worth more than a
+ * correctness win that costs the whole frame rate -- but the vertices are
+ * counted, so a future projective fault is visible instead of silent.
+ *
+ * q == 0 leaves the coordinate undefined in GL; return 1 rather than hand an
+ * infinity to the packer.
+ */
+static ALWAYS_INLINE float
+wildcat_vbuf_rcp_q(float q)
+{
+   if (q == 1.0f)		/* q == 1 is all of Quake III: no divide */
+      return 1.0f;
+   /* Counted before the q == 0 bail, so a degenerate projective coordinate
+    * still shows up as projective rather than as nothing at all. */
+   wildcat_drops.proj_texcoord_vertices++;
+   return q == 0.0f ? 1.0f : 1.0f / q;
+}
+
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
                          unsigned index, float inv_map_width,
@@ -1479,20 +1525,22 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
       for (unsigned u = 0; u < wvr->texture_units; u++) {
          const float *c = v + wvr->coord_offset[u];
          const bool have = wvr->have_texcoord[u];
+         /* s/q before the POT scale; see wildcat_vbuf_rcp_q(). */
+         const float rq = have ? wildcat_vbuf_rcp_q(c[3]) : 1.0f;
          uint32_t *o = &out[u * 2u];
 
          wildcat_pack_float(&o[0], have ?
-                            c[0] * wvr->tex_s_scale[u] + wvr->tex_s_bias[u] :
-                            wvr->tex_s_bias[u]);
+                            c[0] * rq * wvr->tex_s_scale[u] +
+                            wvr->tex_s_bias[u] : wvr->tex_s_bias[u]);
          wildcat_pack_float(&o[1], have ?
-                            c[1] * wvr->tex_t_scale[u] + wvr->tex_t_bias[u] :
-                            wvr->tex_t_bias[u]);
+                            c[1] * rq * wvr->tex_t_scale[u] +
+                            wvr->tex_t_bias[u] : wvr->tex_t_bias[u]);
          /* Only a lone 3D/cube unit has a third component; two units are
           * 2D-only, so this cannot collide with unit 1's pair. */
          if (texcoords == 3)
             wildcat_pack_float(&o[2], have ?
-                               c[2] * wvr->tex_r_scale[u] + wvr->tex_r_bias[u] :
-                               wvr->tex_r_bias[u]);
+                               c[2] * rq * wvr->tex_r_scale[u] +
+                               wvr->tex_r_bias[u] : wvr->tex_r_bias[u]);
       }
    }
    out += colour;
@@ -5146,6 +5194,7 @@ probed:
                for (unsigned u = 0; u < units; u++) {
                   uint32_t *ot = &o[u * 2u];
                   const float *src_v;
+                  float rq;
 
                   if (tex_slot[u] < 0) {
                      wildcat_pack_float(&ot[0], 0.0f);
@@ -5162,12 +5211,20 @@ probed:
                      wc_hwtl_apply(&tex[u], in, v);
                      src_v = v;
                   }
-                  wildcat_pack_float(&ot[0], src_v[0] * wvr->tex_s_scale[u] +
+                  /* s/q before the POT scale; see wildcat_vbuf_rcp_q().
+                   * wc_hwtl_fetch() sets component 3 to 1 for every narrow
+                   * format and wc_hwtl_apply() is a full 4x4, so this is the
+                   * correctly transformed q whichever branch above ran. */
+                  rq = wildcat_vbuf_rcp_q(src_v[3]);
+                  wildcat_pack_float(&ot[0], src_v[0] * rq *
+                                             wvr->tex_s_scale[u] +
                                              wvr->tex_s_bias[u]);
-                  wildcat_pack_float(&ot[1], src_v[1] * wvr->tex_t_scale[u] +
+                  wildcat_pack_float(&ot[1], src_v[1] * rq *
+                                             wvr->tex_t_scale[u] +
                                              wvr->tex_t_bias[u]);
                   if (texcoords == 3)
-                     wildcat_pack_float(&ot[2], src_v[2] * wvr->tex_r_scale[u] +
+                     wildcat_pack_float(&ot[2], src_v[2] * rq *
+                                                wvr->tex_r_scale[u] +
                                                 wvr->tex_r_bias[u]);
                }
                base = texcoords;
