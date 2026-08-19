@@ -2248,16 +2248,27 @@ wildcat_vbuf_swizzle_byte(const uint8_t rgba[4], unsigned swizzle)
 }
 
 static void
-wildcat_vbuf_swizzle_pixel(const struct pipe_sampler_view *view, uint8_t *p)
+wildcat_vbuf_swizzle_pixel(const unsigned swizzle[4], uint8_t *p)
 {
-   const unsigned swizzle[4] = {
-      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
-   };
    uint8_t rgba[4];
 
    memcpy(rgba, p, sizeof(rgba));
    for (unsigned i = 0; i < 4; i++)
       p[i] = wildcat_vbuf_swizzle_byte(rgba, swizzle[i]);
+}
+
+/*
+ * Does the component map leave every texel alone?  PIPE_SWIZZLE_X..W are 0..3,
+ * so the identity is swizzle[i] == i, and wildcat_vbuf_swizzle_byte() then
+ * returns rgba[i] for each i -- the walk reads four bytes and writes the same
+ * four back.  A plain RGB/RGBA texture, which is nearly all of them, is exactly
+ * that case.
+ */
+static bool
+wildcat_vbuf_swizzle_is_identity(const unsigned swizzle[4])
+{
+   return swizzle[0] == PIPE_SWIZZLE_X && swizzle[1] == PIPE_SWIZZLE_Y &&
+          swizzle[2] == PIPE_SWIZZLE_Z && swizzle[3] == PIPE_SWIZZLE_W;
 }
 
 /* Decode one source slice through the sampler view, optionally prepend a
@@ -2274,6 +2285,22 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
 {
    const struct util_format_unpack_description *unpack =
       util_format_unpack_description(view->format);
+   const unsigned swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   /*
+    * SKIP THE TEXEL WALK WHEN IT CANNOT CHANGE ANYTHING.  The swizzle is a
+    * property of the view, not of a texel, so hoist it -- it used to be rebuilt
+    * from the view for every pixel -- and when it is the identity and we are not
+    * building a bitmap mask, do not walk the texels at all.
+    *
+    * This was 20% of the whole process in perf, doing nothing: one 1024x1024
+    * upload is 1048576 calls, and piglit streaming-texture-leak does 5000 of
+    * them.  Its texture path was 693.6 s of 718.8 s wall against 107.4 s of
+    * ioctl, i.e. the upload was CPU-bound on work with no effect.
+    */
+   const bool walk_texels = mode == WILDCAT_TEX_MODE_BITMAP_MASK ||
+                            !wildcat_vbuf_swizzle_is_identity(swizzle);
    const unsigned dst_stride = pot_w * 4u;
    const unsigned normal_x = mirror_s ? width : 0;
    const unsigned normal_y = mirror_t ? height : 0;
@@ -2285,17 +2312,34 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
                    !unpack->unpack_rgba_8unorm_rect))
       return false;
 
-   util_format_unpack_rgba_8unorm_rect(
-      view->format,
-      dst + (size_t)normal_y * dst_stride + normal_x * 4u, dst_stride,
-      src, src_stride, width, height);
+   /*
+    * R8G8B8A8_UNORM IS ALREADY THE LAYOUT WE WANT, so copy the rows instead of
+    * "unpacking" them.  util_format_unpack_rgba_8unorm_rect() dispatches to the
+    * format's generic per-texel unpack, and for this format that is a four-byte
+    * move per pixel dressed up as a conversion: perf put
+    * util_format_r8g8b8a8_unorm_unpack_rgba_8unorm at 20.9% of the whole process
+    * during piglit streaming-texture-leak.  Every other format still goes through
+    * the general path, which is the only thing that knows how to convert it.
+    */
+   if (view->format == PIPE_FORMAT_R8G8B8A8_UNORM) {
+      uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
+
+      for (unsigned y = 0; y < height; y++)
+         memcpy(d + (size_t)y * dst_stride, src + (size_t)y * src_stride,
+                (size_t)width * 4u);
+   } else {
+      util_format_unpack_rgba_8unorm_rect(
+         view->format,
+         dst + (size_t)normal_y * dst_stride + normal_x * 4u, dst_stride,
+         src, src_stride, width, height);
+   }
    for (unsigned y = 0; y < height; y++) {
       uint8_t *row = dst + (size_t)(normal_y + y) * dst_stride;
 
-      for (unsigned x = 0; x < width; x++) {
+      for (unsigned x = 0; walk_texels && x < width; x++) {
          uint8_t *p = &row[(normal_x + x) * 4u];
 
-         wildcat_vbuf_swizzle_pixel(view, p);
+         wildcat_vbuf_swizzle_pixel(swizzle, p);
          if (mode == WILDCAT_TEX_MODE_BITMAP_MASK) {
             /* st stores the transparent background as 0xff.  The matched
              * shader computes sample.x != 0 and KILL_IFs its negation, so a
