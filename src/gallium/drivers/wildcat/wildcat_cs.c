@@ -218,6 +218,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     */
    cs->two_unit_cull_supported = cs->two_unit_supported &&
       info->abi_major == 1 && info->abi_minor >= 27;
+   cs->direct_stream_read = info->abi_major == 1 && info->abi_minor >= 28;
    cs->bo_words = wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
@@ -1214,13 +1215,28 @@ wildcat_cs_submit(struct wildcat_cs *cs)
       entries[i].flags = cs->entries[i].flags;
    }
 
-   submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_DRAW;
    submit.command_handle = cs->bo_handle;
    submit.command_offset = offset * 4u;
    submit.command_words = cs->stream.count;
    submit.num_entries = cs->stream.entry_count;
    submit.entries = (uint64_t)(uintptr_t)entries;
+   /*
+    * `dst` is where we just packed the stream -- our own mapping of the BO that
+    * command_handle/command_offset name.  Handing the kernel that address makes
+    * its read hit the very D-cache lines these stores went to; reading its own
+    * mapping of the same pages is a different colour on sparc64 and was
+    * intermittently stale.  A pre-1.28 kernel does not know the field and
+    * refuses a 56-byte submit, so narrow the declared size to the 1.27 prefix,
+    * which this struct is byte-identical to up to out_sequence.
+    */
+   if (cs->direct_stream_read) {
+      submit.size = sizeof(submit);
+      submit.command_user_ptr = (uint64_t)(uintptr_t)dst;
+   } else {
+      submit.size = DRM_WILDCAT_SUBMIT_SIZE_1_27;
+      submit.command_user_ptr = 0;
+   }
 
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
    if (ret) {

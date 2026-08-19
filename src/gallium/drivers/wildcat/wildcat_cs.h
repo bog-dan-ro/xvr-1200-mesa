@@ -144,6 +144,17 @@ struct wildcat_cs {
    bool two_unit_cull_supported;
 
    /*
+    * ABI 1.28: pass the command stream's address in OUR address space, so the
+    * kernel reads the words through the same mapping we wrote them through.
+    * On sparc64 its own mapping of those pages is a different D-cache colour
+    * and intermittently held a stale word, which cost a refused draw; the fix
+    * that did not need this pointer was correct but far too slow.  A pre-1.28
+    * kernel rejects the wider ioctl outright, so the struct size is sent
+    * narrow when this is false.
+    */
+   bool direct_stream_read;
+
+   /*
     * Vertex staging for the per-attribute stream, and the reason it exists.
     *
     * The packed layouts let the caller pack straight into the future payload
