@@ -2384,21 +2384,22 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
    for (unsigned y = 0; y < height; y++) {
       uint8_t *row = dst + (size_t)(normal_y + y) * dst_stride;
 
-      for (unsigned x = 0; walk_texels && x < width; x++) {
-         uint8_t *p = &row[(normal_x + x) * 4u];
+      if (walk_texels)
+         for (unsigned x = 0; x < width; x++) {
+            uint8_t *p = &row[(normal_x + x) * 4u];
 
-         wildcat_vbuf_swizzle_pixel(swizzle, p);
-         if (mode == WILDCAT_TEX_MODE_BITMAP_MASK) {
-            /* st stores the transparent background as 0xff.  The matched
-             * shader computes sample.x != 0 and KILL_IFs its negation, so a
-             * zero sample is the set bitmap bit that survives. */
-            const uint8_t mask = p[0] ? 0 : 255;
+            wildcat_vbuf_swizzle_pixel(swizzle, p);
+            if (mode == WILDCAT_TEX_MODE_BITMAP_MASK) {
+               /* st stores the transparent background as 0xff.  The matched
+                * shader computes sample.x != 0 and KILL_IFs its negation, so a
+                * zero sample is the set bitmap bit that survives. */
+               const uint8_t mask = p[0] ? 0 : 255;
 
-            p[0] = p[1] = p[2] = 255;
-            p[3] = mask;
-            mask_set += mask != 0;
+               p[0] = p[1] = p[2] = 255;
+               p[3] = mask;
+               mask_set += mask != 0;
+            }
          }
-      }
       if (mirror_s)
          for (unsigned x = 0; x < width; x++)
             memcpy(&row[x * 4u],
@@ -6119,6 +6120,31 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
    line = malloc((size_t)box->width * 4);
    if (!line)
       return;
+   /*
+    * Drain our own rendering first.  wildcat_cs_readback() only FLUSHES the
+    * command buffer -- it hands the words to the kernel and returns without
+    * waiting for the render to retire -- and its contract says so explicitly:
+    * "The caller must have drained its own rendering first
+    * (wildcat_cs_finish)" (wildcat_cs.h:355).  The depth readback honours that;
+    * this one did not, so glReadPixels could observe the target as it stood
+    * before the last draw retired.
+    *
+    * This closes a real race, but be clear about what it does NOT fix: the
+    * stale reads in gl-1.0-read-cache-stress-test, draw-sync,
+    * draw-copypixels-sync and gl-1.1-read-pixels-after-display-list all survive
+    * it unchanged.  Those have a separate cause below Mesa -- see
+    * findings/profile/gl13_conformance_2026-08-19.md, and glnativereadpixels'
+    * repeated-draw phase, which reproduces them with the readback ioctl taken
+    * out of the loop entirely.
+    *
+    * The wait costs nothing that GL does not already require: glReadPixels is a
+    * synchronisation point by definition.  Failing to drain leaves softpipe's
+    * content in place, exactly as the readback-ioctl error path below does.
+    */
+   if (wildcat_cs_finish(&wvr->cs)) {
+      free(line);
+      return;
+   }
    for (i = 0; i < box->height; i++) {
       /* The kernel counts rows from the top of the scanout, and the
        * sub-rectangle is top-aligned there, so a framebuffer row is a target
