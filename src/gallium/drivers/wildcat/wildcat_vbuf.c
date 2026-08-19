@@ -2956,6 +2956,33 @@ unsupported:
    wrap_s = wildcat_vbuf_wrap(pipe_wrap_s);
    wrap_t = wildcat_vbuf_wrap(pipe_wrap_t);
    wrap_r = wildcat_vbuf_wrap(pipe_wrap_r);
+   /*
+    * AN AXIS GL DOES NOT HAVE MUST NOT BE ABLE TO SELECT THE BORDER.
+    *
+    * A 1D texture is emulated above as a height-1 2D map, so the hardware
+    * samples it with whatever t the fragment happens to carry -- but GL ignores
+    * t for a 1D texture completely, and an application may leave anything at
+    * all in it.  Taking wrap_t from the sampler then lets a t outside [0,1)
+    * return the border colour for a texel that can only have come from the one
+    * real row.  CLAMP_TO_EDGE selects that row for every t, which is precisely
+    * what "ignored" has to mean here.
+    *
+    * piglit texwrap 1D bordercolor is the proof.  It sets WRAP_T for every
+    * target, 1D included (texwrap.c:937), and sweeps t across -1.25 .. 2.25
+    * (tt0/tt1, texwrap.c:905-907), so its 1D arm read the border where a texel
+    * was expected in all four modes that have a border -- CLAMP_TO_BORDER and
+    * MIRROR_CLAMP_TO_BORDER outright, CLAMP and MIRROR_CLAMP as a LINEAR blend
+    * containing it -- while the 2D and 3D arms of the same test passed, because
+    * there t is a real axis.
+    *
+    * The r axis has the identical problem in principle and is deliberately NOT
+    * touched: wc3c_validate (wildcat_3d_client.h:1786) requires unit 1's wrap_r
+    * to be REPEAT, so forcing it would have the kernel reject every two-unit
+    * submission.  Nothing in the profile drives r outside [0,1), so there is no
+    * evidence of a fault to weigh against that.
+    */
+   if (view->target == PIPE_TEXTURE_1D)
+      wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
    if (wildcat_forced("nowrap")) {
       wrap_s = wrap_t = wrap_r = WC3C_TEXWRAP_CLAMP_TO_EDGE;
       mirror_s = mirror_t = mirror_r = false;
