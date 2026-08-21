@@ -1,0 +1,674 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef _UAPI_WILDCAT_DRM_H_
+#define _UAPI_WILDCAT_DRM_H_
+
+#ifdef __KERNEL__
+#include <drm/drm.h>
+#else
+#include "drm.h"
+#endif
+
+#define DRM_WILDCAT_ABI_MAJOR	1
+#define DRM_WILDCAT_ABI_MINOR	31	/* ABI 1.31: hardware fog */
+
+#define DRM_WILDCAT_UCODE_NONE		0
+#define DRM_WILDCAT_UCODE_PASSTHROUGH	1
+#define DRM_WILDCAT_UCODE_GEOMETRY	2
+
+#define DRM_WILDCAT_FEATURE_DMA		(1ULL << 0)
+#define DRM_WILDCAT_FEATURE_GEOMETRY_UCODE	(1ULL << 1)
+#define DRM_WILDCAT_FEATURE_SUBMIT	(1ULL << 2)
+#define DRM_WILDCAT_FEATURE_ACCEL_2D	(1ULL << 3)	/* DRM_IOCTL_WILDCAT_2D */
+#define DRM_WILDCAT_FEATURE_DEPTH	(1ULL << 4)	/* depth state + CLEAR_DEPTH */
+#define DRM_WILDCAT_FEATURE_BLEND	(1ULL << 5)	/* blend/alpha state + RGBA vertices */
+#define DRM_WILDCAT_FEATURE_TEXTURE	(1ULL << 6)	/* DRM_IOCTL_WILDCAT_TEXTURE */
+#define DRM_WILDCAT_FEATURE_TEXTURE_SAMPLE	(1ULL << 7)	/* CMD_STATE_TEXTURE + ST vertices */
+#define DRM_WILDCAT_FEATURE_POLYGON_OFFSET	(1ULL << 8)	/* CMD_STATE_POLYOFFSET */
+#define DRM_WILDCAT_FEATURE_READBACK	(1ULL << 9)	/* DRM_IOCTL_WILDCAT_READBACK */
+#define DRM_WILDCAT_FEATURE_SCISSOR	(1ULL << 10)	/* CMD_STATE_FRAGMENT scissor triple */
+/*
+ * ABI 1.16.  The geometry engine's own transform and backface cull.
+ *
+ * Nothing new is transported: the combined-transform packet (CMD_STATE_TRANSFORM)
+ * and the cull packets (0x1c012801 / 0x1c811003 / 0x1c014001, ordinary CLIPCULL
+ * and RASTER entries) have always been part of the accepted stream.  What this
+ * bit says is that CMD_PRIM_TRIANGLES also accepts the two CULL-enabled vertex
+ * execution functions the vendor selects for that state -- 0x1a untextured and
+ * 0x1b textured -- so a client may hand the hardware object-space vertices plus
+ * a real matrix instead of pre-transformed ones plus identity.
+ */
+#define DRM_WILDCAT_FEATURE_HW_TNL	(1ULL << 11)
+/* Master-only diagnostic transfer through jfb's framebuffer PM engine path. */
+#define DRM_WILDCAT_FEATURE_FB_TRANSFER	(1ULL << 12)
+/* Native GL_POINTS/GL_LINES packets and their bounded Cougar raster state. */
+#define DRM_WILDCAT_FEATURE_POINTS_LINES	(1ULL << 13)
+/* Per-format alpha/no-alpha mode plus RGBA draw/clear write masks. */
+#define DRM_WILDCAT_FEATURE_DEST_ALPHA	(1ULL << 14)
+/* Depth-aware texture transfer plus 3D/cube sampler frames and STR vertices. */
+#define DRM_WILDCAT_FEATURE_TEXTURE_TARGETS	(1ULL << 15)
+/*
+ * ABI 1.24.  Both fixed-function texture units in one pass.
+ *
+ * CMD_STATE_TEXTURE gains a two-unit form, CMD_STATE_TEXCOORD carries the four
+ * register blocks the vendor emits unconditionally once unit 1 is enabled, and
+ * CMD_PRIM_* accepts a packed vertex declaring FOUR texture-coordinate floats.
+ *
+ * The unit index is the Cougar index -- C3TexSetMasks@00025f23 gives
+ * allocMask = loadType & 0xff = 1 << unit on the multitexture arm, and
+ * __CGLoadTextureFrames@0010218e routes unit 1's sampler registers with
+ * 0x5c000002.  This driver keeps its mirrored texture residency, so each
+ * Cougar holds both images and only the sampler routing is per unit; that
+ * costs texture memory the vendor saves and buys a change this driver does
+ * not have to make to the allocator.
+ *
+ * Whether the hardware then feeds packed coordinate floats [0..1] to unit 0 and
+ * [2..3] to unit 1 is EXACTLY what the four-component layout is here to test:
+ * see findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 9.
+ */
+#define DRM_WILDCAT_FEATURE_MULTITEXTURE	(1ULL << 16)
+/*
+ * ABI 1.25.  CMD_PRIM_TRIANGLES_ATTR: the per-attribute vertex stream, which is
+ * what actually delivers a second texture coordinate set.  Separate from
+ * FEATURE_MULTITEXTURE because 1.24 can bind both units and still only feed one
+ * coordinate set to them.
+ */
+#define DRM_WILDCAT_FEATURE_MULTITEX_COORDS	(1ULL << 17)
+/*
+ * ABI 1.31.  Hardware fog for UNTEXTURED triangles.
+ *
+ * Fog has two producers in the vendor driver, which is why it looked
+ * unimplementable while only one had been read.  The fragment validator
+ * __CGValidateFragmentRegisters@00100c52 emits the colour {0x63000004, packed}
+ * and, when the mode changes, a 32-entry ramp {0x68000000, 32 words}, and sets
+ * geometry-mode bit 0x00080000.  The scale and bias it computes are emitted by
+ * the GEOMETRY validator __TC3ValidateFragment@00139894 as
+ * {0x1c41a002, scale, derivedBias} and {0x1c41b002, offset, bias} -- those two
+ * already pass CMD_STATE_RASTER unchanged, so they need no new class.
+ *
+ * A ramp entry is `level | (level_n - level_{n+1}) << 16` with a 10-bit level
+ * (0x3ff = fog factor 1.0), proven three ways in
+ * findings/phase7_dri/fog_call_chain_2026-08-21.md section 3.
+ *
+ * UNTEXTURED ONLY, deliberately.  The vendor's vertex output function is 0xbd
+ * for fog without texture, but the textured+fog choice between 0xbd and 0xbf
+ * depends on a lighting-selector term this driver has not proved, so a fogged
+ * textured draw stays on the CPU rather than guess it.
+ */
+#define DRM_WILDCAT_FEATURE_FOG		(1ULL << 18)
+/*
+ * ABI 1.26 carries no new feature bit: it FIXES the two above.
+ *
+ * The vertex-mode validator learned bit 0x20 (unit 1 bound) in 1.24 but the
+ * expected-mode composition behind wc_cmd_require_vertex_mode did not, so any
+ * two-unit stream containing depth or fragment state armed an expectation that
+ * no VMODES packet could satisfy and the whole submission was refused.  The
+ * probe streams that proved 1.24 and 1.25 carry no fragment state, which is why
+ * the hardware results stand and why nothing noticed until a real GL client
+ * emitted the first one.
+ *
+ * So the two feature bits mean "usable" only from 1.26 up; a client that wants
+ * two units through anything resembling GL must check the minor as well.
+ *
+ * ABI 1.27 carries no new feature bit either: it widens the per-attribute
+ * primitive's accepted position word to the CULLING execution routine.
+ *
+ * 1.25 and 1.26 pinned the routine field to 0x20, the non-culling two-unit
+ * routine, because that is what a capture contained.  The vendor selects it from
+ * __TC3VertexFunctionTable[vertex-state mask] and culling is mask bit 8, so the
+ * culling two-unit routine is [0x8c] = 0x22 -- and the per-attribute producer
+ * takes the word from the same table every other producer does (the chain is
+ * cited above wc3c_emit_triangles_attr_exec in wildcat_3d_client.h).  Without
+ * this, a GL client had to keep every two-unit draw with GL_CULL_FACE enabled off
+ * the hardware path entirely.
+ *
+ * A client that wants to emit routine 0x22 must therefore require minor >= 27;
+ * against 1.26 the submission is refused, not silently drawn uncalled.
+ *
+ * ABI 1.29 carries no new feature bit: TEX_UPLOAD's size ceiling moves from the
+ * driver's 2 MiB DMA bounce buffer to what the sampler can actually describe,
+ * 2048 x 2048 x 4 bytes, and get_info.max_texture_bytes reports it.  A map that
+ * does not fit one bounce is streamed as several PassThrough segments, which is
+ * the vendor's own split (C3RestoreMap@0002699f, quoted in
+ * wc3d_build_texture_upload); the header and address are sent once and further
+ * segments carry only an envelope word and more texels.  TEX_READBACK keeps the
+ * bounce-sized ceiling, because its device-to-host transfer lands the whole map
+ * at once (C3SaveMap@000266db does the same), so max_texture_bytes is now an
+ * upload limit only.
+ *
+ * A client needs no new check: it already sizes its uploads from
+ * max_texture_bytes.  On an older kernel it simply sees the smaller number.
+ */
+
+/*
+ * Read-only device/firmware discovery.  flags and pad0 must be zero.
+ * A general command-buffer submit ioctl is deliberately not part of ABI 1.0
+ * (FEATURE_SUBMIT stays clear); max_command_bytes is 0 because the 2D ABI below
+ * accepts no client-supplied command words — only whitelisted op + rectangle.
+ */
+struct drm_wildcat_get_info {
+	__u32 size;
+	__u32 flags;
+	__u32 abi_major;
+	__u32 abi_minor;
+
+	__u32 pci_device_id;
+	__u32 pci_subsystem_vendor;
+	__u32 pci_subsystem_device;
+	__u32 num_cougars;
+
+	__u32 firmware_mode;
+	__u32 firmware_version;
+	__u32 resident_group_a;
+	__u32 resident_group_b;
+
+	__u32 max_command_bytes;
+	/*
+	 * Largest DRM_WILDCAT_TEX_UPLOAD/READBACK texel payload, in bytes.
+	 * Bounded by the kernel's DMA bounce buffer, so userspace must not
+	 * hardcode it -- it changed once already.  Zero from a pre-1.13
+	 * kernel, where the effective limit was 1 MiB minus 0x300.
+	 */
+	__u32 max_texture_bytes;
+	__u64 features;
+	__u64 vram_bytes;
+	/*
+	 * ABI 1.15: bytes of the card's separate texture address space this
+	 * driver will hand out through DRM_WILDCAT_TEX_ALLOC.
+	 *
+	 * NOT the size of texture memory.  The board strap says how much each
+	 * Cougar has (16/32/64/128/256 MB, decoded exactly as the vendor DDX
+	 * does), and in the mirrored allocation mode this driver uses, the two
+	 * Cougars hold the SAME texels at the SAME address -- so an XVR-1200's
+	 * specified 256 MB is 2 x 128 MB and the addressable space is 128 MB.
+	 * Both 64 MB banks are usable: address bit 31 selects bank 1 and the
+	 * remaining bits are a bank-local dword offset, as proved by Solaris jfb's
+	 * texture allocation/free producer-consumer chain.  tex_upper_half=0 can
+	 * still restrict the pool to bank 0 as a recovery option.
+	 *
+	 * Zero when texturing is unavailable, or from a pre-1.15 kernel, where
+	 * exactly one texture could be live at address 0.
+	 */
+	__u64 tex_pool_bytes;
+};
+
+#define DRM_WILDCAT_GET_INFO	0x00
+#define DRM_IOCTL_WILDCAT_GET_INFO \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_GET_INFO, \
+		 struct drm_wildcat_get_info)
+
+/*
+ * Hardware 2D acceleration on the active scanout (Cougar 2D engine).
+ *
+ * Exposes exactly two whitelisted, kernel-constructed primitives — a solid
+ * colour FILL and an overlap-safe screen->screen COPY — that draw directly into
+ * the currently scanned-out framebuffer (the 32bpp IMAGE plane). The op targets
+ * that live scanout surface; `handle` must be the file-owned GEM handle of the
+ * framebuffer currently bound to the CRTC (the kernel verifies this), so a
+ * caller can only drive the engine over a buffer it owns and is displaying.
+ *
+ * The kernel owns all MMIO, routing, serialization (shared with scanout DMA),
+ * drain and timeout: it NEVER accepts raw FIFO words, pointers or physical
+ * addresses. All rectangles are validated against the live mode and rejected on
+ * any overflow/out-of-bounds. DRM_MASTER only; no render node (DRIVER_RENDER off)
+ * and FEATURE_SUBMIT stays reserved. Truecolor scanout only.
+ *
+ * FILL:  fills the (dst_x,dst_y,w,h) rect with `color` (canonical XRGB8888
+ *        0x00RRGGBB; the kernel converts to the hardware pixel order).
+ *        src_x/src_y must be 0.
+ * COPY:  copies the (src_x,src_y,w,h) rect to (dst_x,dst_y); overlap-safe (the
+ *        kernel picks the scan direction). `color` must be 0.
+ * All coordinates are in pixels; every field not used by the op must be 0.
+ */
+#define DRM_WILDCAT_2D_FILL	1
+#define DRM_WILDCAT_2D_COPY	2
+
+struct drm_wildcat_2d {
+	__u32 op;		/* DRM_WILDCAT_2D_FILL | DRM_WILDCAT_2D_COPY */
+	__u32 handle;		/* GEM handle of the active scanout framebuffer */
+	__u32 flags;		/* must be 0 */
+	__u32 color;		/* FILL: XRGB8888; COPY: must be 0 */
+	__u32 dst_x;
+	__u32 dst_y;
+	__u32 w;
+	__u32 h;
+	__u32 src_x;		/* COPY source; FILL: must be 0 */
+	__u32 src_y;
+	__u32 pad;		/* must be 0 */
+};
+
+#define DRM_WILDCAT_2D		0x01
+#define DRM_IOCTL_WILDCAT_2D \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_WILDCAT_2D, struct drm_wildcat_2d)
+
+/*
+ * Native 3D command submission (ABI 1.2, DRM_WILDCAT_FEATURE_SUBMIT).
+ *
+ * A narrow, evidence-backed extension of the 2D "kernel owns everything
+ * dangerous" model for the native Wildcat Gallium driver's first vertical
+ * slice: an untextured, flat-shaded RGB triangle into a kernel-owned tiled
+ * pbuffer, plus a solid clear of the live scanout.  Presentation/copy-out of
+ * that private pbuffer is deliberately not claimed by ABI 1.2.
+ *
+ *  - DRAW submits typed ordinary geometry/state/primitive words and the exact
+ *    7-word flush trailer from client memory (`commands`).  The kernel copies
+ *    them in, validates the copy, and prepends its trusted first-use context,
+ *    clip, color-mode and tiled-target frames in coherent DMA memory. Client
+ *    RC-select, BDU, SYSTEM and target words are rejected. No physical
+ *    addresses, firmware locations or arbitrary FIFO words cross the boundary.
+ *    (Through 1.27 the words arrived in a file-owned GEM object instead; the
+ *    handle proved ownership of a buffer, which was never a property the
+ *    contents depended on.  See struct drm_wildcat_submit.)
+ *  - CLEAR fills the whole current draw image with `clear_color` (canonical
+ *    XRGB8888).  A single-buffer target uses the whitelisted 2D solid fill; a
+ *    double-buffer target uses the vendor fragment-clear packet so the hidden
+ *    physical IMAGE buffer, not the displayed front buffer, is changed.
+ *  - SWAP presents the frame.  A double-buffered display target drains
+ *    fragments, selects the completed physical IMAGE buffer through the
+ *    vendor control-plane packet, and routes the next DRAW into the newly
+ *    hidden image.  A single-buffered display target needs only the same
+ *    render-finished drain.  For the private pbuffer target SWAP queues no
+ *    packet and presents nothing; it only snapshots the latest sequence so
+ *    WAIT can order prior work.
+ *  - FINISH (ABI 1.3) drains the fragment pipeline and publishes a
+ *    render-finished sequence for all work submitted so far.  It emits the
+ *    vendor's one-pixel broadcast flush request followed by one ordered
+ *    device-to-host read: the engine can only return that word after the
+ *    preceding fragment work has drained (Solaris ogl_ifb_flush_cache_sync
+ *    trailer-then-dependent-read shape; command side jfb_flush_one_screen).
+ *    This is a fragment-pipeline drain, NOT a promise that display scanout has
+ *    shown the result.
+ *
+ * The kernel DMA-submits the stream to the command FIFO through the same
+ * serialized ring/lock as scanout and 2D. DRAW must end in the exact shared
+ * seven-word Solaris/RHEL flush trailer. `out_sequence` is an IRQ-first,
+ * monotonic source-consumed fence: for DRAW, WAIT completes after hardware has
+ * consumed the terminal DMA control block and the coherent source slot is
+ * reusable; CLEAR publishes after its synchronous kernel-built 2D operation;
+ * SWAP returns the latest prior point.  Display-target SWAP drains fragment
+ * resolution before changing the control planes; it is still not a promise
+ * that a later display scanout has shown the new buffer.
+ *
+ * SUBMIT remains DRM_MASTER-only (a controlled primary-fd lab path).
+ * DRIVER_RENDER exists for Mesa device discovery but relaxes no submission or
+ * modeset ioctl.  Requires the geometry firmware (ucode=2) resident.
+ *
+ * All records are fixed-width, explicitly padded, __u64 8-aligned and
+ * byte-identical on i386 and sparc64 (no compat translation). flags/reserved
+ * fields and every field not used by `op` must be zero.
+ */
+#define DRM_WILDCAT_SUBMIT_DRAW		1
+#define DRM_WILDCAT_SUBMIT_CLEAR	2
+#define DRM_WILDCAT_SUBMIT_SWAP		3
+#define DRM_WILDCAT_SUBMIT_FINISH	4	/* ABI 1.3: fragment-pipeline drain */
+/*
+ * ABI 1.14: ask for double buffering, per client, at runtime.
+ *
+ * It used to be the double_buffer module parameter, read once at modeset, so
+ * the choice was global -- and the two users want opposite things.  A
+ * fullscreen GL client needs it (single-buffered, you watch each frame being
+ * drawn into the live scanout), while the 2D/EXA path and the FBO probes need
+ * it off, because they address IMAGE0 directly and double buffering makes the
+ * live image alternate.
+ *
+ * `flags` carries DRM_WILDCAT_DOUBLE_BUFFER_ENABLE.  The request is owned by
+ * the calling file: a second client asking gets -EBUSY, and the mode reverts
+ * to the module-parameter default when the owner closes the device, so a
+ * crashed game cannot leave the display double-buffered under the 2D path.
+ * Meaningful only for a display target under the geometry microcode.
+ */
+#define DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER 5
+#define DRM_WILDCAT_DOUBLE_BUFFER_ENABLE (1u << 0)
+
+/* Typed command-entry classes: the validation descriptor for each contiguous
+ * word range of a DRAW command stream. The kernel checks the range's leading
+ * opcode against the class and rejects anything else. */
+#define DRM_WILDCAT_CMD_STATE_TRANSFORM	1	/* 0x1d000010 + 16 words */
+#define DRM_WILDCAT_CMD_STATE_VIEWPORT	2	/* 7-word viewport + 12-word Solaris companion */
+#define DRM_WILDCAT_CMD_STATE_CLIPCULL	3	/* 0x1c01xxxx family */
+#define DRM_WILDCAT_CMD_STATE_RASTER	4	/* 0x1c40/0x1c41/0x1c81xxxx family */
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLES	5	/* begin framing + vertices + 0x61c00000 end */
+#define DRM_WILDCAT_CMD_FLUSH_TRAILER	6	/* 0x400006 7-word PassThrough trailer */
+/* ABI 1.2 keeps 7/9/10 reserved so old bring-up clients fail closed. */
+#define DRM_WILDCAT_CMD_SYSTEM_BLOCK	7	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_STATE_VMODES	8	/* 0x1080xxxx family (vertex modes/state frame) */
+#define DRM_WILDCAT_CMD_RC_SELECT	9	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_BDU_LOAD	10	/* reserved: always rejected */
+#define DRM_WILDCAT_CMD_STATE_DEPTH	11	/* framed depth control + geometry-mode enable */
+#define DRM_WILDCAT_CMD_STATE_FRAGMENT	12	/* depth/alpha/blend plus optional RGBA mask/mode */
+#define DRM_WILDCAT_CMD_STATE_TEXTURE	13	/* ABI 1.8: sampler bind / unbind (ABI 1.24: both units) */
+#define DRM_WILDCAT_CMD_STATE_POLYOFFSET 14	/* ABI 1.10: Cougar polygon offset registers */
+#define DRM_WILDCAT_CMD_STATE_PRIM_RASTER 15	/* ABI 1.19: complete framed point/line state */
+#define DRM_WILDCAT_CMD_PRIM_POINTS	16	/* ABI 1.18: native point list */
+#define DRM_WILDCAT_CMD_PRIM_LINES	17	/* ABI 1.18: native independent line list */
+/*
+ * ABI 1.24: the per-unit texture matrix and texgen function selectors.
+ *
+ * __TC3ValidateTexturing@00138dc4 sets local_30 = 0x80000000 the moment
+ * dwTextureControl1 & 0x300 is non-zero, and that flag makes BOTH units'
+ * matrix and texgen blocks unconditional -- so a two-unit stream always carries
+ *
+ *   {0x1d02f010, 16 floats}  registers 94..109   unit 0 texture matrix
+ *   {0x10837004, 0xa8 x 4}   registers 110..113  unit 0, no texgen
+ *   {0x1d041010, 16 floats}  registers 130..145  unit 1 texture matrix
+ *   {0x10849004, 0xa8 x 4}   registers 146..149  unit 1, no texgen
+ *
+ * 44 words, one entry.  A single-unit stream still omits them: the 2026-08-01
+ * hardware bisect proved they are not required under dwTexCoordFunction 0xa0
+ * (p3_texcoord_routing_registers_94_113_2026-08-01.md section 11.4).  0xa6 is a
+ * different microcode selector and no bisect covers it, so the two-unit stream
+ * follows the vendor rather than the bisect.
+ *
+ * Only the identity matrix and the no-texgen selector are accepted: the
+ * hardware meaning of 0xa9..0xad is not established, and glMatrixMode(GL_TEXTURE)
+ * is not implemented anywhere above this.
+ */
+#define DRM_WILDCAT_CMD_STATE_TEXCOORD	18
+/*
+ * ABI 1.25: a triangle list built from PER-ATTRIBUTE commands instead of packed
+ * vertices -- the only way to carry two texture coordinate sets.
+ *
+ * The packed interleaved vertex has exactly one texcoord field, and its
+ * four-component code is one PROJECTIVE (s,t,r,q): hardware-measured, one
+ * half-texture transition across a quad at q=1 and three at q=0.5, with unit 1
+ * receiving no per-vertex coordinate at all
+ * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).  The
+ * vendor's own two-unit producer __TCDrawArraysGeneric@0016e992 therefore emits
+ * one command per attribute per vertex, and this class transcribes it:
+ *
+ *   0x6201433a                          begin GL_TRIANGLES, one word
+ *   per vertex, in the vendor's order:
+ *     0x30002002  s0 t0                 unit 0 coordinate
+ *     0x3000f002  s1 t1                 unit 1 coordinate
+ *     0x30004003  r g b                 colour, or 0x30004004 + r g b a
+ *     0x78000401  x y z                 position, vertex count 1 in bit 0
+ *   0x61c00000                          end
+ *
+ * The attribute field is bits [15:12] of the 0x3 class: 0x2 is coordinate set 0
+ * and 0xf is set 1 (__TCTexCoordCmds@00233c40, confirmed against the two literal
+ * stores in __TCMultiTexCoord2f@0021b174/0021b17c), 0x4 is colour
+ * (__TCVertexCmds@00233c2c indexed by component count).  The position word is
+ * (exec & 0x8ffffbfe) | 0x70000401 | 1, which for two units' execution routine
+ * 0x20 is exactly the execution address itself.
+ *
+ * 14 words per vertex, or 15 with vertex alpha, against the 9 a packed
+ * single-texture vertex costs -- but half as many vertices, draws and state
+ * blocks, which is the point.
+ */
+#define DRM_WILDCAT_CMD_PRIM_TRIANGLES_ATTR	19
+
+/*
+ * Typed entries one DRAW may carry.
+ *
+ * ABI 1.23 raised this from 64.  It is a validation budget, not a hardware
+ * limit: the entries only describe how the command stream is tiled, and the
+ * handler copies them into a kmalloc_array sized by num_entries, so the cost of
+ * a larger ceiling is paid only by a client that actually uses it (1024 entries
+ * = 16 KiB).  64 allowed exactly ONE state block plus its primitives per
+ * submission, which forced a client to issue one SUBMIT plus one WAIT per GL
+ * draw -- measured at 308 ioctls per Quake III frame, ~21% of the frame.  With
+ * this ceiling the binding constraint becomes max_command_bytes, which is what
+ * it should be.
+ *
+ * A client must not assume the larger budget: check abi_minor >= 23 first.
+ * The kernel accepts, and has always accepted, any count up to this value.
+ */
+#define DRM_WILDCAT_SUBMIT_MAX_ENTRIES	1024
+
+struct drm_wildcat_cmd_entry {
+	__u32 type;		/* DRM_WILDCAT_CMD_* */
+	__u32 offset_words;	/* word offset within the command stream */
+	__u32 words;		/* word count of this entry */
+	__u32 flags;		/* must be 0 */
+};
+
+/*
+ * A DRAW's command stream crosses as a plain user pointer, like everything else
+ * in this ioctl.
+ *
+ * The kernel copies `command_words` words from `commands`, validates the COPY,
+ * and hands that copy to wc_3d_submit(), which wraps it with a kernel-built
+ * prefix in a DMA ring slot -- so the engine reads the kernel's ring and never
+ * the client's memory.  Nothing needs the words to live in a GEM object, and
+ * they used to: the stream was passed as a BO handle plus an offset and read
+ * through drm_gem_vmap.  On sparc64 that was a second virtual address for the
+ * same physical pages, a different D-cache colour, and it intermittently
+ * returned a word the client never wrote there:
+ *
+ *   DRAW rejected: entry 0/27 type 1 ... hdr 0x3f782b46
+ *
+ * where the header should be 0x1d000010 and 0x3f782b46 was a vertex float from
+ * an earlier submission -- 4 refusals in 40 runs of piglit
+ * copypixels-draw-sync.  Reading the client's own address instead is coherent by
+ * construction, because it is the very alias whose stores we are trying to
+ * observe.  (Flushing was the other option and both forms of it are dead ends:
+ * flush_dcache_page() defers on a folio whose mapping is not mapping_mapped(),
+ * which a GEM shmem folio's never is, so it did nothing at all; and
+ * __flush_dcache_range() works but costs a stxa plus membar #Sync per 32-byte
+ * line, which timed every GL client out at Quake III submission rates.)
+ *
+ * This is not a weaker trust boundary than the BO was.  copy_from_user() bounds-
+ * checks the address, the validator checks the copy, and the engine executes
+ * that same copy, so a thread rewriting the buffer after validation cannot
+ * change what the hardware runs.  The BO handle never conferred more than that:
+ * it proved the client owned *a* buffer, which is not a property the stream's
+ * contents depend on.
+ */
+struct drm_wildcat_submit {
+	__u32 size;		/* = sizeof(struct drm_wildcat_submit) */
+	__u32 flags;		/* DOUBLE_BUFFER: DRM_WILDCAT_DOUBLE_BUFFER_*; else 0 */
+	__u32 op;		/* DRM_WILDCAT_SUBMIT_{DRAW,CLEAR,SWAP,FINISH,DOUBLE_BUFFER} */
+	__u32 command_words;	/* DRAW: 32-bit word count, <= max_command_bytes/4; else 0 */
+	__u32 num_entries;	/* DRAW: <= DRM_WILDCAT_SUBMIT_MAX_ENTRIES; else 0 */
+	__u32 clear_color;	/* CLEAR: canonical XRGB8888; else 0 */
+	__u64 commands;		/* DRAW: user ptr to command_words LE words, 4-aligned; else 0 */
+	__u64 entries;		/* DRAW: user ptr to drm_wildcat_cmd_entry[num_entries]; else 0 */
+	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+};
+
+/*
+ * WAIT flags.  By default WAIT completes at the source-consumed point.  With
+ * DRM_WILDCAT_WAIT_RENDER it instead completes only once a FINISH has published
+ * the render-finished point at or past `sequence`; it never submits work itself,
+ * so a client that wants the stronger boundary issues FINISH and waits on the
+ * sequence FINISH returned.
+ */
+#define DRM_WILDCAT_WAIT_RENDER		(1u << 0)
+
+struct drm_wildcat_wait {
+	__u32 size;		/* = sizeof(struct drm_wildcat_wait) */
+	__u32 flags;		/* 0 or DRM_WILDCAT_WAIT_RENDER */
+	__u64 sequence;		/* source-consumed point from out_sequence */
+	__u64 timeout_ns;	/* bounded wait; 0 = poll once */
+};
+
+#define DRM_WILDCAT_SUBMIT	0x02
+#define DRM_IOCTL_WILDCAT_SUBMIT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_SUBMIT, struct drm_wildcat_submit)
+
+#define DRM_WILDCAT_WAIT	0x03
+#define DRM_IOCTL_WILDCAT_WAIT \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_WAIT, struct drm_wildcat_wait)
+
+/*
+ * Kernel-built full-drawable fragment clear (ABI 1.5).
+ *
+ * Unlike legacy SUBMIT_CLEAR, this operation can clear color, depth, or both
+ * and follows the current 3D draw target, including hidden IMAGE1 in a
+ * double-buffered window.  No command words or target addresses cross UAPI.
+ *
+ * `color` is legacy XRGB8888, or canonical ARGB8888 when
+ * FEATURE_DEST_ALPHA is advertised.  `depth` is unsigned normalized [0, 1]:
+ * 0 maps to the native 0x00000000 depth word and UINT32_MAX maps exactly to
+ * the vendor's 0xffffff00 maximum.  A value whose buffer bit is absent must
+ * be zero.  The operation covers the complete drawable; scissored clears
+ * remain a userspace fallback.
+ *
+ * ABI 1.20 reuses the formerly reserved word as a canonical AARRGGBB byte
+ * mask.  COLOR_MASK_VALID distinguishes a real all-zero mask from the legacy
+ * full-mask request.  ALPHA_BUFFER selects the vendor's real-alpha framebuffer
+ * mode; without it the top byte is forced writable and opaque, matching an X8
+ * drawable whose destination alpha is always one.
+ */
+#define DRM_WILDCAT_CLEAR_COLOR		(1u << 0)
+#define DRM_WILDCAT_CLEAR_DEPTH		(1u << 1)
+#define DRM_WILDCAT_CLEAR_COLOR_MASK_VALID	(1u << 0)
+#define DRM_WILDCAT_CLEAR_ALPHA_BUFFER		(1u << 1)
+
+struct drm_wildcat_clear {
+	__u32 size;		/* = sizeof(struct drm_wildcat_clear) */
+	__u32 flags;		/* DRM_WILDCAT_CLEAR_* flags above */
+	__u32 buffers;		/* DRM_WILDCAT_CLEAR_{COLOR,DEPTH} */
+	__u32 color;		/* COLOR: canonical XRGB/ARGB8888; else 0 */
+	__u32 depth;		/* DEPTH: UNORM32; else 0 */
+	__u32 color_mask;	/* valid flag: canonical AARRGGBB byte mask */
+	__u64 out_sequence;	/* out: monotonic source-consumed sequence */
+};
+
+#define DRM_WILDCAT_CLEAR	0x04
+#define DRM_IOCTL_WILDCAT_CLEAR \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_CLEAR, struct drm_wildcat_clear)
+
+/*
+ * Texture memory, gate 1 (ABI 1.7, DRM_WILDCAT_FEATURE_TEXTURE).
+ *
+ * Deliberately minimal: allocate a level in the card's separate texture
+ * address space, push texels into it, and read them back out.  There is no
+ * sampling, no binding to a draw and no vertex-format change -- this exists
+ * to validate addressing, the 0x62 register map, the upload packet and the
+ * host byte order in isolation before any of that is attempted.
+ *
+ * Bounded case only: 2D, RGBA8, level 0, no border, power-of-two extents.
+ * `data` points at width*height*4 bytes of canonical R,G,B,A byte sequence in
+ * ascending address order, rows top-first -- the same convention the 2D path
+ * already uses, and endian-neutral by construction.
+ *
+ * ALLOC fills in `address` and `blocks`; UPLOAD, READBACK and FREE take the
+ * `address` a previous ALLOC returned.
+ *
+ * ABI 1.15: SEVERAL textures may be live at once.  ALLOC is a real block
+ * allocator over `drm_wildcat_get_info.tex_pool_bytes` -- best fit, split from
+ * the low end, coalescing on free -- so a client can keep its working set
+ * resident and stop re-uploading the same image for every draw.  It returns
+ * -ENOSPC when the pool is full; freeing something is the caller's move, since
+ * only the caller knows which texture it will need next.  (Pre-1.15 there was
+ * one slot at address 0 and a second ALLOC returned -EBUSY.)
+ *
+ * Allocations are owned by the file that made them and released on close.
+ */
+#define DRM_WILDCAT_TEX_ALLOC		1
+#define DRM_WILDCAT_TEX_UPLOAD		2
+#define DRM_WILDCAT_TEX_READBACK	3
+#define DRM_WILDCAT_TEX_FREE		4
+
+#define DRM_WILDCAT_TEX_FORMAT_RGBA8	0
+
+/* ABI 1.21.  1D is deliberately lowered to a height-one 2D map in userspace;
+ * cube faces are six independent 2D allocations and become a cube only in the
+ * typed sampler frame. */
+#define DRM_WILDCAT_TEX_TARGET_2D	2
+#define DRM_WILDCAT_TEX_TARGET_3D	3
+
+struct drm_wildcat_texture {
+	__u32 size;		/* = sizeof(struct drm_wildcat_texture) */
+	__u32 op;		/* DRM_WILDCAT_TEX_* */
+	__u32 format;		/* DRM_WILDCAT_TEX_FORMAT_* */
+	__u32 width;		/* power of two, <= 2048 */
+	__u32 height;		/* power of two, <= 2048 */
+	__u32 level;		/* must be 0 */
+	__u32 address;		/* bank bit 31 + local dword offset */
+	__u32 blocks;		/* ALLOC: out, 2048-byte allocator blocks */
+	__u64 data;		/* UPLOAD: in.  READBACK: out.  else 0 */
+	__u64 data_size;	/* bytes at `data`; must be width*height*depth*4 */
+	__u32 target;		/* DRM_WILDCAT_TEX_TARGET_* */
+	__u32 depth;		/* power of two; 2D requires 1 */
+};
+
+#define DRM_WILDCAT_TEXTURE	0x05
+#define DRM_IOCTL_WILDCAT_TEXTURE \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_TEXTURE, \
+		 struct drm_wildcat_texture)
+
+/*
+ * ABI 1.17: master-only framebuffer-memory PM-engine transfer.
+ *
+ * Solaris jfb suspend/resume splits each nonzero fbmem allocation over four
+ * engine regions on every Cougar.  CPU BAR0 is not a byte-stable linear view
+ * of that state, so this bounded ioctl is the capacity/benchmark path for the
+ * vendor's own engine representation.  QUERY returns one complete, rotated,
+ * alias-free physical address period in every region; `data_size` is therefore
+ * the fitted framebuffer byte count.  `data` is an array of native __u32
+ * values; the kernel performs command-stream endian handling.
+ *
+ * This is intentionally not a general VRAM allocator or rendering ABI.  The
+ * caller must be DRM master and selects one Cougar/region segment.  Transfers
+ * retain jfb's exact 8 KiB allocation-derived alignment, 512-word minimum and
+ * 8192-word maximum rather than exposing arbitrary state-store commands.  A
+ * single packet must not cross a 65536-word address window; hardware testing
+ * proved that the same transfer succeeds on both sides but not across it.
+ */
+#define DRM_WILDCAT_FB_QUERY		0
+#define DRM_WILDCAT_FB_UPLOAD		1
+#define DRM_WILDCAT_FB_READBACK		2
+
+struct drm_wildcat_fb_transfer {
+	__u32 size;		/* = sizeof(struct drm_wildcat_fb_transfer) */
+	__u32 op;		/* DRM_WILDCAT_FB_{QUERY,UPLOAD,READBACK} */
+	__u32 cougar;		/* 0..num_cougars-1 */
+	__u32 region;		/* 0..3; engine address bits 28..31 */
+	__u32 word_offset;	/* QUERY: first producer-valid low address */
+	__u32 word_count;	/* QUERY: words per Cougar/region */
+	__u64 data;		/* native __u32[word_count] */
+	__u64 data_size;	/* xfer: count*4; QUERY: complete state bytes */
+};
+
+#define DRM_WILDCAT_FB_TRANSFER	0x07
+#define DRM_IOCTL_WILDCAT_FB_TRANSFER \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_FB_TRANSFER, \
+		 struct drm_wildcat_fb_transfer)
+
+/*
+ * Read a rectangle of the 3D render target back to host memory
+ * (ABI 1.11, DRM_WILDCAT_FEATURE_READBACK).  This is what makes
+ * glReadPixels return rendered pixels rather than whatever the software
+ * rasterizer last put in its own copy of the buffer.
+ *
+ * Flag zero serves only the display-buffer target, the one `display_target=1`
+ * selects, which is the live scanout and is plain linear XRGB8888 in the CPU
+ * aperture at the hardware stride.  Reading it is then a bounds-checked copy
+ * with no engine involvement.  DRM_WILDCAT_READBACK_DEPTH selects the same
+ * display target's hardware depth allocation through the bounded vendor
+ * setup -> device-to-host DB read -> close operation.
+ *
+ * A private pbuffer target (display_target=0) is refused with -EOPNOTSUPP.
+ *
+ * The caller is responsible for having drained its own rendering first
+ * (SUBMIT_FINISH + WAIT_RENDER); this drains the ring and waits for the
+ * engine to go idle, but it cannot know which draws the caller cared about.
+ *
+ * `data` receives height rows of width pixels, packed at `stride` bytes per
+ * row (0 = width*4).  Rows are top-first.  Flag zero returns canonical
+ * XRGB8888, or ARGB8888 when destination alpha was stored.  DEPTH returns one
+ * native-endian __u32 per sample: the raw 24-significant-bit hardware depth
+ * word (the proved maximum is 0xffffff00).
+ */
+#define DRM_WILDCAT_READBACK_DEPTH	(1u << 0)
+
+struct drm_wildcat_readback {
+	__u32 size;		/* = sizeof(struct drm_wildcat_readback) */
+	__u32 flags;		/* DRM_WILDCAT_READBACK_* */
+	__u32 x;		/* source rectangle, in pixels */
+	__u32 y;
+	__u32 width;
+	__u32 height;
+	__u32 stride;		/* destination bytes per row; 0 = width*4 */
+	__u32 pad0;		/* must be 0 */
+	__u64 data;		/* out: height*stride bytes */
+	__u64 data_size;	/* bytes available at `data` */
+};
+
+#define DRM_WILDCAT_READBACK	0x06
+#define DRM_IOCTL_WILDCAT_READBACK \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_WILDCAT_READBACK, \
+		 struct drm_wildcat_readback)
+
+#endif
