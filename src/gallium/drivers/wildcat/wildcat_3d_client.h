@@ -144,6 +144,20 @@
 #define WC3C_BLEND_INV_SRC_ALPHA	7u
 #define WC3C_BLEND_DST_ALPHA		8u
 #define WC3C_BLEND_INV_DST_ALPHA	9u
+/*
+ * Constant colour and alpha, table entries 10..13.  The whole selector table is
+ * __CGBlendFactorTable@0022deec in the RHEL3 DRI, indexed by GL enum:
+ * (factor - 0x300) for GL_SRC_COLOR..GL_SRC_ALPHA_SATURATE, then
+ * (factor - 0x8001) + 9 for the four constant ones, with ZERO and ONE at the
+ * end.  Read out, it is
+ *   2 3 6 7 8 9 4 5 14 | 10 11 12 13 | 0 1
+ * which matches every WC3C_BLEND_* value above and leaves exactly this gap.
+ * Using any of these four also requires the blend colour register (below).
+ */
+#define WC3C_BLEND_CONSTANT_COLOR	10u
+#define WC3C_BLEND_INV_CONSTANT_COLOR	11u
+#define WC3C_BLEND_CONSTANT_ALPHA	12u
+#define WC3C_BLEND_INV_CONSTANT_ALPHA	13u
 #define WC3C_BLEND_SRC_ALPHA_SATURATE	14u
 
 /* These deliberately match PIPE_BLEND_* and the vendor equation switch. */
@@ -184,8 +198,8 @@
  *   transform 17, viewport 19, primitive raster 13, default state 37,
  *   texture 66 (a 13-level mip bind: header + 13 addresses, which is 7 words
  *   more than the 6-address cube bind it replaced as the worst case),
- *   polygon offset 21, fragment 27 (blend + scissor
- *   + destination alpha, plus its vertex modes)          = 200
+ *   polygon offset 21, fragment 29 (blend + blend colour
+ *   + scissor + destination alpha, plus its vertex modes) = 202
  * Entries: 1 + 1 + 1 + 13 + 9 + 4 + 2                    = 31
  */
 #define WC3C_MAX_STATE_BLOCK_WORDS	224u
@@ -228,6 +242,12 @@ struct wc3c_fragment_state {
 	uint32_t dst_rgb;
 	uint32_t src_alpha;
 	uint32_t dst_alpha;
+	/*
+	 * Blend colour, already packed by wc3c_pack_blend_color().  Emitted only
+	 * when one of the four constant selectors is in use, which keeps the
+	 * stream byte-identical for every blend that does not read it.
+	 */
+	uint32_t blend_color;
 	/*
 	 * ABI 1.20 destination-alpha form.  `color_write_mask` is the vendor's
 	 * byte-lane mask (R in bits 7:0 through A in bits 31:24).  When
@@ -1488,8 +1508,41 @@ static inline void wc3c_emit_depth_state(struct wc3c_stream *s,
 
 static inline int wc3c_blend_factor_valid(uint32_t factor)
 {
-	return factor <= WC3C_BLEND_INV_DST_ALPHA ||
+	return factor <= WC3C_BLEND_INV_CONSTANT_ALPHA ||
 	       factor == WC3C_BLEND_SRC_ALPHA_SATURATE;
+}
+
+/* Does this selector read the blend colour register? */
+static inline int wc3c_blend_factor_is_constant(uint32_t factor)
+{
+	return factor >= WC3C_BLEND_CONSTANT_COLOR &&
+	       factor <= WC3C_BLEND_INV_CONSTANT_ALPHA;
+}
+
+/*
+ * Pack a GL blend colour the way __CGValidateFragmentRegisters does at
+ * 001015e0..001016be: each channel clamped to [0,1], rounded to UNORM8 with
+ * round(c * 255.0 + 0.5), and placed RED LOW --
+ * alpha<<24 | blue<<16 | green<<8 | red.  A channel at or above 1.0 keeps 0xff
+ * and one at or below 0.0 keeps 0, without going through the arithmetic.
+ */
+static inline uint32_t wc3c_pack_blend_color(const float rgba[4])
+{
+	uint32_t out = 0;
+	unsigned i;
+
+	for (i = 0; i < 4; i++) {
+		uint32_t byte;
+
+		if (!(rgba[i] > 0.0f))		/* also catches NaN */
+			byte = 0;
+		else if (rgba[i] >= 1.0f)
+			byte = 0xff;
+		else
+			byte = (uint32_t)(rgba[i] * 255.0f + 0.5f);
+		out |= byte << (i * 8);
+	}
+	return out;
 }
 
 /*
@@ -1553,6 +1606,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	int alpha_effective;
 	int alpha_output;
 	int depth_output;
+	int blend_constant = 0;
 
 	if (!state || state->depth_func > 7 || state->alpha_func > 7 ||
 	    state->alpha_ref > 255 || state->blend_func > WC3C_BLEND_MAX ||
@@ -1601,7 +1655,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 					 state->src_alpha << 4 |
 					 state->dst_rgb << 8 |
 					 state->dst_alpha << 12;
+			blend_constant =
+				wc3c_blend_factor_is_constant(state->src_rgb) ||
+				wc3c_blend_factor_is_constant(state->dst_rgb) ||
+				wc3c_blend_factor_is_constant(state->src_alpha) ||
+				wc3c_blend_factor_is_constant(state->dst_alpha);
 		}
+		/*
+		 * MIN and MAX force every factor field to ONE, so they never read
+		 * the blend colour however the caller filled the selectors in.
+		 */
 	}
 
 	alpha_effective = state->alpha_test && state->alpha_func != 7;
@@ -1654,6 +1717,7 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	 */
 	wc3c_begin(s, WC3C_CMD_STATE_FRAGMENT);
 	wc3c_put(s, 0x00400008u + (state->blend ? 2u : 0u) +
+		    (blend_constant ? 2u : 0u) +
 		    (state->scissor ? 3u : 0u) +
 		    (state->destination_alpha ? 4u : 0u));
 	wc3c_put(s, 0x5b000002);
@@ -1671,6 +1735,16 @@ wc3c_emit_fragment_state(struct wc3c_stream *s,
 	if (state->blend) {
 		wc3c_put(s, 0x63000400);
 		wc3c_put(s, blend_control);
+	}
+	/*
+	 * The blend colour sits between the blend control and the write mask, in
+	 * both register order and the vendor's code order:
+	 * __CGValidateFragmentRegisters writes 0x63000400 at 00101569,
+	 * 0x63000800 at 001016be and 0x63008000 at 00101831.
+	 */
+	if (blend_constant) {
+		wc3c_put(s, 0x63000800);
+		wc3c_put(s, state->blend_color);
 	}
 	/*
 	 * Bank 0x63 registers 3 and 4, in ascending register order, exactly as
