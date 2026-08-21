@@ -5406,13 +5406,33 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
 static void
 wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
 {
+   /*
+    * Report each DISTINCT reason once, not just the very first.  One line for
+    * the first fallback is actively misleading on a scene that falls back for
+    * several different reasons: it names whichever draw happened to come first
+    * -- typically a star field declining as "not a triangle-producing
+    * primitive" -- and hides the reason behind the other ten thousand.
+    *
+    * Every caller passes a string literal, so comparing pointers is enough to
+    * tell the reasons apart and costs nothing per draw.
+    */
+   enum { WC_HWTL_REASONS = 16 };
+   static const char *seen[WC_HWTL_REASONS];
+   static unsigned n_seen;
+   unsigned i;
+
    wildcat_drops.hwtl_fallbacks++;
-   if (!wvr->warned_hwtl) {
-      wvr->warned_hwtl = true;
-      mesa_logw("wildcat: hardware T&L declined for this draw (%s); it goes "
-                "through the draw module instead (further ones are counted, "
-                "not logged)\n", reason);
-   }
+   if (!wildcat_trace_enabled() && wvr->warned_hwtl)
+      return;
+   for (i = 0; i < n_seen; i++)
+      if (seen[i] == reason)
+         return;
+   if (n_seen < WC_HWTL_REASONS)
+      seen[n_seen++] = reason;
+   wvr->warned_hwtl = true;
+   mesa_logw("wildcat: hardware T&L declined for this draw (%s); it goes "
+             "through the draw module instead (further draws with THIS reason "
+             "are counted, not logged)\n", reason);
 }
 
 /*
