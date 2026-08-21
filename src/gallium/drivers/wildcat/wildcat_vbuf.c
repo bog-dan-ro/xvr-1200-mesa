@@ -294,6 +294,15 @@ struct wildcat_tex_entry {
     */
    unsigned generation;
    uint32_t address[6];
+   /*
+    * The mip chain, when this entry has one.  `levels` counts levels from the
+    * view's first_level, which is this entry's level 0; 1 means no chain.  Only
+    * the addresses are stored: a mipmapped entry is required to be unpadded
+    * (see wildcat_vbuf_mip_levels), so level i's extents are exactly
+    * wildcat_mip_extent(width, i) and do not need remembering.
+    */
+   uint32_t level_address[WC3C_TEX_MAX_LEVELS];
+   unsigned levels;
    uint32_t target;		/* WC3C_TEX_TARGET_* sampler target */
    uint32_t map_count;
    uint32_t width, height, depth; /* padded POT allocation extents */
@@ -543,6 +552,8 @@ static struct {
     */
    unsigned soft_logicop;
    unsigned soft_stencil;
+   unsigned soft_poly_stipple;
+   unsigned soft_second_color;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_owned_color;
@@ -720,12 +731,15 @@ static void wildcat_report_drops(void)
                 "across a primitive, an approximation if it is not)\n",
                 wildcat_drops.proj_texcoord_vertices);
    if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
+       wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
-                "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
-                "sw-owned-depth=%u\n",
+                "poly-stipple=%u second-color=%u shader-depth=%u "
+                "depth-sampler=%u sw-owned-color=%u sw-owned-depth=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
+                wildcat_drops.soft_poly_stipple,
+                wildcat_drops.soft_second_color,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_owned_color,
@@ -1626,6 +1640,37 @@ wildcat_vbuf_blend_factor(unsigned factor, bool alpha, uint32_t *selector)
    }
 }
 
+/*
+ * Does the fragment program read a SECOND colour varying?
+ *
+ * The hardware vertex carries exactly one colour: the draw-module layout emits
+ * TGSI_SEMANTIC_COLOR index 0 (falling back to BCOLOR when only the back-face
+ * colour exists), and the per-attribute HW T&L stream has no second colour slot
+ * either.  GL_SEPARATE_SPECULAR_COLOR makes st/mesa split lighting into a
+ * primary colour and a secondary one that the fragment program adds AFTER
+ * texturing, so a program that reads COLOR[1] cannot be expressed here at all --
+ * and the failure is silent: the specular term is simply dropped.
+ *
+ * two-sided-lighting-separate-specular is that dropped term, measured: it wants
+ * (1,1,0) and (1,0,1) and gets (0,1,0) and (0,0,1), i.e. exactly the primary
+ * colour with the secondary contribution missing.  Diverting is the honest
+ * answer until a second colour has a proven home in the vertex.
+ */
+static bool
+wildcat_vbuf_fs_uses_second_color(const struct softpipe_context *sp)
+{
+   const struct tgsi_shader_info *info;
+
+   if (!sp->fs_variant)
+      return false;
+   info = &sp->fs_variant->info;
+   for (unsigned i = 0; i < info->num_inputs; i++)
+      if (info->input_semantic_name[i] == TGSI_SEMANTIC_COLOR &&
+          info->input_semantic_index[i] == 1)
+         return true;
+   return false;
+}
+
 static bool
 wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
                                   const char *reason)
@@ -2005,6 +2050,142 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/*
+ * WILDCAT_MIPMAP: the A/B knob for the mip chain, so the cost of it can be
+ * measured against the SAME binary instead of against another build.
+ *
+ *   1 (default) upload the chain and select the mipmap filter -- what GL asks for
+ *   0           no chain at all: the pre-mipmap behaviour, base level only
+ *   2           upload the chain but do NOT select a mipmap filter, which
+ *               separates the cost of allocating and uploading the levels from
+ *               the cost of the hardware sampling them
+ *
+ * Arm 2 exists because Quake III lost 3.2 fps when mipmapping landed and the
+ * upload counter only rose by 29% of a path that is 1% of the frame -- so the
+ * two candidate causes had to be separated rather than argued about.
+ */
+static int
+wildcat_mipmap_mode(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_num_option("WILDCAT_MIPMAP", 1);
+   return cached;
+}
+
+/*
+ * Promote a min-filter to its mipmap form and derive the LOD clamp, for the
+ * levels that are ACTUALLY resident on this entry.
+ *
+ * Shared by the residency-hit path and the upload path deliberately.  The chain
+ * is per-entry state but the mip filter and LOD range are per-draw sampler
+ * state, so a hit has to republish both -- for the same reason the hit path
+ * already republishes the allocation geometry.  Getting that wrong is not
+ * subtle and it is how this first failed: mipmap-setup does 1 upload and 7
+ * hits, only the upload carried the chain, and the other seven draws sampled
+ * the base level with a non-mipmap filter.
+ *
+ * `entry->levels`, never the requested count: the upload truncates the chain
+ * when the pool is full, and selecting a mipmap filter for levels that were
+ * never allocated is the hazard this driver refused to risk before mipmapping
+ * existed at all.
+ */
+static uint32_t
+wildcat_vbuf_mip_filter(const struct wildcat_tex_entry *entry,
+                        const struct pipe_sampler_state *samp,
+                        uint32_t min_filter, float *min_lod, float *max_lod)
+{
+   *min_lod = 0.0f;
+   *max_lod = 0.0f;
+   if (entry->levels <= 1u || !samp)
+      return min_filter;
+   /* Arm 2: the chain is resident but the sampler is not told to use it. */
+   if (wildcat_mipmap_mode() == 2)
+      return min_filter;
+
+   min_filter = samp->min_mip_filter == PIPE_TEX_MIPFILTER_LINEAR ?
+      (samp->min_img_filter == PIPE_TEX_FILTER_LINEAR ?
+       WC3C_TEXFILTER_LINEAR_MIPMAP_LINEAR :
+       WC3C_TEXFILTER_NEAREST_MIPMAP_LINEAR) :
+      (samp->min_img_filter == PIPE_TEX_FILTER_LINEAR ?
+       WC3C_TEXFILTER_LINEAR_MIPMAP_NEAREST :
+       WC3C_TEXFILTER_NEAREST_MIPMAP_NEAREST);
+   /*
+    * GL_TEXTURE_MIN_LOD/MAX_LOD.  Gallium's sampler LODs are relative to the
+    * view's first level, which is this entry's level 0, so no base-level term is
+    * added here -- unlike __CGValidateTexture, whose configuration word carries
+    * the true level-0 extents and therefore must add nBaseLevel.
+    *
+    * The upper clamp against the resident chain matters: asking for a LOD past
+    * the last allocated level would sample an allocation that does not exist.
+    */
+   *min_lod = samp->min_lod;
+   *max_lod = MIN2(samp->max_lod, (float)(entry->levels - 1u));
+   if (*min_lod > *max_lod)
+      *min_lod = *max_lod;
+   return min_filter;
+}
+
+/*
+ * Level `level`'s extent of a base extent, GL's rule: halve and never go below
+ * one.  Used in two places that must agree exactly -- the upload, which
+ * allocates each level, and the re-upload of an already resident chain -- so it
+ * is written once here rather than inlined twice.
+ */
+static inline unsigned
+wildcat_mip_extent(unsigned base, unsigned level)
+{
+   unsigned v = base >> level;
+
+   return v ? v : 1u;
+}
+
+/*
+ * How many mip levels to make resident for this view, 1 meaning "no chain".
+ *
+ * Every condition here is a restriction this driver can actually honour, not a
+ * guess at what the hardware likes:
+ *
+ * - the sampler has to ASK for mipmapping.  A chain bound under a non-mipmap
+ *   min-filter would allocate and upload levels the sampler never reads.
+ * - 2D only.  Cube maps spend their address-header slots on the six faces, so a
+ *   chain cannot share the header with them (wc3c_validate refuses the pair),
+ *   and 3D volumes are one native map with no per-level story yet proven.
+ * - the view has to have levels to give.
+ * - RGBA mode only: the bitmap-mask path rewrites texels into a coverage mask
+ *   for one specific shader, which has no meaning at a minified size.
+ * - and the image must be UNPADDED.  A padded NPOT level would need its own
+ *   scale and bias per level, because padding 12->16 at level 0 and 6->8 at
+ *   level 1 are different fractions of the level; the driver carries one scale
+ *   per unit.  This costs nothing in practice: npot_textures is false, so
+ *   Mesa never hands us an NPOT mipmapped texture in the first place.
+ */
+static unsigned
+wildcat_vbuf_mip_levels(const struct pipe_sampler_view *view,
+                        const struct pipe_sampler_state *samp,
+                        uint32_t target, unsigned width, unsigned height,
+                        unsigned pot_w, unsigned pot_h,
+                        enum wildcat_tex_mode mode)
+{
+   unsigned levels;
+
+   if (!wildcat_mipmap_mode())
+      return 1;
+   if (!samp || samp->min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
+      return 1;
+   if (target != WC3C_TEX_TARGET_2D || mode != WILDCAT_TEX_MODE_RGBA)
+      return 1;
+   if (view->target == PIPE_TEXTURE_RECT)
+      return 1;
+   if (pot_w != width || pot_h != height)
+      return 1;
+   if (view->u.tex.last_level <= view->u.tex.first_level)
+      return 1;
+   levels = view->u.tex.last_level - view->u.tex.first_level + 1u;
+   return MIN2(levels, WC3C_TEX_MAX_LEVELS);
+}
+
 /* ---- the resident texture set -------------------------------------------- */
 
 /*
@@ -2073,6 +2254,15 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
                           e->width, e->height,
                           allocation_target == WC3C_TEX_TARGET_3D ?
                              e->depth : 1);
+   /* Levels 1..N are separate allocations, so they leak unless freed here --
+    * and an eviction that leaks is worse than one that fails, because the pool
+    * shrinks silently until nothing can be made resident at all. */
+   for (unsigned i = 1; i < e->levels; i++)
+      if (e->level_address[i])
+         wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D,
+                             e->level_address[i],
+                             wildcat_mip_extent(e->width, i),
+                             wildcat_mip_extent(e->height, i), 1u);
    pipe_resource_reference(&e->res, NULL);
    memset(e, 0, sizeof(*e));
 }
@@ -2166,6 +2356,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         unsigned map_count, unsigned mirror_axes,
                         enum wildcat_tex_mode mode,
                         const void *rgba,
+                        unsigned levels, const size_t *level_offset,
                         float s_scale, float t_scale, float r_scale,
                         float s_bias, float t_bias, float r_bias)
 {
@@ -2193,6 +2384,22 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
          wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width,
                                e->height, e->address[i],
                                bytes + (size_t)i * map_bytes);
+      }
+      /*
+       * A resident chain has to be rewritten level for level, not just at level
+       * 0: "same geometry, new texels" is exactly the case a re-specified
+       * mipmapped texture hits, and leaving levels 1..N holding the previous
+       * image would show the stale one at every minified size.
+       */
+      for (unsigned i = 1; i < e->levels; i++) {
+         if (wildcat_cs_tex_upload(&wvr->cs, allocation_target,
+                                   e->level_address[i],
+                                   wildcat_mip_extent(e->width, i),
+                                   wildcat_mip_extent(e->height, i), 1u,
+                                   bytes + level_offset[i])) {
+            wildcat_vbuf_tex_drop(wvr, e);
+            return NULL;
+         }
       }
       e->generation = generation;
       e->s_scale = s_scale;
@@ -2241,6 +2448,43 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
       wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h,
                             address[i], bytes + (size_t)i * map_bytes);
    }
+
+   /*
+    * Each level is its OWN allocation and its own upload -- that is the vendor's
+    * shape too: C3RestoreMap addresses pTexture->map[lod].cougarMap[c].address
+    * per level and issues one DMA each, and CGCreateTextureMap takes a
+    * WCTextureMapRequest whose `lod` field names the level being allocated.
+    * There is no single strided image to place them in.
+    *
+    * A level that cannot be allocated is not fatal to the texture: fall back to
+    * the levels obtained so far and let the header name only those, rather than
+    * failing a draw that a shorter chain can still serve correctly.  The chain
+    * is contiguous from level 0 by construction, so truncating it is a valid
+    * chain.
+    */
+   for (unsigned i = 1; i < levels; i++) {
+      const unsigned lw = wildcat_mip_extent(pot_w, i);
+      const unsigned lh = wildcat_mip_extent(pot_h, i);
+      uint32_t level_addr = 0;
+
+      /* `allocated_level` rather than `level_addr != 0`: address 0 is a real
+       * address the pool hands out, so it cannot double as "nothing here". */
+      bool allocated_level =
+         wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D, lw, lh, 1u,
+                              &level_addr) == 0;
+
+      if (!allocated_level ||
+          wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
+                                lw, lh, 1u, bytes + level_offset[i])) {
+         if (allocated_level)
+            wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
+                                lw, lh, 1u);
+         levels = i;
+         break;
+      }
+      e->level_address[i] = level_addr;
+   }
+   e->levels = levels;
 
    pipe_resource_reference(&e->res, view->texture);
    e->generation = generation;
@@ -2878,11 +3122,19 @@ wildcat_vbuf_texture_base_format(enum pipe_format format,
  * in the unsafe one.  NULL means "derive it from the view", which is what the
  * single-unit path has always done.
  */
+/*
+ * `allow_mipmap` is false on the two-unit path.  Unit 1 appends its own ten-word
+ * sampler group after unit 0's addresses, so a chain and a second unit would
+ * both move the block's tail, and no reference stream combines them -- the
+ * kernel validator refuses the pair for exactly that reason, so building one
+ * here would cost the whole submission rather than degrade.
+ */
 static bool
 wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                                unsigned hw_unit, unsigned logical_unit,
                                uint32_t env_mode,
-                               const uint32_t *base_format_override)
+                               const uint32_t *base_format_override,
+                               bool allow_mipmap)
 {
    struct softpipe_context *sp = wvr->softpipe;
    struct pipe_sampler_view *view = NULL;
@@ -2900,7 +3152,10 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    unsigned generation, map_count, first_layer, mirror_axes;
    unsigned texture_unit = logical_unit;
    size_t plane_bytes, map_bytes, total_bytes;
+   size_t level_offset[WC3C_TEX_MAX_LEVELS] = {0};
+   unsigned levels = 1;
    float s_scale, t_scale, r_scale, s_bias, t_bias, r_bias;
+   float min_lod = 0.0f, max_lod = 0.0f;
    bool converted = true, mirror_s, mirror_t, mirror_r;
    enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
 
@@ -3040,6 +3295,18 @@ unsupported:
                  (mirror_r ? 4u : 0u);
    min_filter = (samp && samp->min_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
+   /*
+    * The mipmap min-filters, in the vendor table's order: index 2 + (GL enum &
+    * 3), i.e. NEAREST_MIPMAP_NEAREST, LINEAR_MIPMAP_NEAREST,
+    * NEAREST_MIPMAP_LINEAR, LINEAR_MIPMAP_LINEAR.  Gallium splits GL's single
+    * enum into an image filter and a mip filter, so recombine them the same way
+    * round: the mip filter is the outer choice.
+    *
+    * Only promoted once a chain is actually resident, below -- selecting a
+    * mipmap filter with one level loaded is precisely the "sample levels that
+    * were never loaded" hazard the old comment in wildcat_3d_client.h warned
+    * about.
+    */
    mag_filter = (samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR) ?
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
    border_color = wildcat_vbuf_border_color(view, samp);
@@ -3078,10 +3345,15 @@ unsupported:
        * proven silent trap where every fragment samples texel (0,0).
        */
       entry->last_use = ++wvr->tex_clock;
+      min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
+                                           &min_lod, &max_lod);
       wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                               border_color, env_mode, base_format);
+      if (entry->levels > 1u)
+         wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
+                                        entry->level_address, min_lod, max_lod);
       wvr->tex_s_scale[hw_unit] = entry->s_scale;
       wvr->tex_t_scale[hw_unit] = entry->t_scale;
       wvr->tex_r_scale[hw_unit] = entry->r_scale;
@@ -3115,6 +3387,32 @@ unsupported:
    plane_bytes = (size_t)pot_w * pot_h * 4u;
    map_bytes = plane_bytes * (target == WC3C_TEX_TARGET_3D ? pot_d : 1u);
    total_bytes = map_bytes * map_count;
+
+   /*
+    * The mip chain shares one buffer with level 0: levels 1..N are appended
+    * after the maps, each at its own offset, because wildcat_vbuf_tex_upload
+    * wants a single base pointer and one DMA per level anyway.  level_offset[0]
+    * stays 0, which is where level 0 already lives.
+    */
+   levels = allow_mipmap ?
+      wildcat_vbuf_mip_levels(view, samp, target, width, height,
+                              pot_w, pot_h, mode) : 1u;
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: mip decision: levels=%u (mip_filter=%d img=%d "
+                "view levels %u..%u, %ux%u padded %ux%u, target=%u mode=%u)\n",
+                levels, samp ? (int)samp->min_mip_filter : -1,
+                samp ? (int)samp->min_img_filter : -1,
+                view->u.tex.first_level, view->u.tex.last_level,
+                width, height, pot_w, pot_h, target, mode);
+   if (wildcat_trace_enabled() && samp)
+      mesa_logw("wildcat: sampler lods: min=%.3f max=%.3f bias=%.3f\n",
+                samp->min_lod, samp->max_lod, samp->lod_bias);
+   for (unsigned l = 1; l < levels; l++) {
+      level_offset[l] = total_bytes;
+      total_bytes += (size_t)wildcat_mip_extent(pot_w, l) *
+                     wildcat_mip_extent(pot_h, l) * 4u;
+   }
+
    rgba = malloc(total_bytes);
    if (!rgba)
       converted = false;
@@ -3161,6 +3459,35 @@ unsupported:
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
       }
+
+      /*
+       * Levels 1..N, each from its own resource level.  The chain is relative to
+       * the view: level L here is resource level first_level + L, which is what
+       * makes GL_TEXTURE_BASE_LEVEL work without touching the configuration word
+       * -- the view's first level IS this texture's level 0 as far as the
+       * sampler is concerned.
+       *
+       * A level that cannot be mapped truncates the chain rather than failing
+       * the texture; the chain stays contiguous from 0, so a shorter one is
+       * still a valid chain, just with a higher minimum LOD.
+       */
+      for (unsigned l = 1; l < levels && converted; l++) {
+         const unsigned lw = wildcat_mip_extent(width, l);
+         const unsigned lh = wildcat_mip_extent(height, l);
+
+         src = pipe_texture_map(&sp->pipe, res, level + l, first_layer,
+                                PIPE_MAP_READ, 0, 0, lw, lh, &xfer);
+         if (!src) {
+            levels = l;
+            break;
+         }
+         if (!wildcat_vbuf_unpack_plane(view, src, xfer->stride, lw, lh,
+                                        lw, lh, mirror_s, mirror_t, mode,
+                                        rgba + level_offset[l]))
+            levels = l;
+         pipe_texture_unmap(&sp->pipe, xfer);
+         xfer = NULL;
+      }
    }
 
    /* RECT coordinates arrive in texels.  Cube direction coordinates are never
@@ -3182,8 +3509,8 @@ unsupported:
    int64_t upload_t0 = os_time_get_nano();
    entry = converted ? wildcat_vbuf_tex_upload(
       wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
-      mirror_axes, mode, rgba, s_scale, t_scale, r_scale,
-      s_bias, t_bias, r_bias) : NULL;
+      mirror_axes, mode, rgba, levels, level_offset,
+      s_scale, t_scale, r_scale, s_bias, t_bias, r_bias) : NULL;
    wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
    free(rgba);
 
@@ -3200,10 +3527,21 @@ unsupported:
       }
       return false;
    }
+   min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
+                                       &min_lod, &max_lod);
    wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                            border_color, env_mode, base_format);
+   if (entry->levels > 1u)
+      wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
+                                     entry->level_address, min_lod, max_lod);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: mip bound: entry levels=%u min_filter=%u lod %.2f..%.2f "
+                "addr0=%08x addr1=%08x addr2=%08x\n",
+                entry->levels, min_filter, min_lod, max_lod, entry->address[0],
+                entry->levels > 1 ? entry->level_address[1] : 0,
+                entry->levels > 2 ? entry->level_address[2] : 0);
    wvr->tex_s_scale[hw_unit] = s_scale;
    wvr->tex_t_scale[hw_unit] = t_scale;
    wvr->tex_r_scale[hw_unit] = r_scale;
@@ -3314,9 +3652,9 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          wvr->coord_index[u] = info->input_semantic_index[in];
       }
       if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
-                                          env_mode, &base_format) ||
+                                          env_mode, &base_format, false) ||
           !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
-                                          env_mode, &base_format)) {
+                                          env_mode, &base_format, false)) {
          /* One good unit is not this program: fall back to untextured rather
           * than paint half the equation. */
          wildcat_drops.untextured_draws++;
@@ -3341,7 +3679,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                                                   wvr->texture_unit[0]) ?
                  WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
    if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0], env_mode,
-                                       NULL)) {
+                                       NULL, true)) {
       wildcat_cs_disable_texture(&wvr->cs);
       return;
    }
@@ -5556,8 +5894,25 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
       bool logicop = blend && blend->logicop_enable;
       bool stencil = dsa && dsa->stencil[0].enabled;
+      /*
+       * Polygon stipple has no hardware state in this driver: the sampler and
+       * raster words carry no stipple mask, and nothing in the vendor stream we
+       * have transcribed sets one.  Ignoring it does not merely lose a pattern,
+       * it draws fragments GL says are discarded -- gl-1.0-no-op-paths sets a
+       * stipple that rejects every fragment and expects the frame to stay
+       * black, and got a fully drawn white rectangle instead.
+       *
+       * So divert, exactly as logicop already does.  This is the sticky-
+       * ownership trade made deliberately: an application that enables polygon
+       * stipple moves to the CPU and stays there.  Nothing in the measured
+       * workloads enables it -- Quake III, Quake II and both scene probes leave
+       * the counter at zero -- and drawing the wrong pixels quickly is not the
+       * better failure.
+       */
+      bool poly_stipple = sp->rasterizer && sp->rasterizer->poly_stipple_enable;
       bool samples_depth;
       bool shader_writes_depth;
+      bool second_color;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
@@ -5573,9 +5928,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
+      second_color = wildcat_vbuf_fs_uses_second_color(sp);
 
-      if (logicop || stencil || shader_writes_depth || samples_depth ||
-          software_color || software_depth) {
+      if (logicop || stencil || poly_stipple || second_color ||
+          shader_writes_depth || samples_depth || software_color ||
+          software_depth) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
@@ -5587,6 +5944,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_logicop++;
          if (stencil)
             wildcat_drops.soft_stencil++;
+         if (poly_stipple)
+            wildcat_drops.soft_poly_stipple++;
+         if (second_color)
+            wildcat_drops.soft_second_color++;
          if (shader_writes_depth)
             wildcat_drops.soft_shader_depth++;
          if (samples_depth)
@@ -5601,12 +5962,13 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             if (!announced) {
                announced = true;
                mesa_logw("wildcat: first softpipe divert: logicop=%d "
-                         "stencil=%d shader-depth=%d depth-sampler=%d "
+                         "stencil=%d poly-stipple=%d second-color=%d "
+                         "shader-depth=%d depth-sampler=%d "
                          "sw-owned-color=%d sw-owned-depth=%d "
                          "(%u draws submitted natively before it)\n",
-                         logicop, stencil, shader_writes_depth, samples_depth,
-                         software_color, software_depth,
-                         wildcat_drops.draws_submitted);
+                         logicop, stencil, poly_stipple, second_color,
+                         shader_writes_depth, samples_depth, software_color,
+                         software_depth, wildcat_drops.draws_submitted);
             }
          }
 
