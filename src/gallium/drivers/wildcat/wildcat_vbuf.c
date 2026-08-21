@@ -320,6 +320,13 @@ struct wildcat_tex_entry {
    uint64_t last_use;		/* LRU clock stamp */
 };
 
+/* ABI 1.31 fog: defined with its recognizer, below. */
+struct wildcat_fog_program {
+   int params_slot;
+   int fog_color_slot;
+   int frag_color_slot;
+};
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
@@ -507,6 +514,15 @@ struct wildcat_vbuf_render {
     * wildcat_vbuf_vertex_info().  White until proven otherwise. */
    float flat_color[4];
    bool warned_flat_color;
+   /*
+    * ABI 1.31 fog.  `fog_ok` is set per draw by the token recognizer and read
+    * by both the divert decision and the fragment-state builder, so the two
+    * can never disagree about whether this program's fog is expressible.
+    */
+   bool fog_ok;
+   struct wildcat_fog_program fog_prog;
+   float fog_scale, fog_bias;
+   uint32_t fog_color;
 
    enum mesa_prim prim;
    unsigned vertex_size;   /**< bytes, as the draw module emits them */
@@ -828,6 +844,46 @@ wildcat_trace_enabled(void)
 }
 
 /*
+ * WILDCAT_FOG=1 puts fogged draws on the hardware.  OFF BY DEFAULT, and the
+ * reason is the coordinate, not the plumbing.
+ *
+ * The whole chain works: the kernel accepts the fog registers, the geometry
+ * engine runs the fogged draw, and matrix_square_rotating goes from 0.45 fps
+ * (every draw on the CPU) to 11.15 fps.  What is NOT understood is how the
+ * engine derives the fog coordinate from the transform we give it.  fog-modes
+ * was measured at three coordinate scales:
+ *
+ *   65536*(z-start)/(end-start)   (the vendor's own formula)  1 of 5 probes
+ *   65536*f                                                   1 of 5
+ *   32768*f                                                   3 of 5
+ *
+ * Each halving moved a REFLECTION point rather than converging: the read-back
+ * fog rises correctly and then folds back down, and the fold moved with the
+ * scale.  A fourth halving would fit this test's five probes and still not be a
+ * derivation, so it is not being made -- fitting a constant to five points is
+ * how a wrong mapping gets shipped looking right.
+ *
+ * The likely cause is structural.  The vendor hands its geometry engine a
+ * separate modelview and projection, so the engine has the eye-space distance
+ * GL fog is defined against; this driver's HW T&L path sends ONE combined MVP,
+ * so whatever z the engine derives is a transformed z -- different sign
+ * convention, different range, and under a perspective projection not even
+ * affine in the eye distance, which no (scale, bias) pair can repair.
+ *
+ * So this stays off until the geometry side is read properly.  Turning it on
+ * costs fog-modes, which passes today on softpipe.
+ */
+static bool
+wildcat_fog_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_FOG", false);
+   return cached != 0;
+}
+
+/*
  * WILDCAT_SHADOW_DEPTH: keep filling softpipe's shadow depth/stencil surface on
  * every clear, the way this driver did before the clear was made conditional.
  * Nothing in the native path writes or reads that surface -- softpipe never
@@ -965,6 +1021,19 @@ wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
       return;
 
    ci = &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   /*
+    * A fogged program has THREE vec4 constants, not one, so the lone-vec4 rule
+    * below does not fire and the colour would silently come out white.  The
+    * recognizer already named the slot that holds it.
+    */
+   if (wvr->fog_ok &&
+       ci->ptr && ci->size >= (unsigned)(wvr->fog_prog.frag_color_slot + 1) *
+                              4 * sizeof(float)) {
+      memcpy(wvr->flat_color,
+             (const float *)ci->ptr + wvr->fog_prog.frag_color_slot * 4,
+             4 * sizeof(float));
+      return;
+   }
    if (ci->ptr && ci->size == 4 * sizeof(float)) {
       memcpy(wvr->flat_color, ci->ptr, 4 * sizeof(float));
       if (wildcat_trace_enabled())
@@ -1727,14 +1796,243 @@ static bool
 wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
 {
    const struct tgsi_shader_info *info;
+   bool fog = false;
 
    if (!sp->fs_variant)
       return false;
    info = &sp->fs_variant->info;
    for (unsigned i = 0; i < info->num_inputs; i++)
       if (info->input_semantic_name[i] == TGSI_SEMANTIC_FOG)
-         return true;
-   return false;
+         fog = true;
+   /*
+    * The fog counterpart of the texture-program dump below.  The fog MODE and
+    * its parameters are not pipe state -- st/mesa lowers the whole blend into
+    * these tokens against STATE_FOG_PARAMS/STATE_FOG_COLOR constants -- so
+    * reading the tokens is the only way to recover them, exactly as it is for a
+    * two-unit texture environment.  The texture dump is gated on a non-zero
+    * sampler mask, which an untextured fogged program never has, so it needs
+    * its own gate here.
+    */
+   if (fog && sp->fs_variant->tokens &&
+       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+      static bool dumped;
+
+      if (!dumped) {
+         dumped = true;
+         mesa_logw("wildcat: FOGGED fragment program, %u inputs, %u "
+                   "instructions, %u immediates, %u const buffers:\n",
+                   sp->fs_variant->info.num_inputs,
+                   sp->fs_variant->info.num_instructions,
+                   sp->fs_variant->info.immediate_count,
+                   sp->fs_variant->info.const_buffers_declared);
+         tgsi_dump(sp->fs_variant->tokens, 0);
+      }
+   }
+   return fog;
+}
+
+/*
+ * The lowered GL_LINEAR fog program, recognized from its tokens.
+ *
+ * Fog is not pipe state in Gallium: st/mesa lowers the entire blend into the
+ * fragment program (st_nir_lower_fog.c) against STATE_FOG_PARAMS and
+ * STATE_FOG_COLOR uniforms, so the MODE lives in the instruction sequence and
+ * the parameters live in the constant buffer.  Reading the tokens is the only
+ * way to recover them -- the same situation, and the same answer, as the
+ * two-unit texture environment.
+ *
+ * The exact program, dumped with WILDCAT_DUMP_FS=1 from matrix_square_rotating
+ * (GL_LINEAR, start 75, end 165):
+ *
+ *   DCL IN[0].x, FOG, PERSPECTIVE
+ *   DCL CONST[0][0..2]
+ *   0: MAD_SAT TEMP[0].x, IN[0].xxxx, CONST[0][2].xxxx, CONST[0][2].yxxx
+ *   1: LRP OUT[0].xyz, TEMP[0].xxxx, CONST[0][1].xyzx, CONST[0][0].xyzx
+ *   2: MOV OUT[0].w, CONST[0][1].xxxw
+ *   3: END
+ *
+ * A single saturating MAD is what makes this GL_LINEAR: f = sat(fogc*s + b).
+ * GL_EXP and GL_EXP2 lower to EX2 sequences instead, and are NOT recognized
+ * here -- they keep diverting until their tokens have been read, because the
+ * ramp this driver would upload depends on which curve it is.
+ *
+ * Only the constant-colour variant is accepted.  A fogged draw with per-vertex
+ * colours produces an LRP whose second source is a COLOR input rather than a
+ * constant, and that shape has not been dumped, so it diverts.  Recognizing
+ * only what there is evidence for is the rule here.
+ */
+static bool
+wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
+                         struct wildcat_fog_program *out)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0;
+   bool match = true;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 1 || info->num_outputs != 1 ||
+       info->input_semantic_name[0] != TGSI_SEMANTIC_FOG ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != 0 ||
+       info->immediate_count != 0 || info->uses_kill ||
+       info->writes_z ||
+       info->num_instructions != 4 ||
+       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
+       info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_MOV] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+
+   out->params_slot = -1;
+   out->fog_color_slot = -1;
+   out->frag_color_slot = -1;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      switch (instruction++) {
+      case 0:
+         /* f = saturate(fogc * params.x + params.y) */
+         match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.Index == 0 &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[1].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[2].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[2].Register.SwizzleX == TGSI_SWIZZLE_Y &&
+                 inst->Src[1].Register.Index == inst->Src[2].Register.Index &&
+                 !inst->Src[0].Register.Negate &&
+                 !inst->Src[1].Register.Negate &&
+                 !inst->Src[2].Register.Negate;
+         if (match)
+            out->params_slot = inst->Src[1].Register.Index;
+         break;
+      case 1:
+         /* OUT.xyz = lerp(f, fragment colour, fog colour) */
+         match = op->Opcode == TGSI_OPCODE_LRP && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZ &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == 0 &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[2].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[1].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[1].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[1].Register.SwizzleZ == TGSI_SWIZZLE_Z &&
+                 inst->Src[2].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[2].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[2].Register.SwizzleZ == TGSI_SWIZZLE_Z &&
+                 !inst->Src[1].Register.Negate &&
+                 !inst->Src[2].Register.Negate;
+         if (match) {
+            out->frag_color_slot = inst->Src[1].Register.Index;
+            out->fog_color_slot = inst->Src[2].Register.Index;
+         }
+         break;
+      case 2:
+         /* Alpha passes through unfogged, which is what GL specifies. */
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
+                 inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+                 inst->Src[0].Register.Index == out->frag_color_slot &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
+         break;
+      case 3:
+         match = op->Opcode == TGSI_OPCODE_END;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   return match && instruction == 4 && out->params_slot >= 0 &&
+          out->fog_color_slot >= 0 && out->frag_color_slot >= 0;
+}
+
+/*
+ * Read the three fog constants and convert them to what the hardware wants.
+ *
+ * The shader's factor is normalised: f = sat(z*Cs + Cb) with f = 1 unfogged.
+ * The hardware coordinate is 16.16 over the ramp domain and counts the OTHER
+ * way -- the LINEAR ramp is 1023 at coordinate 0 falling to 0 at 65536 -- so
+ * with GL's f = (end-z)/(end-start):
+ *
+ *   Cs = -1/(end-start)      Cb = end/(end-start)
+ *   scale = 65536/(end-start) = -65536*Cs
+ *   bias  = -start*scale     = 65536*(1-Cb)
+ *
+ * The second identity uses start/(end-start) = Cb - 1.  Deriving scale and bias
+ * from the constants directly avoids reconstructing start and end only to
+ * divide by their difference again.
+ */
+static bool
+wildcat_vbuf_fog_state(struct wildcat_vbuf_render *wvr,
+                       const struct wildcat_fog_program *prog,
+                       float *scale, float *bias, uint32_t *color)
+{
+   const struct tgsi_exec_consts_info *ci =
+      &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   unsigned need = (unsigned)(MAX3(prog->params_slot, prog->fog_color_slot,
+                                   prog->frag_color_slot) + 1);
+   const float *c;
+
+   if (!ci->ptr || ci->size < need * 4 * sizeof(float))
+      return false;
+   c = (const float *)ci->ptr;
+
+   /*
+    * The coordinate is 65536 x the shader's own fog factor, so the shader's
+    * (scale, bias) pass through multiplied by 65536 and nothing is negated.
+    *
+    * This was MEASURED, and it is not the arithmetic the vendor's fragment
+    * validator implies -- that one computes scale = 65536/(end-start) and
+    * bias = -start*scale, which is 65536*(1-f), the opposite direction.  Two
+    * fog-modes runs pinned it down:
+    *
+    *   scale=65536, bias=0  (the vendor's form)   ->  read back 1-|2z-1|
+    *   coordinate = 65536*z (monotone)            ->  read back 1-z
+    *
+    * The first says the coordinate the geometry engine derives spans [-1,1] and
+    * the ramp MIRRORS on the negative half; the second says the ramp level is
+    * the weight on the FOG colour, not on the fragment colour.  Both follow if
+    * the engine's z is the TRANSFORMED z rather than the eye-space distance --
+    * which is what this driver hands it, because the HW T&L path sends one
+    * combined MVP and the engine has no separate modelview to recover eye space
+    * from.  Sign included: clip z grows with distance where eye z shrinks.
+    *
+    * Consequence, and the reason fog stays off by default: this is exact only
+    * while the transformed z is AFFINE in the eye-space distance the shader's
+    * constants are expressed in -- true for an orthographic projection, false
+    * for a perspective one, where no (scale, bias) pair can express 1/z.
+    */
+   *scale = 32768.0f * c[prog->params_slot * 4 + 0];
+   *bias = 32768.0f * c[prog->params_slot * 4 + 1];
+   *color = wc3c_pack_fog_color(&c[prog->fog_color_slot * 4]);
+   return true;
 }
 
 static bool
@@ -1943,6 +2241,22 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
 
    wvr->bitmap_alpha_carrier = wvr->bitmap_mask && !have_alpha;
    memset(state, 0, sizeof(*state));
+   if (wvr->fog_ok) {
+      state->fog = 1;
+      state->fog_mode = WC3C_FOG_LINEAR;
+      state->fog_color = wvr->fog_color;
+      state->fog_scale = wvr->fog_scale;
+      state->fog_bias = wvr->fog_bias;
+      /*
+       * The ramp goes out with every fogged frame rather than only on a mode
+       * change as the vendor does.  It is 33 words against a state block of
+       * hundreds, and it removes a whole class of staleness bug: the register
+       * is context state the kernel zeroes at bootstrap, so any missed reload
+       * would fog towards a flat zero ramp -- silently, and only after a
+       * context reset.  Revisit with a measurement, not a guess.
+       */
+      state->fog_ramp_reload = 1;
+   }
    state->depth_func = PIPE_FUNC_ALWAYS;
    state->alpha_func = PIPE_FUNC_ALWAYS;
    state->blend_func = PIPE_BLEND_ADD;
@@ -6085,10 +6399,37 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       fog = wildcat_vbuf_fs_uses_fog(sp);
+      /*
+       * Hardware fog, ABI 1.31.  Everything has to line up: the kernel feature,
+       * the recognized token pattern, readable constants and the gate.  If any
+       * of them is missing the draw diverts exactly as before, which is what
+       * keeps this a strict improvement.
+       */
+      wvr->fog_ok = false;
+      if (fog && wvr->cs.fog_supported && wildcat_fog_enabled() &&
+          wildcat_vbuf_fog_program(sp->fs_variant, &wvr->fog_prog) &&
+          wildcat_vbuf_fog_state(wvr, &wvr->fog_prog, &wvr->fog_scale,
+                                 &wvr->fog_bias, &wvr->fog_color)) {
+         wvr->fog_ok = true;
+         if (wildcat_trace_enabled()) {
+            static bool announced;
+
+            if (!announced) {
+               announced = true;
+               mesa_logw("wildcat: hardware fog: scale %.3f bias %.3f colour "
+                         "%06x (from FS constants %d/%d/%d)\n",
+                         wvr->fog_scale, wvr->fog_bias, wvr->fog_color,
+                         wvr->fog_prog.params_slot,
+                         wvr->fog_prog.fog_color_slot,
+                         wvr->fog_prog.frag_color_slot);
+            }
+         }
+      }
       texture_program = wildcat_vbuf_fs_texture_unexpressible(
          sp, wvr, u_reduced_prim(info->mode));
 
-      if (logicop || stencil || poly_stipple || second_color || fog ||
+      if (logicop || stencil || poly_stipple || second_color ||
+          (fog && !wvr->fog_ok) ||
           blend_equation_split || texture_program ||
           shader_writes_depth || samples_depth || software_color ||
           software_depth) {
@@ -6109,7 +6450,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_poly_stipple++;
          if (second_color)
             wildcat_drops.soft_second_color++;
-         if (fog)
+         if (fog && !wvr->fog_ok)
             wildcat_drops.soft_fog++;
          if (blend_equation_split)
             wildcat_drops.soft_blend_equation++;

@@ -193,6 +193,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->depth_readback_supported = cs->readback_supported &&
       info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
+   cs->fog_supported = features & DRM_WILDCAT_FEATURE_FOG;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
    /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
@@ -803,6 +804,12 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       textured.texture_units = wildcat_cs_units(cs);
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
+      /*
+       * The primitive that follows picks its execution routine and its packed
+       * vertex selector from the same "texture OR fog" mask bit this block just
+       * committed, so record it before the emitter runs.
+       */
+      cs->fog_active = fragment->fog != 0;
       cs->rgba_vertices = wc3c_fragment_needs_alpha(fragment);
       /*
        * ABI 1.27, TWO UNITS ONLY, and it has to be LAST: the per-face cull
@@ -975,7 +982,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    wc3c_emit_triangles_layout(&cs->stream, vertices, n_vertices,
                               wildcat_cs_texcoords(cs), cs->rgba_vertices,
                               wc3c_target_exec_function(&cs->cull,
-                                                        cs->texture.enabled,
+                                                        cs->texture.enabled ||
+                                                        cs->fog_active,
                                                         cs->texture.target));
    return cs->stream.failed ? -1 : 0;
 }
