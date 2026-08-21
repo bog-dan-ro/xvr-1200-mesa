@@ -957,6 +957,11 @@ wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
    ci = &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
    if (ci->ptr && ci->size == 4 * sizeof(float)) {
       memcpy(wvr->flat_color, ci->ptr, 4 * sizeof(float));
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: flat colour %.4f %.4f %.4f %.4f from the lone "
+                   "FS vec4 constant\n",
+                   wvr->flat_color[0], wvr->flat_color[1],
+                   wvr->flat_color[2], wvr->flat_color[3]);
       return;
    }
    wildcat_drops.flat_color_unknown++;
@@ -6627,9 +6632,11 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
    }
    free(line);
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: read back %ux%u at %u,%u (%s)\n",
+      mesa_logw("wildcat: read back %ux%u at %u,%u (%s), first pixel "
+                "%02x%02x%02x%02x\n",
                 box->width, box->height, box->x, box->y,
-                wvr->last_flip_y ? "same-row" : "y-mirrored");
+                wvr->last_flip_y ? "same-row" : "y-mirrored",
+                rows[off[0]], rows[off[1]], rows[off[2]], rows[off[3]]);
 }
 
 /* Fill one mapped softpipe depth resource from the native display target. */
@@ -7242,6 +7249,7 @@ wildcat_vbuf_install(struct pipe_context *context)
    wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
    wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
    context->set_framebuffer_state = wildcat_set_framebuffer_state;
+
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
