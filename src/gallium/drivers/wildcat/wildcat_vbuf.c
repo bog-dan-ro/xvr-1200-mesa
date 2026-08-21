@@ -556,6 +556,13 @@ static struct {
    unsigned soft_second_color;
    unsigned soft_fog;
    unsigned soft_blend_equation;
+   /*
+    * A two-sampler fragment program this driver cannot express.  Painting it
+    * untextured -- which is what happened before -- is silently WRONG, not
+    * merely unaccelerated: draw-pixel-with-texture read white where it asked
+    * for 0.2,0,0.
+    */
+   unsigned soft_texture_program;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_owned_color;
@@ -735,10 +742,12 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
        wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
+       wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
+                "texture-program=%u "
                 "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
                 "sw-owned-depth=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
@@ -746,6 +755,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_second_color,
                 wildcat_drops.soft_fog,
                 wildcat_drops.soft_blend_equation,
+                wildcat_drops.soft_texture_program,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_owned_color,
@@ -3642,6 +3652,63 @@ unsupported:
  * primitive, and there is no way to know any other two-sampler program's
  * environment.
  */
+/*
+ * Is this draw's fragment program a texture environment the native backend
+ * cannot express?
+ *
+ * wildcat_vbuf_sync_texture() lowers a lone sampler 0 or 1 onto hardware unit 0,
+ * and recognizes exactly the two-unit GL_MODULATE programs the state tracker
+ * emits.  Anything else used to call wildcat_cs_disable_texture() and draw the
+ * primitive UNTEXTURED, which is not a slow path but a WRONG one: the texture
+ * simply vanishes from the equation.
+ *
+ * `draw-pixel-with-texture` is that bug in one probe.  st/mesa compiles
+ * glDrawPixels-while-texturing into two samplers, the app's texture sampled at a
+ * CONSTANT coordinate (the current glTexCoord, in a constant buffer) modulating
+ * the pixel rectangle:
+ *
+ *   0: MOV TEMP[0], CONST[0][0].xyxw
+ *   1: TXP TEMP[0], TEMP[0], SAMP[0], 2D
+ *   2: TEX TEMP[1], IN[0].xyyy, SAMP[1], 2D
+ *   3: MUL OUT[0], TEMP[0], TEMP[1]
+ *
+ * That is not the recognized two-unit shape (one input, a constant buffer, five
+ * instructions), so the whole modulation was dropped and the test read white
+ * where it asked for 0.2,0,0.
+ *
+ * So divert instead, exactly as logicop does.  This IS the sticky-ownership
+ * hazard -- the surface becomes software-owned and every later draw against it
+ * follows -- which is why it is deliberately scoped to the case that was
+ * previously drawn wrong, and no wider: a lone sampler still takes the hardware
+ * path, and the recognized two-unit programs (which is what Quake III emits) are
+ * not diverted at all.  Correct pixels on the CPU beat wrong pixels on the
+ * hardware; the counter says when it happens.
+ *
+ * The recognizer's own preconditions are part of the question, so this asks it
+ * the same way sync_texture() does, with the same primitive.
+ */
+static bool
+wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
+                                      struct wildcat_vbuf_render *wvr,
+                                      enum mesa_prim prim)
+{
+   unsigned coord_input[2] = { 0, 0 };
+   bool base_format_rgb = false;
+   unsigned mask;
+
+   if (!sp->fs_variant)
+      return false;
+   mask = sp->fs_variant->info.samplers_declared;
+   if (!mask || mask == 1u || mask == 2u)
+      return false;		/* untextured, or one unit: expressible */
+   if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
+       wvr->cs.two_unit_supported &&
+       wildcat_vbuf_two_unit_modulate_shader(sp->fs_variant, coord_input,
+                                             &base_format_rgb))
+      return false;		/* the recognized two-unit GL_MODULATE */
+   return true;
+}
+
 static void
 wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                           enum mesa_prim prim)
@@ -6000,7 +6067,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                                      blend->rt[0].alpha_func;
       bool samples_depth;
       bool shader_writes_depth;
-      bool second_color, fog;
+      bool second_color, fog, texture_program;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
@@ -6018,9 +6085,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       fog = wildcat_vbuf_fs_uses_fog(sp);
+      texture_program = wildcat_vbuf_fs_texture_unexpressible(
+         sp, wvr, u_reduced_prim(info->mode));
 
       if (logicop || stencil || poly_stipple || second_color || fog ||
-          blend_equation_split ||
+          blend_equation_split || texture_program ||
           shader_writes_depth || samples_depth || software_color ||
           software_depth) {
          struct pipe_resource *color =
@@ -6030,6 +6099,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          /* Attribute the divert.  The first one matters most: the two
           * ownership reasons are consequences, so the reason that appears
           * before them is the one that moved this client to the CPU. */
+         if (texture_program)
+            wildcat_drops.soft_texture_program++;
          if (logicop)
             wildcat_drops.soft_logicop++;
          if (stencil)
@@ -6057,10 +6128,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                announced = true;
                mesa_logw("wildcat: first softpipe divert: logicop=%d "
                          "stencil=%d poly-stipple=%d second-color=%d "
+                         "texture-program=%d "
                          "shader-depth=%d depth-sampler=%d "
                          "sw-owned-color=%d sw-owned-depth=%d "
                          "(%u draws submitted natively before it)\n",
                          logicop, stencil, poly_stipple, second_color,
+                         texture_program,
                          shader_writes_depth, samples_depth, software_color,
                          software_depth, wildcat_drops.draws_submitted);
             }
