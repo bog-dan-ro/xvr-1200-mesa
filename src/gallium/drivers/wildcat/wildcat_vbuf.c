@@ -554,6 +554,8 @@ static struct {
    unsigned soft_stencil;
    unsigned soft_poly_stipple;
    unsigned soft_second_color;
+   unsigned soft_fog;
+   unsigned soft_blend_equation;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_owned_color;
@@ -732,14 +734,18 @@ static void wildcat_report_drops(void)
                 wildcat_drops.proj_texcoord_vertices);
    if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
        wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
+       wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
-                "poly-stipple=%u second-color=%u shader-depth=%u "
-                "depth-sampler=%u sw-owned-color=%u sw-owned-depth=%u\n",
+                "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
+                "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
+                "sw-owned-depth=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
                 wildcat_drops.soft_poly_stipple,
                 wildcat_drops.soft_second_color,
+                wildcat_drops.soft_fog,
+                wildcat_drops.soft_blend_equation,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_owned_color,
@@ -1595,7 +1601,8 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
 }
 
 static bool
-wildcat_vbuf_blend_factor(unsigned factor, bool alpha, uint32_t *selector)
+wildcat_vbuf_blend_factor(unsigned factor, bool alpha, bool allow_constant,
+                          uint32_t *selector)
 {
    switch (factor) {
    case PIPE_BLENDFACTOR_ZERO:
@@ -1633,9 +1640,21 @@ wildcat_vbuf_blend_factor(unsigned factor, bool alpha, uint32_t *selector)
       *selector = alpha ? WC3C_BLEND_ONE :
                           WC3C_BLEND_SRC_ALPHA_SATURATE;
       return true;
+   case PIPE_BLENDFACTOR_CONST_COLOR:
+      *selector = WC3C_BLEND_CONSTANT_COLOR;
+      return allow_constant;
+   case PIPE_BLENDFACTOR_INV_CONST_COLOR:
+      *selector = WC3C_BLEND_INV_CONSTANT_COLOR;
+      return allow_constant;
+   case PIPE_BLENDFACTOR_CONST_ALPHA:
+      *selector = WC3C_BLEND_CONSTANT_ALPHA;
+      return allow_constant;
+   case PIPE_BLENDFACTOR_INV_CONST_ALPHA:
+      *selector = WC3C_BLEND_INV_CONSTANT_ALPHA;
+      return allow_constant;
    default:
-      /* Constant colour/alpha need 0x63000800; SRC1 needs dual-source
-       * colour, neither of which this milestone exposes. */
+      /* SRC1 needs dual-source colour, which this milestone does not
+       * expose. */
       return false;
    }
 }
@@ -1667,6 +1686,38 @@ wildcat_vbuf_fs_uses_second_color(const struct softpipe_context *sp)
    for (unsigned i = 0; i < info->num_inputs; i++)
       if (info->input_semantic_name[i] == TGSI_SEMANTIC_COLOR &&
           info->input_semantic_index[i] == 1)
+         return true;
+   return false;
+}
+
+/*
+ * Does the fragment program read the FOG coordinate?
+ *
+ * GL fog is a per-fragment blend towards a fog colour, and st/mesa implements it
+ * by lowering the whole computation into the fragment shader against a
+ * VARYING_SLOT_FOGC input (st_nir_lower_fog.c).  This backend recognizes a fixed
+ * set of fragment programs and has no fog term in any of them, so a fogged draw
+ * is currently rasterized with the fog simply dropped -- which is not a subtle
+ * error: fog-modes wants a black-to-white ramp and gets uniform white, every
+ * probe, because the unfogged fragment colour is what lands.
+ *
+ * There is no fog register in this driver's proved fragment state, so diverting
+ * is the honest answer.  It is the same trade already made for logic ops,
+ * stencil, polygon stipple and the second colour: correct through softpipe
+ * rather than fast and wrong.  An application that enables GL_FOG therefore
+ * loses the hardware path for as long as it stays enabled, and the divert
+ * counter below is how that becomes visible instead of mysterious.
+ */
+static bool
+wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
+{
+   const struct tgsi_shader_info *info;
+
+   if (!sp->fs_variant)
+      return false;
+   info = &sp->fs_variant->info;
+   for (unsigned i = 0; i < info->num_inputs; i++)
+      if (info->input_semantic_name[i] == TGSI_SEMANTIC_FOG)
          return true;
    return false;
 }
@@ -2011,17 +2062,29 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
             return wildcat_vbuf_fragment_unsupported(wvr,
                "separate RGB/alpha blend equations are not exposed");
          state->blend_func = rt->rgb_func;
+         bool constant = wvr->cs.blend_constant_supported;
+
          if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
-             (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false,
+             (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false, constant,
                                         &state->src_rgb) ||
-              !wildcat_vbuf_blend_factor(rt->rgb_dst_factor, false,
+              !wildcat_vbuf_blend_factor(rt->rgb_dst_factor, false, constant,
                                         &state->dst_rgb) ||
-              !wildcat_vbuf_blend_factor(rt->alpha_src_factor, true,
+              !wildcat_vbuf_blend_factor(rt->alpha_src_factor, true, constant,
                                         &state->src_alpha) ||
-              !wildcat_vbuf_blend_factor(rt->alpha_dst_factor, true,
+              !wildcat_vbuf_blend_factor(rt->alpha_dst_factor, true, constant,
                                         &state->dst_alpha)))
             return wildcat_vbuf_fragment_unsupported(wvr,
-               "constant or dual-source blend factors are not exposed");
+               constant ? "dual-source blend factors are not exposed" :
+                          "constant blend factors need an ABI 1.30 kernel");
+         /*
+          * The blend colour register is emitted only when a selector reads
+          * it, and the emitter decides that from the selectors themselves, so
+          * this can be filled unconditionally.  softpipe keeps the value
+          * set_blend_color() last received, which is where GL's glBlendColor
+          * lands.
+          */
+         state->blend_color =
+            wc3c_pack_blend_color(wvr->softpipe->blend_color.color);
       }
    }
 
@@ -5910,9 +5973,29 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * better failure.
        */
       bool poly_stipple = sp->rasterizer && sp->rasterizer->poly_stipple_enable;
+      /*
+       * Separate RGB and alpha blend EQUATIONS.  One Cougar blend-control word
+       * carries both -- the RGB code in bits 31:28 and the alpha code in bits
+       * 23:20, which is why the vendor's five proved words are 0x00000000,
+       * 0x10100000, 0x20200000, 0x30301111 and 0x40401111: the code appears
+       * twice.  So a split pair is *probably* expressible by writing two
+       * different codes, but MIN and MAX additionally force all four factor
+       * nibbles to ONE, and what the hardware does when one half wants that
+       * and the other half wants real factors is NOT proved by anything in the
+       * vendor stream we have.  Writing a guess into a register is exactly what
+       * CLAUDE.md forbids.
+       *
+       * Until it is proved, divert.  Before this, wildcat_vbuf_fragment_state()
+       * refused the pair and the batch was DROPPED -- gl-1.0-blend-func lost
+       * 2414 quads that way, drawing nothing at all where GL asked for a blend
+       * it could have had in software.
+       */
+      bool blend_equation_split = blend && blend->rt[0].blend_enable &&
+                                  blend->rt[0].rgb_func !=
+                                     blend->rt[0].alpha_func;
       bool samples_depth;
       bool shader_writes_depth;
-      bool second_color;
+      bool second_color, fog;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
@@ -5929,8 +6012,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
+      fog = wildcat_vbuf_fs_uses_fog(sp);
 
-      if (logicop || stencil || poly_stipple || second_color ||
+      if (logicop || stencil || poly_stipple || second_color || fog ||
+          blend_equation_split ||
           shader_writes_depth || samples_depth || software_color ||
           software_depth) {
          struct pipe_resource *color =
@@ -5948,6 +6033,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_poly_stipple++;
          if (second_color)
             wildcat_drops.soft_second_color++;
+         if (fog)
+            wildcat_drops.soft_fog++;
+         if (blend_equation_split)
+            wildcat_drops.soft_blend_equation++;
          if (shader_writes_depth)
             wildcat_drops.soft_shader_depth++;
          if (samples_depth)
@@ -6620,18 +6709,37 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
 
    /*
     * A read that will NOT be filled from the hardware returns softpipe's own
-    * pixels, so a deferred clear must be materialised first.  When `fill` is
-    * true the hardware content overwrites the shadow anyway, so the deferral
-    * is simply dropped -- the same trade the depth readback makes.
+    * pixels, so a deferred clear must be materialised first.
     *
-    * This is where a deferral aimed at a buffer that is no longer bound gets
-    * run, which is the whole reason the deferral is per resource: a
+    * A read that WILL be filled may still need it: the fill only writes `box`,
+    * so dropping the deferral is safe only when the box covers the whole level.
+    * A PARTIAL fill that forgets the clear leaves every pixel outside the box
+    * holding whatever the shadow held before -- zeros, for a fresh resource.
+    * That stays invisible for as long as the resource remains hardware-owned,
+    * because later reads are filled too; it becomes visible the moment
+    * ownership flips to software, and then the untouched region reads BLACK.
+    * gl-1.0-scissor-copypixels is that shape exactly: softpipe's CPU blit into
+    * the framebuffer takes ownership, and every probe outside the 10x10 the
+    * blit source read had filled came back black.
+    *
+    * So materialise first and let the box overwrite it.  Correct either way,
+    * and it costs a full-resource CPU fill only for a partial read of a
+    * resource that still has a native clear pending.
+    *
+    * This is also where a deferral aimed at a buffer that is no longer bound
+    * gets run, which is the whole reason the deferral is per resource: a
     * double-buffered client clears the buffer it is about to leave, swaps, and
     * then reads it.
     */
    if ((usage & PIPE_MAP_READ) && !wvr->software_render &&
        wildcat_shadow_clear_find(wvr, resource)) {
-      if (fill)
+      bool covers_level =
+         box->x == 0 && box->y == 0 && box->z == 0 &&
+         box->width >= (int)u_minify(resource->width0, level) &&
+         box->height >= (int)u_minify(resource->height0, level) &&
+         box->depth >= (int)u_minify(resource->depth0, level);
+
+      if (fill && covers_level)
          wildcat_shadow_clear_forget(wvr, resource);
       else
          wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, resource);

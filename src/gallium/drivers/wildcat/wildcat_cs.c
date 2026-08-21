@@ -218,6 +218,16 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     */
    cs->two_unit_cull_supported = cs->two_unit_supported &&
       info->abi_major == 1 && info->abi_minor >= 27;
+   /*
+    * ABI 1.30 is the first kernel whose fragment validator parses the frame by
+    * its register words, so it is the first that can accept the 0x63000800
+    * blend-colour pair at all.  Anything older rejects the whole submission --
+    * base+blend+colour is 16 words, which it reads as the destination-alpha
+    * form -- so a constant blend factor has to stay off the hardware path
+    * there rather than take the draw down with it.
+    */
+   cs->blend_constant_supported = cs->blend_supported &&
+      info->abi_major == 1 && info->abi_minor >= 30;
    cs->bo_words = wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
