@@ -116,6 +116,14 @@ struct wildcat_cs {
    bool readback_supported;
    bool depth_readback_supported;
    bool scissor_supported;
+   /* ABI 1.31: hardware fog, untextured only. */
+   bool fog_supported;
+   /*
+    * Fog is armed in the live state.  The execution routine and the packed
+    * vertex selector both key off "texture OR fog", so the primitive
+    * emitter has to know, not just the fragment emitter.
+    */
+   bool fog_active;
    /* Largest TEX_UPLOAD texel payload the kernel will take, from
     * drm_wildcat_get_info.  Not a constant: it is the size of the kernel's
     * DMA bounce buffer and it has already changed once. */
