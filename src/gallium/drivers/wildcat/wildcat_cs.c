@@ -388,12 +388,52 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
    tex->border_color = border_color;
    tex->env_mode = env_mode;
    tex->base_format = base_format;
+   /* Single level unless wildcat_cs_bind_texture_levels says otherwise; see
+    * its comment for why the reset lives here. */
+   tex->levels = 0;
+   tex->min_lod = 0.0f;
+   tex->max_lod = 0.0f;
+   memset(tex->level_address, 0, sizeof(tex->level_address));
    /*
     * Gallium has no fixed-function texture environment: the GL state tracker
     * compiles glTexEnv into the fragment shader, so there is nothing to read
     * back here.  The caller recognizes the bounded MODULATE/REPLACE shader
     * forms and supplies the exact vendor environment/base-format pair.
     */
+}
+
+/*
+ * Give a unit's texture a mip chain.
+ *
+ * Separate from wildcat_cs_bind_texture rather than five more parameters on it:
+ * a mip chain is optional state that only the 2D path supplies, and every
+ * caller that does not supply one must keep emitting exactly the single-level
+ * words it emitted before.  Call this AFTER the bind -- the bind resets the
+ * chain, so a texture rebound without one is single-level again, which is what
+ * keeps a stale chain from surviving a switch to another texture.
+ *
+ * `levels` counts levels from the view's own first_level, which the caller has
+ * already made level 0.  `min_lod`/`max_lod` are therefore relative to that same
+ * level 0 and are NOT offset by a base level here -- the vendor adds
+ * `nBaseLevel` (__CGValidateTexture) because its configuration word carries the
+ * true level-0 extents, while ours carries the view's first level's.
+ */
+void
+wildcat_cs_bind_texture_levels(struct wildcat_cs *cs, uint32_t unit,
+                               uint32_t levels,
+                               const uint32_t *level_address,
+                               float min_lod, float max_lod)
+{
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+   uint32_t i;
+
+   if (levels > WC3C_TEX_MAX_LEVELS)
+      levels = WC3C_TEX_MAX_LEVELS;
+   tex->levels = levels;
+   tex->min_lod = min_lod;
+   tex->max_lod = max_lod;
+   for (i = 1; i < WC3C_TEX_MAX_LEVELS; i++)
+      tex->level_address[i] = i < levels ? level_address[i] : 0u;
 }
 
 void

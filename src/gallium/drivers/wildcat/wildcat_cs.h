@@ -313,6 +313,13 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit,
                              uint32_t wrap_r, uint32_t border_color,
                              uint32_t env_mode, uint32_t base_format);
 
+/* Optional mip chain for a unit already bound above; see the definition.  Must
+ * follow the bind, which resets the chain to a single level. */
+void wildcat_cs_bind_texture_levels(struct wildcat_cs *cs, uint32_t unit,
+                                    uint32_t levels,
+                                    const uint32_t *level_address,
+                                    float min_lod, float max_lod);
+
 /* Turn one unit off for subsequent draws (keeps every allocation).  Turning
  * unit 0 off turns unit 1 off with it: unit 1 alone is not a state this driver
  * builds, and the emitter refuses it. */
