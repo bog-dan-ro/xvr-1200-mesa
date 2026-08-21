@@ -5468,10 +5468,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * decomposition and provoking-vertex preservation; the vbuf backend then
     * makes each independent primitive's packed colour constant.
     */
-   if (rast->flatshade || rast->rasterizer_discard || rast->clip_halfz ||
+   if (rast->rasterizer_discard || rast->clip_halfz ||
        rast->clip_plane_enable || rast->fill_front != PIPE_POLYGON_MODE_FILL ||
        rast->fill_back != PIPE_POLYGON_MODE_FILL) {
-      wildcat_hwtl_fallback(wvr, "flat shade, polygon mode, user clip planes "
+      wildcat_hwtl_fallback(wvr, "polygon mode, user clip planes "
                             "or rasterizer discard");
       return false;
    }
@@ -5807,6 +5807,66 @@ probed:
              softpipe_resource_data(info->index.resource) : NULL);
       if (!idx) {
          wildcat_hwtl_fallback(wvr, "an unmapped index buffer");
+         return false;
+      }
+   }
+
+   /*
+    * Flat shading, and why it is allowed on this path at all.
+    *
+    * The vbuf path implements GL_FLAT by duplicating the provoking vertex's
+    * colour into every vertex of each primitive on the CPU, because Tomcat's
+    * flat clip-output function only rewrites attributes when the primitive is
+    * actually CLIPPED -- on the unclipped fast path the hardware interpolates
+    * whichever clip function is selected.  This path never touches vertex
+    * colours, which is the whole point of it, so it cannot do that duplication.
+    *
+    * But it does not have to.  Smooth interpolation across a triangle whose
+    * three vertices carry the SAME colour yields that colour, which is exactly
+    * what GL_FLAT would have produced -- so per-triangle uniformity is a
+    * sufficient condition, and checking it needs no reasoning about provoking
+    * vertices or about how a quad was split.  It also covers every mode this
+    * path accepts, strips and fans included, for free.
+    *
+    * This is worth a pass over the colour array because the alternative is the
+    * whole draw on the CPU: perf puts ~44% of this benchmark's cycles in
+    * tgsi_exec_machine_run interpreting the vertex shader one instruction at a
+    * time (fetch_src_file_channel alone is 14.4%), and immediate-mode GL sets
+    * one glColor per primitive constantly, so the check usually passes.
+    *
+    * Raw bytes are compared rather than decoded colours: it is cheaper, and the
+    * only way it can differ from a value comparison is by declaring two equal
+    * colours unequal, which costs a fallback and never correctness.
+    */
+   if (rast->flatshade && col_slot >= 0 && col.linear) {
+      const unsigned esize = wc_hwtl_format_size(col_attr.format);
+      bool uniform = esize != 0;
+      unsigned t;
+
+      for (t = 0; uniform && t < ntris; t++) {
+         unsigned seq[3], k;
+         const uint8_t *first;
+
+         wc_hwtl_triangle(info->mode, t, seq);
+         first = col_attr.base + (size_t)MIN2(
+            wc_hwtl_resolve(info, idx, draw_one->start,
+                            draw_one->index_bias, seq[0]),
+            max_index) * col_attr.stride;
+         for (k = 1; k < 3; k++) {
+            const uint8_t *other = col_attr.base + (size_t)MIN2(
+               wc_hwtl_resolve(info, idx, draw_one->start,
+                               draw_one->index_bias, seq[k]),
+               max_index) * col_attr.stride;
+
+            if (memcmp(first, other, esize) != 0) {
+               uniform = false;
+               break;
+            }
+         }
+      }
+      if (!uniform) {
+         wildcat_hwtl_fallback(wvr, "flat shading with a colour that varies "
+                               "inside a primitive");
          return false;
       }
    }
