@@ -553,6 +553,24 @@ draw_enable_line_stipple(struct draw_context *draw, bool enable)
 
 
 /**
+ * Tells the draw module whether or not to implement polygon stipple.
+ *
+ * The same shape as draw_enable_line_stipple above, and for the same reason: a
+ * driver whose hardware carries the pattern must keep the draw module's
+ * pstipple stage out of the pipeline, or the fragment shader is lowered to a
+ * texture sample the driver then has to cope with.  The stage itself stays
+ * INSTALLED -- its pipe_context hooks recover it through draw->pipeline.pstipple
+ * -- so only the pipeline gate moves.
+ */
+void
+draw_enable_poly_stipple(struct draw_context *draw, bool enable)
+{
+   draw_do_flush(draw, DRAW_FLUSH_STATE_CHANGE);
+   draw->pipeline.poly_stipple = enable;
+}
+
+
+/**
  * Tells draw module whether to convert points to quads for sprite mode.
  */
 void

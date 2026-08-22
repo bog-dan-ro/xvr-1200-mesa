@@ -102,7 +102,8 @@ draw_need_pipeline(const struct draw_context *draw,
          return true;
    } else if (reduced_prim == MESA_PRIM_TRIANGLES) {
       /* polygon stipple */
-      if (rasterizer->poly_stipple_enable && draw->pipeline.pstipple)
+      if (draw->pipeline.poly_stipple &&
+          rasterizer->poly_stipple_enable && draw->pipeline.pstipple)
          return true;
 
       /* unfilled polygons */
@@ -210,7 +211,7 @@ validate_pipeline(struct draw_stage *stage)
       precalc_flat = true;		/* only needed for lines really */
    }
 
-   if (rast->poly_stipple_enable
+   if (draw->pipeline.poly_stipple && rast->poly_stipple_enable
        && draw->pipeline.pstipple) {
       draw->pipeline.pstipple->next = next;
       next = draw->pipeline.pstipple;

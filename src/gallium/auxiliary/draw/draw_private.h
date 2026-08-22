@@ -164,6 +164,7 @@ struct draw_context
       bool wide_point_sprites; /**< convert points to tris for sprite mode */
       bool line_smooth;        /**< implement AA lines in the draw module? */
       bool line_stipple;       /**< do line stipple? */
+      bool poly_stipple;       /**< do polygon stipple in the draw module? */
       bool point_sprite;       /**< convert points to quads for sprites? */
 
       /* Temporary storage while the pipeline is being run:
