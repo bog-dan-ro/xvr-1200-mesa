@@ -548,26 +548,35 @@ wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
  * settled by the two vendor binaries, and tests/probe/glwcstipple confirmed it
  * on hardware: GL column c comes back at window column c for c = 0, 1, 5, 17, 31.
  *
- * ROWS.  The hardware's stipple row index counts from the BOTTOM of the
- * surface, not from the scanline: glwcstipple lit one GL row at a time and got
- * back window row 31 for GL row 0, 26 for row 5, 0 for row 31, i.e. exactly the
- * REVERSE of the array Gallium handed us.  Nothing in either vendor driver says
- * this -- both copy their rows out in order and leave the register's phase field
- * zero -- so it could only be measured.
+ * ROWS.  The hardware applies wire word `u` at the device rows whose scanline
+ * index d satisfies `(d mod 32) == (31 - u) mod 32` -- d being the rasterizer's
+ * own top-origin row within the surface.  Nothing in either vendor driver says
+ * this: both copy their rows out in order and leave the register's phase field
+ * zero, so it could only be measured, and it took TWO surfaces to pin because
+ * one of them was a multiple of 32 tall.
  *
- * The reversal is st/mesa's, not the hardware's: st_update_polygon_stipple
- * inverts GL's bottom-origin pattern into Gallium's top-origin one with
- * `dest[i] = src[(winHeight - 1 - i) & 31]`, for hardware that indexes by
- * scanline.  This one does not, so the inversion is undone with the same
- * arithmetic and the wire word ends up holding GL's own row w -- which is what
- * makes it independent of `height` whenever the two agree.  They always do here:
- * st sends the stipple with the drawable's height and this runs with the
- * framebuffer's, and both this driver's modes are a multiple of 32 tall, so even
- * a stale inversion across a resize cancels.
+ *   full-screen 1024x768, st FLIPS the viewport, so d = H-1-y:
+ *      tests/probe/glwcstipple, GL row r came back at window row r
+ *   an 80x80 FBO, st does NOT flip, so d = y:
+ *      tests/piglit/wc-polygon-stipple, GL row r came back at row (r+16) mod 32
+ *
+ * A height that is a multiple of 32 cannot tell "index counts from the bottom of
+ * the surface" apart from the rule above; 80 can, and did.  The +16 is 80 mod 32
+ * and the ABI-1.33 driver got it wrong until that FBO measured it.
+ *
+ * Solving both cases against what st_update_polygon_stipple hands us -- which is
+ * `dest[i] = src[(winHeight - 1 - i) & 31]` for a flipped drawable and a plain
+ * copy for an unflipped one -- gives the SAME answer, with no height term and no
+ * flip term:
+ *
+ *      wire[u] = reverse_bits(stipple[(31 - u) & 31])
+ *
+ * The flipped case's height cancels against st's own, because they are the same
+ * surface; the unflipped case never had one.
  */
 void
 wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
-                               const uint32_t mask[32], unsigned height)
+                               const uint32_t mask[32])
 {
    unsigned w;
 
@@ -576,7 +585,7 @@ wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
       return;
    for (w = 0; w < 32; w++)
       cs->poly_stipple.mask[w] =
-         wc3c_polygon_stipple_wire_word(mask[(height - 1u - w) & 31u]);
+         wc3c_polygon_stipple_wire_word(mask[(31u - w) & 31u]);
 }
 
 /*

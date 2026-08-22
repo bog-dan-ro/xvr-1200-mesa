@@ -4351,7 +4351,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * have diverted this draw. */
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast && rast->poly_stipple_enable,
-      wvr->poly_stipple, wvr->softpipe->framebuffer.height);
+      wvr->poly_stipple);
 
    /*
     * The draw module already transformed, clipped, culled and viewport-mapped
@@ -6254,7 +6254,7 @@ probed:
                                  rast->offset_scale, rast->offset_units);
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast->poly_stipple_enable,
-      wvr->poly_stipple, sp->framebuffer.height);
+      wvr->poly_stipple);
    wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
