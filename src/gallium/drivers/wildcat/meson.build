@@ -5,6 +5,7 @@ files_wildcat = files(
   'wildcat_3d_client.h',
   'wildcat_context.cpp',
   'wildcat_context.h',
+  'wildcat_cougar_regs.h',
   'wildcat_cs.c',
   'wildcat_cs.h',
   'wildcat_draw.cpp',
