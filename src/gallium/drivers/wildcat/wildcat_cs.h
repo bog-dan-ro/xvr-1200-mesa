@@ -112,6 +112,14 @@ struct wildcat_cs {
    bool hwtl_supported;
    bool transform_valid;
    float transform[16];
+   /*
+    * ABI 1.32: the modelview on its own, which eye-space fog needs alongside
+    * the combined transform.  Set only for a fogged draw whose vertex program
+    * the reader recognised -- the kernel enforces the pairing with fog, so
+    * these two must be armed and cleared together.
+    */
+   bool modelview_valid;
+   float modelview[16];
    struct wc3c_cull_state cull;
    bool readback_supported;
    bool depth_readback_supported;
@@ -357,6 +365,14 @@ void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
  * submitting clip-space positions wants.
  */
 void wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m);
+
+/*
+ * The modelview alone, for eye-space fog (ABI 1.32).  Same stream order as
+ * wildcat_cs_set_transform.  NULL means "this frame has no fog", and it must be
+ * NULL whenever fog is off: the kernel rejects a stream that carries one
+ * without the other.
+ */
+void wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m);
 
 /*
  * Backface culling for the next begin.  `front_ccw` is the winding in the

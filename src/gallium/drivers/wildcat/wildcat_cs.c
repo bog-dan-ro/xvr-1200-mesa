@@ -617,6 +617,17 @@ wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m)
 }
 
 void
+wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m)
+{
+   if (m) {
+      memcpy(cs->modelview, m, sizeof(cs->modelview));
+      cs->modelview_valid = true;
+   } else {
+      cs->modelview_valid = false;
+   }
+}
+
+void
 wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                     bool front_ccw)
 {
@@ -727,9 +738,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       cs->stream_tex_bits = 0;
    }
 
-   if (wc3c_append_state_block_hw_primitive_live(
+   if (wc3c_append_state_block_hw_primitive_live_mv(
           &cs->stream, width, height,
-          cs->transform_valid ? cs->transform : NULL, &cs->cull,
+          cs->transform_valid ? cs->transform : NULL,
+          cs->modelview_valid ? cs->modelview : NULL, &cs->cull,
           &cs->primitive_raster, cs->stream_tex_bits))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
