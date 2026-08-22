@@ -188,6 +188,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->primitive_raster.line_stipple_factor = 1u;
    cs->primitive_raster.line_stipple_pattern = 0xffffu;
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
+   cs->poly_stipple_supported = features & DRM_WILDCAT_FEATURE_POLY_STIPPLE;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->depth_readback_supported = cs->readback_supported &&
@@ -537,6 +538,48 @@ wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
 }
 
 /*
+ * The polygon stipple, ABI 1.33.
+ *
+ * TWO conversions, and each is measured rather than assumed.
+ *
+ * BITS.  `mask` is 32 rows MSB-first -- bit 31 is the leftmost pixel -- which is
+ * what both GL's unpacked bitmap and Gallium's pipe_poly_stipple are; the wire
+ * word wants bit 0 there, so each row is reversed.  This half was already
+ * settled by the two vendor binaries, and tests/probe/glwcstipple confirmed it
+ * on hardware: GL column c comes back at window column c for c = 0, 1, 5, 17, 31.
+ *
+ * ROWS.  The hardware's stipple row index counts from the BOTTOM of the
+ * surface, not from the scanline: glwcstipple lit one GL row at a time and got
+ * back window row 31 for GL row 0, 26 for row 5, 0 for row 31, i.e. exactly the
+ * REVERSE of the array Gallium handed us.  Nothing in either vendor driver says
+ * this -- both copy their rows out in order and leave the register's phase field
+ * zero -- so it could only be measured.
+ *
+ * The reversal is st/mesa's, not the hardware's: st_update_polygon_stipple
+ * inverts GL's bottom-origin pattern into Gallium's top-origin one with
+ * `dest[i] = src[(winHeight - 1 - i) & 31]`, for hardware that indexes by
+ * scanline.  This one does not, so the inversion is undone with the same
+ * arithmetic and the wire word ends up holding GL's own row w -- which is what
+ * makes it independent of `height` whenever the two agree.  They always do here:
+ * st sends the stipple with the drawable's height and this runs with the
+ * framebuffer's, and both this driver's modes are a multiple of 32 tall, so even
+ * a stale inversion across a resize cancels.
+ */
+void
+wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
+                               const uint32_t mask[32], unsigned height)
+{
+   unsigned w;
+
+   cs->poly_stipple.enabled = enabled && mask != NULL;
+   if (!cs->poly_stipple.enabled)
+      return;
+   for (w = 0; w < 32; w++)
+      cs->poly_stipple.mask[w] =
+         wc3c_polygon_stipple_wire_word(mask[(height - 1u - w) & 31u]);
+}
+
+/*
  * Texture allocations are deliberately NOT released here: the resident set is
  * owned by wildcat_vbuf.c, which frees it in its own teardown, and the kernel
  * releases everything a closing file still holds in any case (wildcat_postclose
@@ -804,6 +847,26 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          wc3c_polygon_offset_armed(&cs->poly_offset);
       if (cs->stream.failed)
          return -1;
+   }
+
+   /*
+    * ABI 1.33: the polygon stipple, AFTER the offset block because both write
+    * Cougar register 7 and this one composes the offset's armed bit into the
+    * word it writes.  Like the offset, register 7 persists across submissions,
+    * hence prev_enabled and the disable form.
+    */
+   if (cs->poly_stipple_supported) {
+      bool live = wc3c_polygon_stipple_live(&cs->poly_stipple) != 0;
+
+      if (live || cs->poly_stipple.prev_enabled) {
+         wc3c_emit_polygon_stipple_state_units(
+            &cs->stream, &cs->poly_stipple,
+            cs->polygon_offset_supported ? &cs->poly_offset : NULL,
+            wildcat_cs_units(cs));
+         cs->poly_stipple.prev_enabled = live;
+         if (cs->stream.failed)
+            return -1;
+      }
    }
 
    if (cs->blend_supported) {
