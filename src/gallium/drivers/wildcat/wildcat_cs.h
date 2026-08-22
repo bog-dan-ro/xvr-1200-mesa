@@ -367,14 +367,13 @@ void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
                                    float factor, float units);
 
 /*
- * Store the GL polygon stipple; emitted by the next begin.  `mask` is 32 rows
- * with bit 31 the leftmost pixel, indexed the way Gallium's pipe_poly_stipple
- * is -- row 0 is the TOP row of the window -- and `height` is the drawable
- * height that indexing was built with.  The hardware counts stipple rows from
- * the BOTTOM (measured; see the emitter), so both are needed.  NULL disables.
+ * Store the GL polygon stipple; emitted by the next begin.  `mask` is Gallium's
+ * pipe_poly_stipple: 32 rows with bit 31 the leftmost pixel, row 0 the TOP row.
+ * Both the row order and the bit order are reversed on the way in -- see the
+ * emitter, where each half is a measurement.  NULL disables.
  */
 void wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
-                                    const uint32_t mask[32], unsigned height);
+                                    const uint32_t mask[32]);
 
 /*
  * Combined transform for the next begin.  `m` is 16 floats in stream order --
