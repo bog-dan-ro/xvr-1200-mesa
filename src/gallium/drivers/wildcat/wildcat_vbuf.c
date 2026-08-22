@@ -487,6 +487,25 @@ struct wildcat_vbuf_render {
                              unsigned num_draws);
    void (*fallback_set_framebuffer_state)(struct pipe_context *pipe,
                                           const struct pipe_framebuffer_state *fb);
+   void (*fallback_set_polygon_stipple)(struct pipe_context *pipe,
+                                        const struct pipe_poly_stipple *stipple);
+
+   /*
+    * ABI 1.33: the live polygon stipple, in Gallium's own form -- 32 rows with
+    * bit 31 the leftmost pixel and row 0 the TOP row of the window, which is
+    * what st_update_polygon_stipple hands the driver after inverting GL's
+    * bottom-origin pattern.
+    *
+    * `poly_stipple_hw` says the draw module's own pstipple stage has been
+    * gated out of the pipeline (draw_enable_poly_stipple) because the hardware
+    * carries the pattern instead.  Leaving that stage in would lower the
+    * fragment shader to a texture sample, which this driver's recogniser
+    * rejects, so the draw would divert for `texture-program` and nothing would
+    * be gained.  The gate is put back around every software divert, because
+    * softpipe has no other source for the pattern.
+    */
+   uint32_t poly_stipple[32];
+   bool poly_stipple_hw;
 
    /*
     * Hardware-T&L probe scratch.  Kept with the context rather than on the
@@ -903,6 +922,31 @@ wildcat_fog_enabled(void)
 
    if (cached < 0)
       cached = debug_get_bool_option("WILDCAT_FOG", true);
+   return cached != 0;
+}
+
+/*
+ * Hardware polygon stipple, ABI 1.33.  WILDCAT_PSTIPPLE=0 forces the old
+ * software divert, which is the A/B knob and the reference arm.
+ *
+ * The mask format is not a guess: bit b of stipple word r is the pixel at
+ * x = b, and a set bit draws.  Both vendor drivers copy their stored mask into
+ * the 0x67 frame verbatim and they run on opposite-endian hosts, so the two of
+ * them together pin the wire word rather than a byte order -- RHEL3 reverses
+ * the bits of every byte on unpack and reads the word back little-endian,
+ * Solaris keeps the bitmap MSB-first and reverses the whole word on the way
+ * out, and both land on x = bit index.  What neither of them says is which
+ * hardware pixel row 0 lands on, because neither compensates for anything:
+ * they leave the register's phase field zero and send the rows in order.  That
+ * half is measured, by tests/probe/glwcstipple.
+ */
+static bool
+wildcat_pstipple_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_PSTIPPLE", true);
    return cached != 0;
 }
 
@@ -4300,6 +4344,15 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       rast ? rast->offset_scale : 0.0f,
       rast ? rast->offset_units : 0.0f);
 
+   /* ABI 1.33.  Armed straight from the GL state, the way
+    * __C3ValidateRasterizationRegisters arms it -- the register is the polygon
+    * raster mode, so it is inert for points and lines.  Only reachable with the
+    * draw module's own stipple stage unhooked; otherwise wildcat_draw_vbo would
+    * have diverted this draw. */
+   wildcat_cs_set_polygon_stipple(
+      &wvr->cs, wvr->poly_stipple_hw && rast && rast->poly_stipple_enable,
+      wvr->poly_stipple, wvr->softpipe->framebuffer.height);
+
    /*
     * The draw module already transformed, clipped, culled and viewport-mapped
     * these vertices, so the geometry engine must do none of it.  Both are
@@ -6199,6 +6252,9 @@ probed:
       return true;
    wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
                                  rast->offset_scale, rast->offset_units);
+   wildcat_cs_set_polygon_stipple(
+      &wvr->cs, wvr->poly_stipple_hw && rast->poly_stipple_enable,
+      wvr->poly_stipple, sp->framebuffer.height);
    wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
@@ -6687,21 +6743,26 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool logicop = blend && blend->logicop_enable;
       bool stencil = dsa && dsa->stencil[0].enabled;
       /*
-       * Polygon stipple has no hardware state in this driver: the sampler and
-       * raster words carry no stipple mask, and nothing in the vendor stream we
-       * have transcribed sets one.  Ignoring it does not merely lose a pattern,
-       * it draws fragments GL says are discarded -- gl-1.0-no-op-paths sets a
-       * stipple that rejects every fragment and expects the frame to stay
-       * black, and got a fully drawn white rectangle instead.
+       * Polygon stipple.  ABI 1.33 carries it in hardware -- opcode 0x67
+       * LoadPolygonStipple transports the 32-word mask and Cougar register 7
+       * arms the unit -- so this diverts only when the kernel is older than
+       * that, when WILDCAT_PSTIPPLE=0 asks for the reference arm, or when the
+       * draw module is still the one applying the pattern.
        *
-       * So divert, exactly as logicop already does.  This is the sticky-
-       * ownership trade made deliberately: an application that enables polygon
-       * stipple moves to the CPU and stays there.  Nothing in the measured
-       * workloads enables it -- Quake III, Quake II and both scene probes leave
-       * the counter at zero -- and drawing the wrong pixels quickly is not the
-       * better failure.
+       * The last case is the one that matters for correctness: the draw
+       * module's own stipple stage is gated out of the pipeline only while the
+       * hardware can carry the pattern, so if it is still in there the pattern
+       * would be lowered into the fragment shader and this draw must not claim
+       * to stipple.
+       *
+       * Ignoring the state is not merely a lost pattern, it draws fragments GL
+       * says are discarded -- gl-1.0-no-op-paths sets a stipple that rejects
+       * every fragment and expects the frame to stay black -- so the divert
+       * stays as the fallback rather than being dropped.
        */
-      bool poly_stipple = sp->rasterizer && sp->rasterizer->poly_stipple_enable;
+      bool poly_stipple_state = sp->rasterizer &&
+                                sp->rasterizer->poly_stipple_enable;
+      bool poly_stipple = poly_stipple_state && !wvr->poly_stipple_hw;
       /*
        * Separate RGB and alpha blend EQUATIONS.  One Cougar blend-control word
        * carries both -- the RGB code in bits 31:28 and the alpha code in bits
@@ -6930,8 +6991,17 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          wildcat_software_render_wvr = wvr;
          draw_set_rasterize_stage(sp->draw, wvr->fallback_stage);
          draw_set_render(sp->draw, sp->vbuf_backend);
+         /* Softpipe has no other source for the pattern: put the draw
+          * module's own stipple stage back for the duration.  The setter
+          * flushes a state change, so the pipeline really is rebuilt with the
+          * stage in it -- which is why this is a draw_enable_* call and not a
+          * poke at draw->pipeline. */
+         if (wvr->poly_stipple_hw)
+            draw_enable_poly_stipple(sp->draw, true);
          wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                                 num_draws);
+         if (wvr->poly_stipple_hw)
+            draw_enable_poly_stipple(sp->draw, false);
          draw_set_rasterize_stage(sp->draw, wvr->native_stage);
          draw_set_render(sp->draw, &wvr->base);
          wildcat_software_render_wvr = NULL;
@@ -7587,6 +7657,29 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
  * wildcat_texture_map() indistinguishable from a client mapping the buffer to
  * write it, so bracket the call and let the ownership rules ignore them.
  */
+/*
+ * ABI 1.33: keep a copy of the polygon stipple, then pass it on.
+ *
+ * The pass-through is not optional: it reaches the draw module's own pstipple
+ * stage, which is what softpipe uses on every divert, and it is also what keeps
+ * that stage's stipple texture current for the divert that has not happened
+ * yet.  The stored form is Gallium's -- 32 rows, bit 31 the leftmost pixel, row
+ * 0 the TOP row of the window (st_update_polygon_stipple already inverted GL's
+ * bottom-origin pattern for us) -- and wildcat_cs_set_polygon_stipple does the
+ * conversion to the wire word.
+ */
+static void
+wildcat_set_polygon_stipple(struct pipe_context *pipe,
+                            const struct pipe_poly_stipple *stipple)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr && stipple)
+      memcpy(wvr->poly_stipple, stipple->stipple, sizeof(wvr->poly_stipple));
+   if (wvr && wvr->fallback_set_polygon_stipple)
+      wvr->fallback_set_polygon_stipple(pipe, stipple);
+}
+
 static void (*wildcat_fallback_set_framebuffer_state)(
    struct pipe_context *pipe, const struct pipe_framebuffer_state *fb);
 
@@ -8063,6 +8156,20 @@ wildcat_vbuf_install(struct pipe_context *context)
    wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
    wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
    context->set_framebuffer_state = wildcat_set_framebuffer_state;
+   /*
+    * ABI 1.33: take the polygon stipple away from the draw module and carry it
+    * in Cougar register 7 instead.  The hook has to chain rather than replace,
+    * because softpipe installed the draw module's own pstipple stage first and
+    * that stage is what softpipe uses on every divert -- it is put back around
+    * those, so the pattern is never lost, only moved.
+    */
+   wvr->fallback_set_polygon_stipple = context->set_polygon_stipple;
+   context->set_polygon_stipple = wildcat_set_polygon_stipple;
+   if (wvr->cs.poly_stipple_supported && wildcat_pstipple_enabled() &&
+       softpipe->draw->pipeline.pstipple) {
+      wvr->poly_stipple_hw = true;
+      draw_enable_poly_stipple(softpipe->draw, false);
+   }
 
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",

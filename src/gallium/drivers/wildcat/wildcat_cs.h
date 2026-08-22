@@ -99,6 +99,14 @@ struct wildcat_cs {
    /* Polygon offset; prev_armed tracks the persistent Cougar register 7. */
    struct wc3c_polygon_offset_state poly_offset;
    bool polygon_offset_supported;
+   /*
+    * ABI 1.33: the 32x32 polygon stipple, in wire form.  It shares Cougar
+    * register 7 with the offset above, so its block is emitted AFTER that one
+    * and composes both fields; prev_enabled tracks the same persistent
+    * register.
+    */
+   struct wc3c_polygon_stipple_state poly_stipple;
+   bool poly_stipple_supported;
 
    /*
     * Hardware transform and cull (ABI 1.16).
@@ -357,6 +365,16 @@ uint32_t wildcat_cs_texcoords(const struct wildcat_cs *cs);
 /* Store the GL polygon-offset state; emitted by the next begin. */
 void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
                                    float factor, float units);
+
+/*
+ * Store the GL polygon stipple; emitted by the next begin.  `mask` is 32 rows
+ * with bit 31 the leftmost pixel, indexed the way Gallium's pipe_poly_stipple
+ * is -- row 0 is the TOP row of the window -- and `height` is the drawable
+ * height that indexing was built with.  The hardware counts stipple rows from
+ * the BOTTOM (measured; see the emitter), so both are needed.  NULL disables.
+ */
+void wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
+                                    const uint32_t mask[32], unsigned height);
 
 /*
  * Combined transform for the next begin.  `m` is 16 floats in stream order --
