@@ -520,6 +520,12 @@ struct wildcat_vbuf_render {
     * can never disagree about whether this program's fog is expressible.
     */
    bool fog_ok;
+   /*
+    * ABI 1.32: the modelview the fog gate recovered for this draw, in stream
+    * order.  Valid only while fog_ok; armed on the command stream just before
+    * the state block so the kernel sees it paired with fog.
+    */
+   float fog_modelview[16];
    struct wildcat_fog_program fog_prog;
    float fog_scale, fog_bias;
    uint32_t fog_color;
@@ -571,6 +577,9 @@ static struct {
    unsigned soft_poly_stipple;
    unsigned soft_second_color;
    unsigned soft_fog;
+   /* ABI 1.32: fog dropped because the draw left the geometry path after the
+    * gate had armed it.  See wildcat_vbuf_fragment_state; must stay zero. */
+   unsigned soft_fog_declined;
    unsigned soft_blend_equation;
    /*
     * A two-sampler fragment program this driver cannot express.  Painting it
@@ -637,7 +646,20 @@ static struct {
 
 static void wildcat_report_drops(void)
 {
-   if (!wildcat_drops.frames && !wildcat_drops.draws_submitted)
+   /*
+    * The divert counters are the Track A instrument, so a run that diverted
+    * EVERYTHING has to report -- that is precisely when the counters matter, and
+    * bailing on frames/draws alone hid them.  Found on 2026-08-22: fog-modes
+    * diverts every draw and printed nothing at all.
+    */
+   if (!wildcat_drops.frames && !wildcat_drops.draws_submitted &&
+       !wildcat_drops.hwtl_fallbacks && !wildcat_drops.soft_logicop &&
+       !wildcat_drops.soft_stencil && !wildcat_drops.soft_poly_stipple &&
+       !wildcat_drops.soft_second_color && !wildcat_drops.soft_fog &&
+       !wildcat_drops.soft_fog_declined && !wildcat_drops.soft_blend_equation &&
+       !wildcat_drops.soft_texture_program && !wildcat_drops.soft_shader_depth &&
+       !wildcat_drops.soft_samples_depth && !wildcat_drops.soft_owned_color &&
+       !wildcat_drops.soft_owned_depth)
       return;
    {
       int64_t wall = os_time_get_nano() - wildcat_drops.wall_ns_start;
@@ -760,12 +782,13 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
-       wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth)
+       wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth ||
+       wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
                 "texture-program=%u "
                 "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
-                "sw-owned-depth=%u\n",
+                "sw-owned-depth=%u; fog dropped on the draw module=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
                 wildcat_drops.soft_poly_stipple,
                 wildcat_drops.soft_second_color,
@@ -775,7 +798,8 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_owned_color,
-                wildcat_drops.soft_owned_depth);
+                wildcat_drops.soft_owned_depth,
+                wildcat_drops.soft_fog_declined);
 }
 
 static inline struct wildcat_vbuf_render *
@@ -844,34 +868,33 @@ wildcat_trace_enabled(void)
 }
 
 /*
- * WILDCAT_FOG=1 puts fogged draws on the hardware.  OFF BY DEFAULT, and the
- * reason is the coordinate, not the plumbing.
+ * Hardware fog.  ON by default since ABI 1.32; WILDCAT_FOG=0 forces the old
+ * software divert, which is the A/B knob and the reference arm.
  *
- * The whole chain works: the kernel accepts the fog registers, the geometry
- * engine runs the fogged draw, and matrix_square_rotating goes from 0.45 fps
- * (every draw on the CPU) to 11.15 fps.  What is NOT understood is how the
- * engine derives the fog coordinate from the transform we give it.  fog-modes
- * was measured at three coordinate scales:
+ * It was off for one release, and the reason is worth keeping because it names
+ * the shape of the bug.  The plumbing worked immediately -- the kernel accepted
+ * the fog registers and the engine ran the draw -- but the PIXELS were wrong,
+ * and three coordinate scales fitted against fog-modes got 1, 1 and 3 of its
+ * five probes, each halving moving a REFLECTION point instead of converging.  A
+ * fourth constant would have fitted that test and shipped a wrong mapping
+ * looking right, so it was not fitted.
  *
- *   65536*(z-start)/(end-start)   (the vendor's own formula)  1 of 5 probes
- *   65536*f                                                   1 of 5
- *   32768*f                                                   3 of 5
+ * The missing input was a matrix, not a constant.  __TC3ValidateModelView@
+ * 0013a628 emits the combined MVP and then, iff fog is enabled, a SECOND matrix
+ * -- the modelview alone -- because the engine derives the fog coordinate in EYE
+ * space.  Send it (ABI 1.32, wc3c_emit_modelview) and the vendor's own
+ * unmodified scale/bias becomes correct: the mapping that fitted WORST before is
+ * the right one, which is the prediction that made this a derivation rather than
+ * another fit.
  *
- * Each halving moved a REFLECTION point rather than converging: the read-back
- * fog rises correctly and then folds back down, and the fold moved with the
- * scale.  A fourth halving would fit this test's five probes and still not be a
- * derivation, so it is not being made -- fitting a constant to five points is
- * how a wrong mapping gets shipped looking right.
- *
- * The likely cause is structural.  The vendor hands its geometry engine a
- * separate modelview and projection, so the engine has the eye-space distance
- * GL fog is defined against; this driver's HW T&L path sends ONE combined MVP,
- * so whatever z the engine derives is a transformed z -- different sign
- * convention, different range, and under a perspective projection not even
- * affine in the eye distance, which no (scale, bias) pair can repair.
- *
- * So this stays off until the geometry side is read properly.  Turning it on
- * costs fog-modes, which passes today on softpipe.
+ * Measured by tests/probe/glwcfog.  piglit's fog-modes DOES reach this path and
+ * is a real guard -- it caught fog being dropped on the draw module -- but it
+ * cannot see the bug this ABI fixed: it is orthographic AND sets its fog range
+ * equal to its depth range, so clip z, NDC z and eye distance are all affine in
+ * each other there and every wrong coordinate looks right.  That is exactly how
+ * three fitted scales each got some of its probes.  glwcfog is perspective with
+ * a fog range different from its depth range: eight probes, hardware within one
+ * 8-bit level of the software reference across the whole curve.
  */
 static bool
 wildcat_fog_enabled(void)
@@ -879,7 +902,7 @@ wildcat_fog_enabled(void)
    static int cached = -1;
 
    if (cached < 0)
-      cached = debug_get_bool_option("WILDCAT_FOG", false);
+      cached = debug_get_bool_option("WILDCAT_FOG", true);
    return cached != 0;
 }
 
@@ -2005,32 +2028,41 @@ wildcat_vbuf_fog_state(struct wildcat_vbuf_render *wvr,
    c = (const float *)ci->ptr;
 
    /*
-    * The coordinate is 65536 x the shader's own fog factor, so the shader's
-    * (scale, bias) pass through multiplied by 65536 and nothing is negated.
+    * The vendor's own arithmetic, restored (ABI 1.32).
     *
-    * This was MEASURED, and it is not the arithmetic the vendor's fragment
-    * validator implies -- that one computes scale = 65536/(end-start) and
-    * bias = -start*scale, which is 65536*(1-f), the opposite direction.  Two
-    * fog-modes runs pinned it down:
+    * __CGFogTableLinear@0022e2a0 computes scale = 65536/(end-start) and
+    * bias = -start*scale, i.e. it maps the eye-space distance onto [0, 65536]
+    * INCREASING with distance -- the ramp level is the weight on the fog
+    * colour.  st/mesa's lowering carries the complement: its MAD_SAT computes
+    * the GL fog factor f = (end - z)/(end - start), so
     *
-    *   scale=65536, bias=0  (the vendor's form)   ->  read back 1-|2z-1|
-    *   coordinate = 65536*z (monotone)            ->  read back 1-z
+    *    c.x = -1/(end-start)        c.y = end/(end-start)
     *
-    * The first says the coordinate the geometry engine derives spans [-1,1] and
-    * the ramp MIRRORS on the negative half; the second says the ramp level is
-    * the weight on the FOG colour, not on the fragment colour.  Both follow if
-    * the engine's z is the TRANSFORMED z rather than the eye-space distance --
-    * which is what this driver hands it, because the HW T&L path sends one
-    * combined MVP and the engine has no separate modelview to recover eye space
-    * from.  Sign included: clip z grows with distance where eye z shrinks.
+    * and the vendor's pair falls straight out of it:
     *
-    * Consequence, and the reason fog stays off by default: this is exact only
-    * while the transformed z is AFFINE in the eye-space distance the shader's
-    * constants are expressed in -- true for an orthographic projection, false
-    * for a perspective one, where no (scale, bias) pair can express 1/z.
+    *    scale = 65536/(end-start) = -65536 * c.x
+    *    bias  = -start * scale    =  65536 * (1 - c.y)
+    *
+    * (start = end - (end-start) = (1 - c.y)/c.x.)
+    *
+    * Three fitted scales were tried against this before the modelview was
+    * emitted -- 65536, 65536*f and 32768*f, reaching 1, 1 and 3 of fog-modes'
+    * five probes -- and each halving moved a REFLECTION point instead of
+    * converging, because the engine was deriving the coordinate from a
+    * transformed z rather than eye space.  A fourth constant was deliberately
+    * not fitted; the missing input was the matrix, and this is the form that
+    * goes with it.  See findings/phase7_dri/handoff_fog_2026-08-22.md.
+    *
+    * A GL_LINEAR range always has end > start, so c.x is strictly negative; a
+    * zero or positive c.x is not a fog range this recogniser understands and
+    * the draw diverts rather than dividing by it.
     */
-   *scale = 32768.0f * c[prog->params_slot * 4 + 0];
-   *bias = 32768.0f * c[prog->params_slot * 4 + 1];
+   if (!(c[prog->params_slot * 4 + 0] < 0.0f) ||
+       !isfinite(c[prog->params_slot * 4 + 0]) ||
+       !isfinite(c[prog->params_slot * 4 + 1]))
+      return false;
+   *scale = -65536.0f * c[prog->params_slot * 4 + 0];
+   *bias = 65536.0f * (1.0f - c[prog->params_slot * 4 + 1]);
    *color = wc3c_pack_fog_color(&c[prog->fog_color_slot * 4]);
    return true;
 }
@@ -2241,7 +2273,24 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
 
    wvr->bitmap_alpha_carrier = wvr->bitmap_mask && !have_alpha;
    memset(state, 0, sizeof(*state));
-   if (wvr->fog_ok) {
+   /*
+    * ABI 1.32: fog only where the modelview went with it.  The kernel requires
+    * the pair, and the reason it does is that fog without the matrix is not a
+    * lesser fog but a wrong one.  This is the one place that can still see the
+    * pair come apart: the geometry path declined the draw after the gate had
+    * already armed fog, and the draw module -- which has no eye space -- is
+    * about to emit the frame instead.
+    *
+    * Such a draw comes out UNFOGGED rather than rejected or wrongly fogged, and
+    * it is counted: soft_fog_declined must stay at zero, and if a real workload
+    * ever moves it, the fix is to divert those draws to softpipe rather than to
+    * the draw module.  It stays at zero for every measured workload here,
+    * because a program the fog gate recognised has an affine position and an
+    * affine colour by construction -- which is what the late declines test.
+    */
+   if (wvr->fog_ok && !wvr->cs.modelview_valid) {
+      wildcat_drops.soft_fog_declined++;
+   } else if (wvr->fog_ok) {
       state->fog = 1;
       state->fog_mode = WC3C_FOG_LINEAR;
       state->fog_color = wvr->fog_color;
@@ -4258,6 +4307,14 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * so restore them here rather than assume.
     */
    wildcat_cs_set_transform(&wvr->cs, NULL);
+   /*
+    * And no modelview either (ABI 1.32).  There is no eye space on this path at
+    * all: the draw module has already transformed these vertices, so a
+    * modelview here would have the engine derive the fog coordinate from a
+    * clip-space position.  wildcat_vbuf_fragment_state drops fog when this is
+    * clear, which is what keeps the stream's fog/modelview pairing valid.
+    */
+   wildcat_cs_set_modelview(&wvr->cs, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
@@ -4689,6 +4746,16 @@ struct wc_hwtl_prog {
    int mvp_out;			/* output the MAD chain writes, or -1 */
    unsigned mvp_in;		/* the input it transforms */
    const float *mvp;		/* CONST[base..base+3]: four columns */
+   /*
+    * Fixed-function fog.  The engine derives the fog coordinate in EYE space,
+    * so it needs the modelview on its own rather than folded into the MVP
+    * (proved from __TC3ValidateModelView@0013a628; see
+    * findings/phase7_dri/handoff_fog_2026-08-22.md).  st/mesa puts the
+    * modelview in this same constant buffer and the fog chain names it, so it
+    * is read here rather than probed.  Both are -1/NULL with no fog chain.
+    */
+   int fog_out;			/* output the fog chain writes, or -1 */
+   const float *modelview;	/* CONST[mv_base..mv_base+3]: four columns */
    int copy_in[WC_HWTL_MAX_OUT];	/* output <- this input, or -1 */
 };
 
@@ -4757,6 +4824,145 @@ wc_hwtl_dst_is_plain(const struct tgsi_full_dst_register *d, unsigned file)
           d->Register.WriteMask == TGSI_WRITEMASK_XYZW;
 }
 
+/*
+ * The fog chain writes and reads only .x, so its operands carry swizzles and
+ * write masks the whole-register predicates above reject (`CONST[0][b].zyzz`,
+ * `IN[0].yxxx`).  Only the x slot can affect a .x write, so these check that
+ * slot and deliberately ignore the other three.
+ */
+static bool
+wc_hwtl_dst_is_x(const struct tgsi_full_dst_register *d, unsigned file)
+{
+   return d->Register.File == file && !d->Register.Indirect &&
+          !d->Register.Dimension && d->Register.Index >= 0 &&
+          d->Register.WriteMask == TGSI_WRITEMASK_X;
+}
+
+/* `index` < 0 means "read it off here rather than check it". */
+static bool
+wc_hwtl_src_x_is(const struct tgsi_full_src_register *s, unsigned file,
+                 int index, unsigned component)
+{
+   return s->Register.File == file &&
+          !s->Register.Indirect && !s->Register.Absolute &&
+          !s->Register.Negate && s->Register.Index >= 0 &&
+          (index < 0 || s->Register.Index == index) &&
+          (!s->Register.Dimension ||
+           (!s->Dimension.Indirect && s->Dimension.Index == 0)) &&
+          s->Register.SwizzleX == component;
+}
+
+/*
+ * Four vec4s of host floats at CONST[base], from the very pointer the
+ * interpreter would be handed.  The bound must be checked: a shader may name a
+ * constant the application never uploaded, and reading past the buffer is not
+ * something a wrong answer would make obvious.
+ *
+ * The alignment test is not decoration either -- sparc64 traps on an unaligned
+ * float load.  Mesa's constant uploader gives far more than four bytes, so this
+ * only ever costs the test.
+ *
+ * The interpreter path rejects a shader that produced a NaN or an infinity
+ * (wc_hwtl_run_probe), and reading a matrix must not lose that: once a program
+ * is trusted, a LATER draw could upload a degenerate matrix and nothing else
+ * would look at it.  Sixteen tests on a cache miss; the probe they replace was
+ * 100 us.
+ */
+static const float *
+wc_hwtl_matrix_at(const struct draw_buffer_info *cb, unsigned base)
+{
+   const float *m;
+
+   if (!cb->ptr || cb->size < (base + 4u) * 16u ||
+       ((uintptr_t)cb->ptr & 3u) != 0)
+      return NULL;
+   m = (const float *)cb->ptr + base * 4u;
+   for (unsigned i = 0; i < 16u; i++)
+      if (!isfinite(m[i]))
+         return NULL;
+   return m;
+}
+
+/* Instructions in the fog chain, below. */
+#define WC_HWTL_FOG_CHAIN 5u
+
+/*
+ * One instruction of the chain st/mesa emits for fixed-function fog:
+ *
+ *   MUL TEMP[t].x, IN[m].xxxx, CONST[0][b].z***
+ *   MAD TEMP[t].x, IN[m].yxxx, CONST[0][b+1].z***, TEMP[t].x***
+ *   MAD TEMP[t].x, IN[m].zxxx, CONST[0][b+2].z***, TEMP[t].x***
+ *   MAD TEMP[t].x, IN[m].wxxx, CONST[0][b+3].z***, TEMP[t].x***
+ *   MOV OUT[f].x, |TEMP[t].xxxx|
+ *
+ * i.e. `fog = |row 2 of CONST[0][b..b+3] . vertex|` = |eye z|, which is the GL
+ * fog coordinate.  That is what NAMES the modelview: the four columns at
+ * CONST[0][b], of which the chain reads only the z component because only row 2
+ * produces eye z.  The engine needs the whole matrix, and the whole matrix is
+ * what sits in the buffer.
+ *
+ * Read off a real fogged program with WILDCAT_DUMP_VS=1; the transform chain in
+ * the same program is at CONST[0][b+4..b+7] and is byte-identical to the MVP an
+ * unfogged program carries at CONST[0][0..3], which is the cross-check that
+ * b..b+3 is a second, different matrix rather than the same one re-read.
+ *
+ * Note the operand order is the mirror of the transform chain's -- input first,
+ * constant second -- so this cannot be folded into that code.
+ */
+static bool
+wc_hwtl_fog_step(const struct tgsi_full_instruction *inst, unsigned k,
+                 unsigned mvp_in, unsigned num_outputs, int *temp,
+                 unsigned *mv_base, int *fog_out)
+{
+   const struct tgsi_instruction *op = &inst->Instruction;
+
+   if (k == WC_HWTL_FOG_CHAIN - 1u) {
+      /*
+       * The absolute value IS the |eye z| of the GL fog coordinate, so it is
+       * required here, not merely tolerated: a chain without it computes a
+       * signed depth and would fog the wrong side of the eye plane.
+       */
+      if (op->Opcode != TGSI_OPCODE_MOV || op->NumDstRegs != 1 ||
+          op->NumSrcRegs != 1 ||
+          !wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_OUTPUT) ||
+          inst->Dst[0].Register.Index >= (int)num_outputs ||
+          inst->Src[0].Register.File != TGSI_FILE_TEMPORARY ||
+          inst->Src[0].Register.Index != *temp ||
+          !inst->Src[0].Register.Absolute ||
+          inst->Src[0].Register.Negate ||
+          inst->Src[0].Register.Indirect ||
+          inst->Src[0].Register.Dimension ||
+          inst->Src[0].Register.SwizzleX != TGSI_SWIZZLE_X)
+         return false;
+      *fog_out = inst->Dst[0].Register.Index;
+      return true;
+   }
+
+   if (!wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_TEMPORARY) ||
+       !wc_hwtl_src_x_is(&inst->Src[0], TGSI_FILE_INPUT, (int)mvp_in, k) ||
+       !wc_hwtl_src_x_is(&inst->Src[1], TGSI_FILE_CONSTANT, -1,
+                         TGSI_SWIZZLE_Z))
+      return false;
+
+   if (k == 0) {
+      /* MUL: the temporary and the constant base are read off here, and every
+       * later instruction is checked against them. */
+      if (op->Opcode != TGSI_OPCODE_MUL || op->NumDstRegs != 1 ||
+          op->NumSrcRegs != 2)
+         return false;
+      *temp = inst->Dst[0].Register.Index;
+      *mv_base = (unsigned)inst->Src[1].Register.Index;
+      return true;
+   }
+
+   return op->Opcode == TGSI_OPCODE_MAD && op->NumDstRegs == 1 &&
+          op->NumSrcRegs == 3 &&
+          inst->Dst[0].Register.Index == *temp &&
+          inst->Src[1].Register.Index == (int)(*mv_base + k) &&
+          wc_hwtl_src_x_is(&inst->Src[2], TGSI_FILE_TEMPORARY, *temp,
+                           TGSI_SWIZZLE_X);
+}
+
 static bool
 wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
 {
@@ -4766,7 +4972,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
    unsigned instruction = 0, mvp_len = 0, mvp_base = 0;
-   int temp = -1;
+   unsigned fog_start = 0, fog_len = 0, mv_base = 0;
+   int temp = -1, fog_temp = -1;
    bool match = true, ended = false;
 
    if (!dvs || !dvs->state.tokens)
@@ -4794,6 +5001,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    prog->mvp_out = -1;
    prog->mvp_in = 0;
    prog->mvp = NULL;
+   prog->fog_out = -1;
+   prog->modelview = NULL;
    prog->nin = info->num_inputs;
    for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = -1;
@@ -4817,6 +5026,18 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
        * the only construct that writes the temporary. */
       if (instruction == 0)
          mvp_len = op->Opcode == TGSI_OPCODE_MUL ? 4u : 0u;
+      /*
+       * The fog chain starts at the first MUL after the transform chain: a MUL
+       * out here can be nothing else, because the two chains are the only
+       * constructs in an accepted program that write a temporary.  Claiming the
+       * window is not the same as believing it -- if the five instructions do
+       * not check out the whole program is refused, not partly trusted.
+       */
+      if (!fog_len && mvp_len && instruction >= mvp_len &&
+          op->Opcode == TGSI_OPCODE_MUL) {
+         fog_start = instruction;
+         fog_len = WC_HWTL_FOG_CHAIN;
+      }
 
       if (instruction < mvp_len) {
          const unsigned k = instruction;	/* also the source component */
@@ -4861,6 +5082,12 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
                   prog->mvp_out = inst->Dst[0].Register.Index;
             }
          }
+      } else if (fog_len && instruction - fog_start < fog_len) {
+         match = wc_hwtl_fog_step(inst, instruction - fog_start, prog->mvp_in,
+                                  info->num_outputs, &fog_temp, &mv_base,
+                                  &prog->fog_out);
+         if (!match)
+            break;
       } else if (op->Opcode == TGSI_OPCODE_MOV) {
          /* MOV OUT[o], IN[m] -- a varying passed straight through. */
          match = op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
@@ -4873,7 +5100,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
          /* An output written twice would make the LAST write the answer.
           * Refuse rather than reason about the order. */
          match = prog->copy_in[inst->Dst[0].Register.Index] < 0 &&
-                 inst->Dst[0].Register.Index != prog->mvp_out;
+                 inst->Dst[0].Register.Index != prog->mvp_out &&
+                 inst->Dst[0].Register.Index != prog->fog_out;
          prog->copy_in[inst->Dst[0].Register.Index] =
             inst->Src[0].Register.Index;
       } else if (op->Opcode == TGSI_OPCODE_END) {
@@ -4891,33 +5119,19 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
     * unwritten; nothing above can reach END mid-chain, but say so. */
    if (mvp_len && prog->mvp_out < 0)
       return false;
+   /* A chain that started and did not reach its MOV leaves no output. */
+   if (fog_len && prog->fog_out < 0)
+      return false;
 
    if (mvp_len) {
-      /*
-       * Four vec4s of host floats at CONST[mvp_base], from the very pointer
-       * the interpreter would be handed.  The bound must be checked: a shader
-       * may name a constant the application never uploaded, and reading past
-       * the buffer is not something a wrong answer would make obvious.
-       *
-       * The alignment test is not decoration either -- sparc64 traps on an
-       * unaligned float load.  Mesa's constant uploader gives far more than
-       * four bytes, so this only ever costs the test.
-       */
-      unsigned span = (mvp_base + 4u) * 16u;
-
-      if (!cb->ptr || cb->size < span || ((uintptr_t)cb->ptr & 3u) != 0)
+      prog->mvp = wc_hwtl_matrix_at(cb, mvp_base);
+      if (!prog->mvp)
          return false;
-      prog->mvp = (const float *)cb->ptr + mvp_base * 4u;
-      /*
-       * The interpreter path rejects a shader that produced a NaN or an
-       * infinity (wc_hwtl_run_probe), and reading the matrix must not lose
-       * that: once a program is trusted, a LATER draw could upload a
-       * degenerate matrix and nothing else would look at it.  Sixteen tests on
-       * a cache miss; the probe they replace was 100 us.
-       */
-      for (unsigned i = 0; i < 16u; i++)
-         if (!isfinite(prog->mvp[i]))
-            return false;
+   }
+   if (fog_len) {
+      prog->modelview = wc_hwtl_matrix_at(cb, mv_base);
+      if (!prog->modelview)
+         return false;
    }
    return true;
 }
@@ -5430,9 +5644,17 @@ wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
    if (n_seen < WC_HWTL_REASONS)
       seen[n_seen++] = reason;
    wvr->warned_hwtl = true;
-   mesa_logw("wildcat: hardware T&L declined for this draw (%s); it goes "
-             "through the draw module instead (further draws with THIS reason "
-             "are counted, not logged)\n", reason);
+   /*
+    * "the draw module" is the usual destination, but NOT for a fogged draw: fog
+    * cannot survive that path (no eye space), so wildcat_draw_vbo turns a
+    * decline into a softpipe divert instead.  Say which one happened rather than
+    * assert the common case.
+    */
+   mesa_logw("wildcat: hardware T&L declined for this draw (%s); it goes to %s "
+             "instead (further draws with THIS reason are counted, not "
+             "logged)\n", reason,
+             wvr->fog_ok ? "softpipe, because fog cannot survive the draw "
+                           "module" : "the draw module");
 }
 
 /*
@@ -5966,6 +6188,11 @@ probed:
    cull_front = rast->cull_face == PIPE_FACE_FRONT;
    front_ccw = flip_y ? rast->front_ccw : !rast->front_ccw;
 
+   /*
+    * Before the fragment state, which reads modelview_valid to decide whether
+    * it may arm fog (ABI 1.32).
+    */
+   wildcat_cs_set_modelview(&wvr->cs, wvr->fog_ok ? wvr->fog_modelview : NULL);
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return true;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
@@ -6401,6 +6628,42 @@ wildcat_vbuf_sync_native_depth(struct pipe_context *pipe,
       pipe->texture_unmap(pipe, transfer);
 }
 
+/*
+ * Recover the MODELVIEW for a fogged draw (ABI 1.32).
+ *
+ * The engine derives the fog coordinate in eye space, so it needs the modelview
+ * on its own.  st/mesa does not hand it over as pipe state -- there is no
+ * fixed-function transform in Gallium -- but it does compile it into the vertex
+ * program, and the fog chain there names it: see wc_hwtl_fog_step.  So the same
+ * reader that already lifts the MVP out of the tokens lifts this too.
+ *
+ * `prog->modelview` is four COLUMNS (CONST[b+j] multiplies input component j);
+ * the stream wants row-major for a column vector, which is the transpose, the
+ * same way wc_hwtl_prog_slot builds the position map.
+ *
+ * This runs the recogniser a second time for a fogged draw, which is a token
+ * walk on a path that is already emitting a 33-word ramp per frame.  It is done
+ * HERE rather than inside the geometry path because the answer decides whether
+ * the draw may use the hardware at all, and that decision has to be made before
+ * anything is emitted.
+ */
+static bool
+wildcat_vbuf_fog_modelview(struct wildcat_vbuf_render *wvr,
+                           struct softpipe_context *sp)
+{
+   struct wc_hwtl_prog prog;
+   unsigned i, j;
+
+   if (!wildcat_hwtl_enabled() || !wvr->cs.hwtl_supported)
+      return false;
+   if (!wc_hwtl_recognise(sp->draw, &prog) || !prog.modelview)
+      return false;
+   for (i = 0; i < 4; i++)
+      for (j = 0; j < 4; j++)
+         wvr->fog_modelview[i * 4 + j] = prog.modelview[j * 4 + i];
+   return true;
+}
+
 static void
 wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -6461,7 +6724,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                                      blend->rt[0].alpha_func;
       bool samples_depth;
       bool shader_writes_depth;
-      bool second_color, fog, texture_program;
+      bool second_color, fog, texture_program, other_divert;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
@@ -6480,16 +6743,22 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
-       * Hardware fog, ABI 1.31.  Everything has to line up: the kernel feature,
-       * the recognized token pattern, readable constants and the gate.  If any
-       * of them is missing the draw diverts exactly as before, which is what
-       * keeps this a strict improvement.
+       * Hardware fog, ABI 1.31/1.32.  Everything has to line up: the kernel
+       * feature, the recognized fragment token pattern, readable constants, the
+       * gate, and -- since 1.32 -- a modelview recovered from the VERTEX
+       * program.  If any of them is missing the draw diverts exactly as before,
+       * which is what keeps this a strict improvement.
+       *
+       * The vertex reader is usable here because softpipe_update_derived has
+       * already run just above (for writes_z), so draw->vs and the mapped
+       * vertex constants are this draw's.
        */
       wvr->fog_ok = false;
       if (fog && wvr->cs.fog_supported && wildcat_fog_enabled() &&
           wildcat_vbuf_fog_program(sp->fs_variant, &wvr->fog_prog) &&
           wildcat_vbuf_fog_state(wvr, &wvr->fog_prog, &wvr->fog_scale,
-                                 &wvr->fog_bias, &wvr->fog_color)) {
+                                 &wvr->fog_bias, &wvr->fog_color) &&
+          wildcat_vbuf_fog_modelview(wvr, sp)) {
          wvr->fog_ok = true;
          if (wildcat_trace_enabled()) {
             static bool announced;
@@ -6507,12 +6776,55 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       }
       texture_program = wildcat_vbuf_fs_texture_unexpressible(
          sp, wvr, u_reduced_prim(info->mode));
+      /*
+       * Every divert reason EXCEPT fog.  Fog is decided below, because it is
+       * the one reason that depends on whether the geometry path takes the
+       * draw.
+       */
+      other_divert = logicop || stencil || poly_stipple || second_color ||
+                     blend_equation_split || texture_program ||
+                     shader_writes_depth || samples_depth || software_color ||
+                     software_depth;
 
-      if (logicop || stencil || poly_stipple || second_color ||
-          (fog && !wvr->fog_ok) ||
-          blend_equation_split || texture_program ||
-          shader_writes_depth || samples_depth || software_color ||
-          software_depth) {
+      /*
+       * The geometry path is attempted HERE, before the divert decision rather
+       * than after it, and the reason is fog.
+       *
+       * A fogged draw can only be fogged by the geometry engine: the draw module
+       * pre-transforms the vertices and sends no matrix, so there is no eye
+       * space for the engine to derive a fog coordinate from.  When the geometry
+       * path declines a fogged draw -- `fog-modes` declines every one of them,
+       * with "the position array is not 2 or 3 floats" -- the draw must go to
+       * SOFTPIPE, which fogs correctly on the CPU.  Letting it reach the draw
+       * module instead silently drops the fog, which is what took `fog-modes`
+       * from pass to fail.
+       *
+       * Guarded by `other_divert` so this cannot draw something that was going
+       * to be diverted for an unrelated reason; with that guard the behaviour
+       * for every non-fogged draw is exactly what it was when this attempt sat
+       * after the divert block.  Every decline happens before the command
+       * stream is touched, so the divert below starts from clean state.
+       */
+      if (!other_divert && wildcat_hwtl_enabled() && num_draws == 1 &&
+          !indirect && draws[0].count && info->instance_count) {
+         /*
+          * softpipe's own preamble, because the hardware path reads the derived
+          * state -- the mapped constants and the vertex shader the probe runs --
+          * directly.
+          */
+         if (sp->dirty)
+            softpipe_update_derived(sp, u_reduced_prim(info->mode));
+
+         if (wildcat_hwtl_draw(wvr, info, &draws[0]))
+            return;
+         /*
+          * Declined.  Clearing fog_ok turns this into an ordinary fog divert
+          * below, attributed to the `fog` counter like any other.
+          */
+         wvr->fog_ok = false;
+      }
+
+      if (other_divert || (fog && !wvr->fog_ok)) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
@@ -6635,23 +6947,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       }
    }
 
-   if (wvr && wildcat_hwtl_enabled() && num_draws == 1 && !indirect &&
-       draws[0].count && info->instance_count) {
-      struct softpipe_context *sp = wvr->softpipe;
-
-      /*
-       * softpipe's own preamble, because the hardware path reads the derived
-       * state -- the mapped constants and the vertex shader the probe runs --
-       * directly.  Re-running it costs nothing on the fallback below, where
-       * sp->dirty is clear by then.
-       */
-      if (sp->dirty)
-         softpipe_update_derived(sp, u_reduced_prim(info->mode));
-
-      if (wildcat_hwtl_draw(wvr, info, &draws[0]))
-         return;
-   }
-
+   /*
+    * The geometry path was already attempted inside the block above, where a
+    * decline can still become a softpipe divert.  Anything reaching here either
+    * has no wvr or was declined for a reason that does not need one.
+    */
    if (wvr)
       wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                              num_draws);
@@ -7232,7 +7532,27 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * double-buffered client clears the buffer it is about to leave, swaps, and
     * then reads it.
     */
+   /*
+    * ...but NOT for softpipe's own tile-cache rebind.
+    *
+    * softpipe_set_framebuffer_state() re-maps every surface through
+    * sp_tile_cache_set_surface() with PIPE_MAP_READ_WRITE, and that map is
+    * bookkeeping: nobody is reading pixels, softpipe is attaching its cache.
+    * Materialising a deferred clear there costs a full-surface CPU fill on
+    * every framebuffer bind, which for a double-buffered client is every single
+    * SwapBuffers -- perf put `util_fill_rect` at 24.65% of the whole native
+    * frame, reached from glClear through wildcat_shadow_clear_fill_offscreen,
+    * the largest userspace cost in the profile.
+    *
+    * The deferral is per resource and survives the rebind by design, so
+    * skipping it here does not lose it: it is still run by whatever first
+    * genuinely reads that resource, which is the invariant the per-resource
+    * deferral was introduced for.  `binding_framebuffer` already exists to tell
+    * these maps apart -- the ownership rules below ignore them for the same
+    * reason.
+    */
    if ((usage & PIPE_MAP_READ) && !wvr->software_render &&
+       !wvr->binding_framebuffer &&
        wildcat_shadow_clear_find(wvr, resource)) {
       bool covers_level =
          box->x == 0 && box->y == 0 && box->z == 0 &&
