@@ -222,6 +222,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->fog_supported = features & DRM_WILDCAT_FEATURE_FOG;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
+   cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
    /*
     * The stencil readback is the same ioctl as the depth one with one flag, so
     * it needs the READBACK feature too -- and it needs the display target,
@@ -416,7 +417,7 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
                         uint32_t min_filter, uint32_t mag_filter,
                         uint32_t wrap_s, uint32_t wrap_t, uint32_t wrap_r,
                         uint32_t border_color, uint32_t env_mode,
-                        uint32_t base_format)
+                        uint32_t base_format, uint32_t env_color)
 {
    struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
 
@@ -435,6 +436,10 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
    tex->border_color = border_color;
    tex->env_mode = env_mode;
    tex->base_format = base_format;
+   /* ABI 1.35.  Against an older kernel the word must stay zero -- and so must
+    * the mode, which the caller is responsible for: only GL_BLEND reads this
+    * register and only GL_BLEND's combine triples are new. */
+   tex->env_color = cs->texenv_color_supported ? env_color : 0u;
    /* Single level unless wildcat_cs_bind_texture_levels says otherwise; see
     * its comment for why the reset lives here. */
    tex->levels = 0;
