@@ -144,6 +144,11 @@ struct wildcat_cs {
    bool logicop_supported;
    bool logicop_prev;
    bool stencil_supported;
+   /* ABI 1.35: the texture stage's environment-colour register may carry a
+    * value, and the three GL_BLEND combine triples that read it are accepted.
+    * Without it both must stay at the pre-1.35 zero or the kernel refuses the
+    * whole submission. */
+   bool texenv_color_supported;
    /*
     * Whether the kernel can read the hardware stencil planes back.  Without it
     * the software shadow can never be refreshed, so a stencil draw could only
@@ -354,7 +359,8 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit,
                              uint32_t min_filter, uint32_t mag_filter,
                              uint32_t wrap_s, uint32_t wrap_t,
                              uint32_t wrap_r, uint32_t border_color,
-                             uint32_t env_mode, uint32_t base_format);
+                             uint32_t env_mode, uint32_t base_format,
+                             uint32_t env_color);
 
 /* Optional mip chain for a unit already bound above; see the definition.  Must
  * follow the bind, which resets the chain to a single level. */

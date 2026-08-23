@@ -327,6 +327,23 @@ struct wildcat_fog_program {
    int frag_color_slot;
 };
 
+/*
+ * ABI 1.35.  A recognized single-sampler fixed-function texture environment.
+ *
+ * `env_mode` and `base_format` are the hardware pair the emitter's vendor
+ * matrix is indexed by.  `env_color_slot` names the FS constant holding
+ * GL_TEXTURE_ENV_COLOR (GL_BLEND only, -1 otherwise) and `primary_color_slot`
+ * the one holding the primary colour when st/mesa folded glColor into a
+ * constant instead of a COLOR varying -- -1 when the colour really is a
+ * varying, which is the ordinary case.
+ */
+struct wildcat_texenv_program {
+   uint32_t env_mode;
+   uint32_t base_format;
+   int env_color_slot;
+   int primary_color_slot;
+};
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
@@ -567,6 +584,15 @@ struct wildcat_vbuf_render {
    struct wildcat_fog_program fog_prog;
    float fog_scale, fog_bias;
    uint32_t fog_color;
+   /*
+    * ABI 1.35.  When the recognized single-unit texture environment folded the
+    * primary colour into an FS constant, this is that slot; -1 otherwise.  It
+    * is what lets wildcat_vbuf_flat_color find the colour in a GL_BLEND
+    * program, which declares TWO vec4 constants and so defeats the lone-vec4
+    * rule -- the same job fog_prog.frag_color_slot does for a fogged one.
+    * Set by wildcat_vbuf_sync_texture, which runs first.
+    */
+   int texenv_primary_slot;
 
    enum mesa_prim prim;
    unsigned vertex_size;   /**< bytes, as the draw module emits them */
@@ -992,6 +1018,24 @@ wildcat_logicop_enabled(void)
 }
 
 /*
+ * The read fixed-function texture environment, ABI 1.35.  WILDCAT_TEXENV=0
+ * puts the whole single-unit path back on its pre-1.35 behaviour -- GL_MODULATE
+ * with the base format guessed from the sampler view, plus the old
+ * two-or-three-instruction GL_REPLACE special case, which that guess reproduces
+ * because it also forced RGBA -- and is the reference arm probe/glwctexenv A/Bs
+ * against on ONE build.
+ */
+static bool
+wildcat_texenv_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TEXENV", true);
+   return cached != 0;
+}
+
+/*
  * Hardware stencil test, ABI 1.34 -- DEFAULT OFF, and the reason is a driver
  * integration blocker, not the hardware.
  *
@@ -1181,6 +1225,20 @@ wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
                               4 * sizeof(float)) {
       memcpy(wvr->flat_color,
              (const float *)ci->ptr + wvr->fog_prog.frag_color_slot * 4,
+             4 * sizeof(float));
+      return;
+   }
+   /*
+    * Same situation, same answer, for a recognized texture environment: a
+    * GL_BLEND program declares GL_TEXTURE_ENV_COLOR alongside the folded
+    * primary colour, so the lone-vec4 rule below sees two and would keep
+    * white.  The recognizer already named the slot.
+    */
+   if (wvr->texenv_primary_slot >= 0 &&
+       ci->ptr && ci->size >= (unsigned)(wvr->texenv_primary_slot + 1) *
+                              4 * sizeof(float)) {
+      memcpy(wvr->flat_color,
+             (const float *)ci->ptr + wvr->texenv_primary_slot * 4,
              4 * sizeof(float));
       return;
    }
@@ -3411,38 +3469,173 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
    return true;
 }
 
+/*
+ * The fixed-function texture environment of a ONE-sampler draw, recognized
+ * token by token.
+ *
+ * WHY IT HAS TO BE DONE THIS WAY.  Gallium has no fixed-function texture
+ * environment: the GL state tracker compiles glTexEnv into the fragment
+ * program, against the texture's BASE FORMAT, and hands the driver a shader.
+ * The hardware, on the other hand, wants exactly the vendor's
+ * (mode, base format) pair -- __C3ValidateTexturing picks a combine equation
+ * and two operand-control words from a matrix indexed by both -- and the base
+ * format is not recoverable from the resource: every texture reaches the
+ * sampler as canonical RGBA8, so an ALPHA, LUMINANCE or INTENSITY image looks
+ * exactly like an RGBA one by the time it is bound.  The program is the only
+ * witness to either half.
+ *
+ * WHAT WAS WRONG BEFORE.  Only the two-or-three-instruction GL_REPLACE shape
+ * was recognized; everything else fell through to GL_MODULATE with the base
+ * format guessed from the sampler view.  That is silently WRONG for GL_BLEND
+ * (rendered as a modulate), for GL_REPLACE over RGB/LUMINANCE/ALPHA (whose
+ * programs are five instructions and so missed the old recognizer), and it is
+ * a guess for the base format even when the mode happens to be right.  None of
+ * it was counted or logged.  `tests/probe/glwctexenv` is that failure in one
+ * picture.
+ *
+ * THE PROGRAMS.  All nine were dumped from the blade with WILDCAT_DUMP_FS=1,
+ * driving glwctexenv over {MODULATE, REPLACE, BLEND} x the six legacy base
+ * formats, twice -- once with glColor4f outside glBegin (the colour becomes an
+ * FS constant) and once inside it (the colour becomes a COLOR varying).  Both
+ * spellings of the primary colour appear below as `P`; `T` is the sampled
+ * texel and `C` the environment colour.  Every program starts
+ *
+ *      MOV TEMP[t], IN[coord].xyxw        (optional -- see the 2-instruction
+ *      TXP TEMP[t], TEMP[t], SAMP[u], 2D   GL_REPLACE form)
+ *
+ * and then:
+ *
+ *   MODULATE RGBA/LA/I  MUL OUT[0], T, P
+ *   MODULATE RGB/L      MUL OUT[0].xyz, T.xyz, P.xyz ; MOV OUT[0].w, P.w
+ *   MODULATE ALPHA      MUL OUT[0].w, T.w, P.w       ; MOV OUT[0].xyz, P.xyz
+ *   REPLACE  RGBA/LA/I  (the TXP writes OUT[0] directly)
+ *   REPLACE  RGB/L      MOV OUT[0].xyz, T.xyz        ; MOV OUT[0].w, P.w
+ *   REPLACE  ALPHA      MOV OUT[0].xyz, P.xyz        ; MOV OUT[0].w, T.w
+ *   BLEND    RGBA/LA    LRP OUT[0].xyz, T.xyz, C.xyz, P.xyz
+ *                                                    ; MUL OUT[0].w, T.w, P.w
+ *   BLEND    RGB/L      LRP OUT[0].xyz, T.xyz, C.xyz, P.xyz
+ *                                                    ; MOV OUT[0].w, P.w
+ *   BLEND    INTENSITY  LRP OUT[0], T, C, P
+ *
+ * GL_BLEND over GL_ALPHA is not in the list because GL defines it as the
+ * GL_MODULATE ALPHA equation -- Cv = Cf, Av = Af*As -- and st/mesa emits
+ * literally the same program.  The vendor agrees: its 0xbe2 arm reuses the
+ * GL_MODULATE ALPHA triple.  So that case is already correct and needs no new
+ * shape.
+ *
+ * GL_DECAL and GL_ADD are NOT recognized.  Their programs have not been read,
+ * and until they are they keep the old behaviour rather than get a shape
+ * invented for them.
+ *
+ * Anything that is not an exact match returns false, and the caller keeps what
+ * it did before -- the same discipline as wildcat_vbuf_two_unit_modulate_shader
+ * and wildcat_vbuf_fog_program.
+ */
+
+/* A whole-register source: no indirection, no negate/absolute, constant buffer
+ * 0 if it is a constant at all. */
 static bool
-wildcat_vbuf_texture_replace_shader(
-   const struct sp_fragment_shader_variant *fs, unsigned texture_unit)
+wildcat_tgsi_plain_src(const struct tgsi_full_src_register *src)
+{
+   return !src->Register.Indirect && !src->Register.Negate &&
+          !src->Register.Absolute &&
+          (!src->Register.Dimension ||
+           (!src->Dimension.Indirect && src->Dimension.Index == 0));
+}
+
+static bool
+wildcat_tgsi_src_xyz(const struct tgsi_full_src_register *src)
+{
+   return wildcat_tgsi_plain_src(src) &&
+          src->Register.SwizzleX == TGSI_SWIZZLE_X &&
+          src->Register.SwizzleY == TGSI_SWIZZLE_Y &&
+          src->Register.SwizzleZ == TGSI_SWIZZLE_Z;
+}
+
+static bool
+wildcat_tgsi_src_xyzw(const struct tgsi_full_src_register *src)
+{
+   return wildcat_tgsi_src_xyz(src) &&
+          src->Register.SwizzleW == TGSI_SWIZZLE_W;
+}
+
+static bool
+wildcat_tgsi_src_w(const struct tgsi_full_src_register *src)
+{
+   return wildcat_tgsi_plain_src(src) &&
+          src->Register.SwizzleW == TGSI_SWIZZLE_W;
+}
+
+static bool
+wildcat_tgsi_is_temp(const struct tgsi_full_src_register *src, int temp)
+{
+   return src->Register.File == TGSI_FILE_TEMPORARY &&
+          src->Register.Index == temp;
+}
+
+/*
+ * The primary colour: a COLOR varying, or the FS constant st/mesa folded
+ * glColor4f into.  `*slot` comes back as that constant's index, or -1 for the
+ * varying -- the caller compares the two halves of a two-instruction tail so a
+ * program that mixes them cannot be mistaken for one that does not.
+ */
+static bool
+wildcat_tgsi_is_primary(const struct tgsi_full_src_register *src,
+                        const struct tgsi_shader_info *info, int *slot)
+{
+   *slot = -1;
+   if (src->Register.File == TGSI_FILE_CONSTANT) {
+      *slot = src->Register.Index;
+      return true;
+   }
+   return src->Register.File == TGSI_FILE_INPUT &&
+          src->Register.Index >= 0 &&
+          (unsigned)src->Register.Index < info->num_inputs &&
+          info->input_semantic_name[src->Register.Index] ==
+             TGSI_SEMANTIC_COLOR;
+}
+
+static bool
+wildcat_tgsi_writes(const struct tgsi_full_instruction *inst, unsigned mask)
+{
+   return inst->Instruction.NumDstRegs == 1 &&
+          !inst->Instruction.Saturate &&
+          inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+          inst->Dst[0].Register.Index == 0 &&
+          !inst->Dst[0].Register.Indirect &&
+          inst->Dst[0].Register.WriteMask == mask;
+}
+
+static bool
+wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
+                            unsigned texture_unit,
+                            struct wildcat_texenv_program *out)
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
-   unsigned instruction = 0;
-   int coord_temp = -1;
-   bool coord_move;
+   struct tgsi_full_instruction tail[2];
+   unsigned ntail = 0, instruction = 0;
+   int temp = -1, primary = -1;
+   bool have_tex = false, tex_to_out = false;
    bool match = true;
 
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
    if (info->processor != MESA_SHADER_FRAGMENT ||
-       info->num_inputs != 1 || info->num_outputs != 1 ||
+       info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
        info->samplers_declared != (1u << texture_unit) ||
-       info->const_buffers_declared != 0 ||
-       info->immediate_count != 0 || info->uses_kill ||
-       (info->num_instructions != 2 && info->num_instructions != 3) ||
+       info->immediate_count != 0 || info->uses_kill || info->writes_z ||
+       (info->const_buffers_declared & ~1u) ||
+       info->num_instructions < 2 || info->num_instructions > 5 ||
        info->opcode_count[TGSI_OPCODE_TEX] +
              info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
       return false;
 
-   coord_move = info->num_instructions == 3;
-   if (info->opcode_count[TGSI_OPCODE_MOV] != (unsigned)coord_move)
-      return false;
    if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
       return false;
-
    while (match && !tgsi_parse_end_of_tokens(&parse)) {
       const struct tgsi_full_instruction *inst;
       const struct tgsi_instruction *op;
@@ -3450,40 +3643,212 @@ wildcat_vbuf_texture_replace_shader(
       tgsi_parse_token(&parse);
       if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
          continue;
-
       inst = &parse.FullToken.FullInstruction;
       op = &inst->Instruction;
-      if (coord_move && instruction == 0) {
-         match = op->Opcode == TGSI_OPCODE_MOV &&
-                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
-                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
-                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
-                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
-                 inst->Src[0].Register.Index == 0;
-         coord_temp = inst->Dst[0].Register.Index;
-      } else if (instruction == (coord_move ? 1u : 0u)) {
+      instruction++;
+
+      if (op->Opcode == TGSI_OPCODE_END) {
+         match = op->NumDstRegs == 0 && op->NumSrcRegs == 0 &&
+                 instruction == info->num_instructions;
+         break;
+      }
+      if (!have_tex) {
+         /* The optional coordinate copy, then the fetch. */
+         if (op->Opcode == TGSI_OPCODE_MOV && temp < 0 &&
+             op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+             inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+             inst->Src[0].Register.File == TGSI_FILE_INPUT) {
+            temp = inst->Dst[0].Register.Index;
+            continue;
+         }
          match = (op->Opcode == TGSI_OPCODE_TEX ||
                   op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
-                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
-                 inst->Dst[0].Register.Index == 0 &&
-                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
-                 inst->Src[0].Register.File ==
-                    (coord_move ? TGSI_FILE_TEMPORARY : TGSI_FILE_INPUT) &&
-                 inst->Src[0].Register.Index ==
-                    (coord_move ? coord_temp : 0) &&
                  inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
-                 inst->Src[1].Register.Index == texture_unit;
-      } else if (instruction == (coord_move ? 2u : 1u)) {
-         match = op->Opcode == TGSI_OPCODE_END &&
-                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
-      } else {
-         match = false;
+                 inst->Src[1].Register.Index == (int)texture_unit &&
+                 (temp < 0 ?
+                     inst->Src[0].Register.File == TGSI_FILE_INPUT :
+                     wildcat_tgsi_is_temp(&inst->Src[0], temp));
+         if (match && inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY) {
+            temp = inst->Dst[0].Register.Index;
+         } else if (match && wildcat_tgsi_writes(inst, TGSI_WRITEMASK_XYZW)) {
+            tex_to_out = true;
+         } else {
+            match = false;
+         }
+         have_tex = true;
+         continue;
       }
-      instruction++;
+      if (ntail < ARRAY_SIZE(tail))
+         tail[ntail++] = *inst;
+      else
+         match = false;
    }
    tgsi_parse_free(&parse);
-   return match && instruction == info->num_instructions;
+   if (!match || !have_tex)
+      return false;
+
+   out->env_color_slot = -1;
+   out->primary_color_slot = -1;
+
+   /* GL_REPLACE over RGBA / LUMINANCE_ALPHA / INTENSITY: the fetch IS the
+    * output.  Nothing follows it, and no primary colour participates. */
+   if (tex_to_out) {
+      if (ntail)
+         return false;
+      out->env_mode = WC3C_TEXENV_REPLACE;
+      out->base_format = WC3C_TEX_BASE_RGBA;
+      return true;
+   }
+   if (ntail == 1) {
+      const struct tgsi_full_instruction *i0 = &tail[0];
+
+      /* MUL OUT[0], T, P -- GL_MODULATE over RGBA / LA / INTENSITY. */
+      if (i0->Instruction.Opcode == TGSI_OPCODE_MUL &&
+          i0->Instruction.NumSrcRegs == 2 &&
+          wildcat_tgsi_writes(i0, TGSI_WRITEMASK_XYZW) &&
+          wildcat_tgsi_is_temp(&i0->Src[0], temp) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[0]) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[1]) &&
+          wildcat_tgsi_is_primary(&i0->Src[1], info, &primary)) {
+         out->env_mode = WC3C_TEXENV_MODULATE;
+         out->base_format = WC3C_TEX_BASE_RGBA;
+         out->primary_color_slot = primary;
+         return true;
+      }
+      /* LRP OUT[0], T, C, P -- GL_BLEND over INTENSITY, the one base format
+       * whose alpha is interpolated toward the environment colour too. */
+      if (i0->Instruction.Opcode == TGSI_OPCODE_LRP &&
+          i0->Instruction.NumSrcRegs == 3 &&
+          wildcat_tgsi_writes(i0, TGSI_WRITEMASK_XYZW) &&
+          wildcat_tgsi_is_temp(&i0->Src[0], temp) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[0]) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[1]) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[2]) &&
+          i0->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+          wildcat_tgsi_is_primary(&i0->Src[2], info, &primary)) {
+         out->env_mode = WC3C_TEXENV_BLEND;
+         out->base_format = WC3C_TEX_BASE_INTENSITY;
+         out->env_color_slot = i0->Src[1].Register.Index;
+         out->primary_color_slot = primary;
+         return true;
+      }
+      return false;
+   }
+   if (ntail != 2)
+      return false;
+
+   /*
+    * Two-instruction tails.  Nothing here depends on their order: the pair is
+    * identified by which write mask each instruction carries, and both halves
+    * must name the SAME primary colour, so a program that mixes a varying and
+    * a constant cannot be mistaken for one that does not.
+    */
+   {
+      const struct tgsi_full_instruction *rgb = NULL, *alpha = NULL;
+      /* What the alpha half computes; it is what separates the base formats
+       * that carry alpha from the ones that do not. */
+      enum { A_PRIMARY, A_TEXEL, A_MODULATE } akind;
+      int alpha_primary = -1;
+      unsigned i;
+
+      for (i = 0; i < 2; i++) {
+         if (wildcat_tgsi_writes(&tail[i], TGSI_WRITEMASK_XYZ))
+            rgb = &tail[i];
+         else if (wildcat_tgsi_writes(&tail[i], TGSI_WRITEMASK_W))
+            alpha = &tail[i];
+      }
+      if (!rgb || !alpha)
+         return false;
+
+      if (alpha->Instruction.Opcode == TGSI_OPCODE_MOV &&
+          alpha->Instruction.NumSrcRegs == 1 &&
+          wildcat_tgsi_src_w(&alpha->Src[0]) &&
+          wildcat_tgsi_is_temp(&alpha->Src[0], temp)) {
+         akind = A_TEXEL;
+      } else if (alpha->Instruction.Opcode == TGSI_OPCODE_MOV &&
+                 alpha->Instruction.NumSrcRegs == 1 &&
+                 wildcat_tgsi_src_w(&alpha->Src[0]) &&
+                 wildcat_tgsi_is_primary(&alpha->Src[0], info,
+                                         &alpha_primary)) {
+         akind = A_PRIMARY;
+      } else if (alpha->Instruction.Opcode == TGSI_OPCODE_MUL &&
+                 alpha->Instruction.NumSrcRegs == 2 &&
+                 wildcat_tgsi_src_w(&alpha->Src[0]) &&
+                 wildcat_tgsi_src_w(&alpha->Src[1]) &&
+                 wildcat_tgsi_is_temp(&alpha->Src[0], temp) &&
+                 wildcat_tgsi_is_primary(&alpha->Src[1], info,
+                                         &alpha_primary)) {
+         akind = A_MODULATE;
+      } else {
+         return false;
+      }
+
+      if (rgb->Instruction.Opcode == TGSI_OPCODE_MUL &&
+          rgb->Instruction.NumSrcRegs == 2 &&
+          akind == A_PRIMARY &&
+          wildcat_tgsi_src_xyz(&rgb->Src[0]) &&
+          wildcat_tgsi_src_xyz(&rgb->Src[1]) &&
+          wildcat_tgsi_is_temp(&rgb->Src[0], temp) &&
+          wildcat_tgsi_is_primary(&rgb->Src[1], info, &primary)) {
+         /* MODULATE over RGB / LUMINANCE. */
+         out->env_mode = WC3C_TEXENV_MODULATE;
+         out->base_format = WC3C_TEX_BASE_RGB;
+      } else if (rgb->Instruction.Opcode == TGSI_OPCODE_MOV &&
+                 rgb->Instruction.NumSrcRegs == 1 &&
+                 akind == A_PRIMARY &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[0]) &&
+                 wildcat_tgsi_is_temp(&rgb->Src[0], temp)) {
+         /* REPLACE over RGB / LUMINANCE. */
+         out->env_mode = WC3C_TEXENV_REPLACE;
+         out->base_format = WC3C_TEX_BASE_RGB;
+         primary = alpha_primary;
+      } else if (rgb->Instruction.Opcode == TGSI_OPCODE_MOV &&
+                 rgb->Instruction.NumSrcRegs == 1 &&
+                 (akind == A_TEXEL || akind == A_MODULATE) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[0]) &&
+                 wildcat_tgsi_is_primary(&rgb->Src[0], info, &primary)) {
+         /*
+          * ALPHA base: the texture has no colour, so RGB passes the primary
+          * colour through.  A_TEXEL is GL_REPLACE (Av = As); A_MODULATE is
+          * GL_MODULATE (Av = Af*As) -- and GL_BLEND, which GL defines as
+          * exactly that equation over a base format with no colour, so it
+          * compiles to the same program and needs no separate arm.
+          */
+         out->env_mode = akind == A_TEXEL ? WC3C_TEXENV_REPLACE :
+                                            WC3C_TEXENV_MODULATE;
+         out->base_format = WC3C_TEX_BASE_ALPHA;
+         if (akind == A_TEXEL)
+            alpha_primary = primary;
+      } else if (rgb->Instruction.Opcode == TGSI_OPCODE_LRP &&
+                 rgb->Instruction.NumSrcRegs == 3 &&
+                 (akind == A_PRIMARY || akind == A_MODULATE) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[0]) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[1]) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[2]) &&
+                 wildcat_tgsi_is_temp(&rgb->Src[0], temp) &&
+                 rgb->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+                 wildcat_tgsi_plain_src(&rgb->Src[1]) &&
+                 wildcat_tgsi_is_primary(&rgb->Src[2], info, &primary)) {
+         /*
+          * GL_BLEND: RGB is lerp(fragment, environment, texel) -- TGSI LRP is
+          * src0*src1 + (1 - src0)*src2, so src1 is the ENVIRONMENT colour and
+          * src2 the fragment's.  The alpha half separates a base format that
+          * carries alpha (A_MODULATE, Av = Af*As) from one that does not
+          * (A_PRIMARY, Av = Af).
+          */
+         out->env_mode = WC3C_TEXENV_BLEND;
+         out->base_format = akind == A_PRIMARY ? WC3C_TEX_BASE_RGB :
+                                                 WC3C_TEX_BASE_RGBA;
+         out->env_color_slot = rgb->Src[1].Register.Index;
+      } else {
+         return false;
+      }
+      if (primary != alpha_primary)
+         return false;
+      out->primary_color_slot = primary;
+      return true;
+   }
 }
 
 /*
@@ -3529,7 +3894,7 @@ wildcat_vbuf_texture_replace_shader(
  * all the q-less ST layout can express, they compute the same fetch.
  *
  * Anything that is not an exact match returns false and falls back, silently and
- * safely -- the same discipline as wildcat_vbuf_texture_replace_shader.
+ * safely -- the same discipline as wildcat_vbuf_texenv_program.
  */
 static bool
 wildcat_vbuf_two_unit_modulate_shader(
@@ -3828,6 +4193,32 @@ wildcat_vbuf_border_color(const struct pipe_sampler_view *view,
           (uint32_t)swizzled[2] << 16 | (uint32_t)swizzled[3] << 24;
 }
 
+/*
+ * GL_TEXTURE_ENV_COLOR, out of the fragment constant buffer and onto the wire.
+ *
+ * Same shape as wildcat_vbuf_fog_state: the recognizer named the slot, this
+ * reads it.  The wire word is the vendor's own __glColorToULONG packing --
+ * R in the low byte through A in the high one, each clamped and rounded -- and
+ * wc3c_pack_blend_color is that routine, which is why the blend colour, the fog
+ * colour, the border colour and this one all go through it.
+ *
+ * Returns false when the constant buffer is not big enough to hold the slot,
+ * which makes the draw fall back rather than pack whatever is at that address.
+ */
+static bool
+wildcat_vbuf_texenv_color(const struct wildcat_vbuf_render *wvr, int slot,
+                          uint32_t *packed)
+{
+   const struct tgsi_exec_consts_info *ci =
+      &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+
+   if (slot < 0 || !ci->ptr ||
+       ci->size < (unsigned)(slot + 1) * 4 * sizeof(float))
+      return false;
+   *packed = wc3c_pack_blend_color((const float *)ci->ptr + slot * 4);
+   return true;
+}
+
 static uint32_t
 wildcat_vbuf_texture_base_format(enum pipe_format format,
                                  enum wildcat_tex_mode mode)
@@ -3880,7 +4271,7 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                                unsigned hw_unit, unsigned logical_unit,
                                uint32_t env_mode,
                                const uint32_t *base_format_override,
-                               bool allow_mipmap)
+                               uint32_t env_color, bool allow_mipmap)
 {
    struct softpipe_context *sp = wvr->softpipe;
    struct pipe_sampler_view *view = NULL;
@@ -3915,8 +4306,17 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    /* A pure sample-to-output shader consumes the sampler view's already
     * decoded and swizzled RGBA vector, so its hardware equivalent is RGBA
     * REPLACE regardless of the resource's original legacy base format. */
-   base_format = env_mode == WC3C_TEXENV_REPLACE ? WC3C_TEX_BASE_RGBA :
+   /*
+    * The bitmap path keeps its own answer whatever the program says: it
+    * expands an R8 coverage mask into white RGB plus alpha and is deliberately
+    * an RGBA MODULATE, and its shader is a six-instruction KILL_IF program the
+    * texenv recognizer refuses anyway.  Otherwise a recognized program wins
+    * (ABI 1.35), then the legacy "REPLACE consumes the decoded RGBA vector"
+    * rule, then the sampler view.
+    */
+   base_format = mode == WILDCAT_TEX_MODE_BITMAP_MASK ? WC3C_TEX_BASE_RGBA :
                  base_format_override ? *base_format_override :
+                 env_mode == WC3C_TEXENV_REPLACE ? WC3C_TEX_BASE_RGBA :
                  view ? wildcat_vbuf_texture_base_format(view->format, mode) :
                         WC3C_TEX_BASE_RGBA;
 
@@ -3933,6 +4333,9 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                 view ? view->u.tex.first_level : 0,
                 view ? view->u.tex.first_layer : 0, mode, env_mode,
                 base_format);
+   if (wildcat_trace_enabled() && env_color)
+      mesa_logw("wildcat: texture environment colour %08x on hw unit %u\n",
+                env_color, hw_unit);
 
    if (!view || !view->texture || !wvr->cs.texture_supported)
       return false;
@@ -4096,7 +4499,7 @@ unsupported:
       wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
-                              border_color, env_mode, base_format);
+                              border_color, env_mode, base_format, env_color);
       if (entry->levels > 1u)
          wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                         entry->level_address, min_lod, max_lod);
@@ -4278,7 +4681,7 @@ unsupported:
    wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
-                           border_color, env_mode, base_format);
+                           border_color, env_mode, base_format, env_color);
    if (entry->levels > 1u)
       wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                      entry->level_address, min_lod, max_lod);
@@ -4382,14 +4785,16 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                           enum mesa_prim prim)
 {
    struct softpipe_context *sp = wvr->softpipe;
+   struct wildcat_texenv_program texenv;
    unsigned mask, coord_input[2] = { 0, 0 };
-   uint32_t env_mode, base_format;
-   bool two_units, base_format_rgb = false;
+   uint32_t env_mode, base_format = WC3C_TEX_BASE_RGBA, env_color = 0;
+   bool two_units, texenv_ok = false, base_format_rgb = false;
 
    wvr->bitmap_mask = false;
    wvr->texture_units = 0;
    wvr->texture_unit[0] = 0;
    wvr->texture_unit[1] = 1;
+   wvr->texenv_primary_slot = -1;
 
    mask = sp->fs_variant ? sp->fs_variant->info.samplers_declared : 0;
    two_units = mask == 3 &&
@@ -4455,9 +4860,9 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          wvr->coord_index[u] = info->input_semantic_index[in];
       }
       if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
-                                          env_mode, &base_format, false) ||
+                                          env_mode, &base_format, 0u, false) ||
           !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
-                                          env_mode, &base_format, false)) {
+                                          env_mode, &base_format, 0u, false)) {
          /* One good unit is not this program: fall back to untextured rather
           * than paint half the equation. */
          wildcat_drops.untextured_draws++;
@@ -4478,11 +4883,89 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    wildcat_cs_disable_texture_unit(&wvr->cs, 1);
    wvr->texture_unit[0] = mask == 2;
    wvr->coord_index[0] = wvr->texture_unit[0];
-   env_mode = wildcat_vbuf_texture_replace_shader(sp->fs_variant,
-                                                  wvr->texture_unit[0]) ?
-                 WC3C_TEXENV_REPLACE : WC3C_TEXENV_MODULATE;
+   /*
+    * ABI 1.35.  Read the whole environment out of the tokens: the mode, the
+    * base format the state tracker compiled against, GL_TEXTURE_ENV_COLOR, and
+    * the constant slot holding the primary colour when st/mesa folded
+    * glColor4f into one (which wildcat_vbuf_flat_color then recovers -- the
+    * lone-vec4 rule cannot, because a GL_BLEND program declares two).
+    *
+    * An unrecognized program keeps exactly what this driver did before the
+    * recognizer existed: GL_MODULATE with the base format derived from the
+    * sampler view.  WILDCAT_TEXENV=0 forces that arm on the whole path and is
+    * the reference arm probe/glwctexenv A/Bs against.
+    */
+   texenv_ok = wildcat_vbuf_texenv_program(sp->fs_variant,
+                                           wvr->texture_unit[0], &texenv);
+   /*
+    * The reference arm keeps only the recognition this driver had before ABI
+    * 1.35 -- the plain sample-to-output GL_REPLACE, which is exactly
+    * (REPLACE, RGBA) here -- so WILDCAT_TEXENV=0 is the old behaviour rather
+    * than merely "no recognizer".
+    */
+   if (texenv_ok && !wildcat_texenv_enabled() &&
+       !(texenv.env_mode == WC3C_TEXENV_REPLACE &&
+         texenv.base_format == WC3C_TEX_BASE_RGBA))
+      texenv_ok = false;
+   /* GL_BLEND needs the kernel to accept a non-zero environment colour and the
+    * three combine triples that read it; against an older one, decline the
+    * recognition rather than emit a submission it will refuse. */
+   if (texenv_ok && texenv.env_mode == WC3C_TEXENV_BLEND &&
+       !wvr->cs.texenv_color_supported)
+      texenv_ok = false;
+   if (texenv_ok) {
+      env_mode = texenv.env_mode;
+      base_format = texenv.base_format;
+      wvr->texenv_primary_slot = texenv.primary_color_slot;
+      if (texenv.env_color_slot >= 0 &&
+          !wildcat_vbuf_texenv_color(wvr, texenv.env_color_slot, &env_color))
+         texenv_ok = false;
+   }
+   if (!texenv_ok)
+      env_mode = WC3C_TEXENV_MODULATE;
+   /*
+    * The single-unit dump, and why it is not the same as the UNHANDLED one.
+    *
+    * A lone sampler is always "expressible", so it never reaches that dump --
+    * and yet the environment still has to be RECOGNIZED, because GL_DECAL and
+    * GL_ADD are not, and an unrecognized program silently becomes
+    * GL_MODULATE.  Reading the tokens is the only way to add a mode (Gallium
+    * has no fixed-function texture environment), so this is how the nine
+    * shapes above were obtained and how the two missing ones would be:
+    * WILDCAT_DUMP_FS=1 with a client that sets the mode -- probe/glwctexenv
+    * `dump` drives them all.  Keyed on the shader VARIANT, not on the
+    * instruction count: several of the shapes are the same length, and a
+    * length key hid four of them on the first run.
+    */
+   if (sp->fs_variant->tokens &&
+       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+      static const char *const modes[] = { "GL_MODULATE", "GL_REPLACE",
+                                           "GL_BLEND" };
+      static const void *dumped[32];
+      static unsigned ndumped;
+      unsigned i;
+
+      for (i = 0; i < ndumped; i++)
+         if (dumped[i] == (const void *)sp->fs_variant)
+            break;
+      if (i == ndumped && ndumped < ARRAY_SIZE(dumped)) {
+         dumped[ndumped++] = (const void *)sp->fs_variant;
+         mesa_logw("wildcat: SINGLE-SAMPLER fragment program, taken as %s over "
+                   "base format %u (%srecognized), samplers_declared=%#x, %u "
+                   "inputs, %u instructions, %u immediates, %u const "
+                   "buffers:\n",
+                   modes[env_mode < ARRAY_SIZE(modes) ? env_mode : 0],
+                   texenv_ok ? base_format : 0u, texenv_ok ? "" : "NOT ",
+                   mask, sp->fs_variant->info.num_inputs,
+                   sp->fs_variant->info.num_instructions,
+                   sp->fs_variant->info.immediate_count,
+                   sp->fs_variant->info.const_buffers_declared);
+         tgsi_dump(sp->fs_variant->tokens, 0);
+      }
+   }
    if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0], env_mode,
-                                       NULL, true)) {
+                                       texenv_ok ? &base_format : NULL,
+                                       env_color, true)) {
       wildcat_cs_disable_texture(&wvr->cs);
       return;
    }
