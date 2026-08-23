@@ -135,6 +135,22 @@ struct wildcat_cs {
    /* ABI 1.31: hardware fog, untextured only. */
    bool fog_supported;
    /*
+    * ABI 1.34: colour logic operations and the stencil test.
+    *
+    * `logicop_prev` is the persistent-register tracker CG_DLCTRL needs -- the
+    * ROP has no enable bit, so it stays latched and the frame that turns logic
+    * op off has to say so once.  Same shape as poly_stipple.prev_enabled.
+    */
+   bool logicop_supported;
+   bool logicop_prev;
+   bool stencil_supported;
+   /*
+    * Whether the kernel can read the hardware stencil planes back.  Without it
+    * the software shadow can never be refreshed, so a stencil draw could only
+    * ever be half-correct; with it, stencil rides depth's ownership machinery.
+    */
+   bool stencil_readback_supported;
+   /*
     * Fog is armed in the live state.  The execution routine and the packed
     * vertex selector both key off "texture OR fog", so the primitive
     * emitter has to know, not just the fragment emitter.
@@ -452,11 +468,13 @@ int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
 
 /* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits; `argb`
  * and `color_mask` are canonical AARRGGBB for ABI 1.20, and `depth` is
- * UNORM32.  Color-only falls back to legacy SUBMIT_CLEAR on a pre-1.5 kernel.
- * Returns 0 on success. */
+ * UNORM32.  `stencil` and `stencil_mask` are 8-bit and used only with
+ * DRM_WILDCAT_CLEAR_STENCIL (ABI 1.34).  Color-only falls back to legacy
+ * SUBMIT_CLEAR on a pre-1.5 kernel.  Returns 0 on success. */
 int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
                      uint32_t argb, uint32_t depth, uint32_t color_mask,
-                     bool alpha_buffer);
+                     bool alpha_buffer, uint32_t stencil,
+                     uint32_t stencil_mask);
 
 #ifdef __cplusplus
 }
