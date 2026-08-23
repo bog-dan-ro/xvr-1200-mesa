@@ -189,12 +189,47 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->primitive_raster.line_stipple_pattern = 0xffffu;
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->poly_stipple_supported = features & DRM_WILDCAT_FEATURE_POLY_STIPPLE;
+   /*
+    * PERSISTENT COUGAR REGISTERS MUST BE CLAIMED, NOT ASSUMED.
+    *
+    * Cougar register 7's stipple field and CG_DLCTRL's ROP have no enable bit:
+    * they stay latched in the device until something rewrites them, and they
+    * outlive the PROCESS that set them.  The "prev" trackers exist so a frame
+    * that stops using one still writes it once -- but a fresh context starting
+    * with prev = false believes the register is already at its default and
+    * emits nothing, so it silently INHERITS whatever the last client left.
+    *
+    * Measured, on 2026-08-22: `probe/glwcstipple` exits with a stipple armed,
+    * and every GL client started after it in the same X session then had its
+    * draws stippled.  `probe/glwclogicop` reads one centre pixel, the leftover
+    * pattern rejected it, and all 16 of its cases failed while GL_NOOP
+    * "passed" -- because NOOP's expected answer IS the destination colour.  It
+    * was sticky across processes and survived until something rewrote the
+    * register.  The gate caught it; nothing else could have.
+    *
+    * So start both trackers ARMED.  The first frame of every context then
+    * writes the register to its known default whether or not this client wants
+    * the feature, which costs two words once per process and makes the state
+    * something we own rather than something we hope about.
+    */
+   cs->poly_stipple.prev_enabled = 1;
+   cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->depth_readback_supported = cs->readback_supported &&
       info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
    cs->fog_supported = features & DRM_WILDCAT_FEATURE_FOG;
+   cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
+   cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
+   /*
+    * The stencil readback is the same ioctl as the depth one with one flag, so
+    * it needs the READBACK feature too -- and it needs the display target,
+    * which is what depth_readback_supported already encodes.
+    */
+   cs->stencil_readback_supported = cs->stencil_supported &&
+      cs->readback_supported &&
+      info->abi_major == 1 && info->abi_minor >= 34;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
    /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
@@ -886,8 +921,31 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        * the block that decides whether the two-unit routine survives; it has to
        * recompose the same word the texture block did. */
       textured.texture_units = wildcat_cs_units(cs);
+      /*
+       * ABI 1.34.  CG_DLCTRL has no enable bit, so the ROP stays latched across
+       * submissions and the frame that turns logic op off has to say so once --
+       * the same persistent-register problem as Cougar register 7 above, and the
+       * same shape of answer.  Tracked here rather than in the caller because
+       * this is the only place that knows the block was actually emitted.
+       */
+      if (!cs->logicop_supported) {
+         textured.logicop = 0;
+         textured.logicop_rop = 0;
+      }
+      textured.prev_logicop = cs->logicop_prev;
+      if (!cs->stencil_supported) {
+         textured.stencil = 0;
+         textured.stencil_func = 0;
+         textured.stencil_ref = 0;
+         textured.stencil_value_mask = 0;
+         textured.stencil_write_mask = 0;
+         textured.stencil_fail = 0;
+         textured.stencil_zfail = 0;
+         textured.stencil_zpass = 0;
+      }
       fragment = &textured;
       wc3c_emit_fragment_state(&cs->stream, fragment);
+      cs->logicop_prev = fragment->logicop != 0;
       /*
        * The primitive that follows picks its execution routine and its packed
        * vertex selector from the same "texture OR fog" mask bit this block just
@@ -1545,9 +1603,12 @@ wildcat_cs_swap(struct wildcat_cs *cs)
 int
 wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
                  uint32_t argb, uint32_t depth, uint32_t color_mask,
-                 bool alpha_buffer)
+                 bool alpha_buffer, uint32_t stencil, uint32_t stencil_mask)
 {
    int ret;
+
+   if ((buffers & DRM_WILDCAT_CLEAR_STENCIL) && !cs->stencil_supported)
+      return -1;
 
    if (wildcat_cs_submit_disabled())
       return 0;
@@ -1562,6 +1623,17 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
       clear.buffers = buffers;
       clear.color = argb;
       clear.depth = depth;
+      /*
+       * ABI 1.34.  CG_STEN takes the value in bits 7:0 and the write-enable
+       * mask in 15:8, and a zero mask writes nothing -- so a masked-out stencil
+       * clear must not be requested at all.
+       */
+      if (buffers & DRM_WILDCAT_CLEAR_STENCIL) {
+         clear.stencil = stencil & 0xff;
+         clear.stencil_mask = stencil_mask & 0xff;
+         if (!clear.stencil_mask)
+            return -1;
+      }
       if (cs->dest_alpha_supported && (buffers & DRM_WILDCAT_CLEAR_COLOR)) {
          clear.flags = DRM_WILDCAT_CLEAR_COLOR_MASK_VALID |
                        (alpha_buffer ? DRM_WILDCAT_CLEAR_ALPHA_BUFFER : 0u);
