@@ -132,8 +132,10 @@ struct wildcat_cs {
    bool readback_supported;
    bool depth_readback_supported;
    bool scissor_supported;
-   /* ABI 1.31: hardware fog, untextured only. */
+   /* ABI 1.31: hardware fog, untextured. */
    bool fog_supported;
+   /* ABI 1.37: the same fog state with exactly one ordinary 2D texture. */
+   bool textured_fog_supported;
    /*
     * ABI 1.34: colour logic operations and the stencil test.
     *

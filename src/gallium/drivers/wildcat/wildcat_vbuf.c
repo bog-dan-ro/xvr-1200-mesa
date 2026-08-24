@@ -325,6 +325,7 @@ struct wildcat_tex_entry {
 struct wildcat_fog_program {
    int params_slot;
    int fog_color_slot;
+   /* Constant primary colour, or -1 when the program reads COLOR[0]. */
    int frag_color_slot;
 };
 
@@ -1212,7 +1213,7 @@ wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
     * below does not fire and the colour would silently come out white.  The
     * recognizer already named the slot that holds it.
     */
-   if (wvr->fog_ok &&
+   if (wvr->fog_ok && wvr->fog_prog.frag_color_slot >= 0 &&
        ci->ptr && ci->size >= (unsigned)(wvr->fog_prog.frag_color_slot + 1) *
                               4 * sizeof(float)) {
       memcpy(wvr->flat_color,
@@ -2249,7 +2250,7 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
 }
 
 /*
- * The lowered GL_LINEAR fog program, recognized from its tokens.
+ * The lowered GL_LINEAR fog programs, recognized from their tokens.
  *
  * Fog is not pipe state in Gallium: st/mesa lowers the entire blend into the
  * fragment program (st_nir_lower_fog.c) against STATE_FOG_PARAMS and
@@ -2273,14 +2274,251 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  * here -- they keep diverting until their tokens have been read, because the
  * ramp this driver would upload depends on which curve it is.
  *
- * Only the constant-colour variant is accepted.  A fogged draw with per-vertex
- * colours produces an LRP whose second source is a COLOR input rather than a
- * constant, and that shape has not been dumped, so it diverts.  Recognizing
- * only what there is evidence for is the rule here.
+ * A7 adds the two exact one-sampler GL_MODULATE shapes dumped by glwcfog:
+ *
+ *   MOV sample, texcoord; TXP sample, sample, SAMP[0], 2D
+ *   MUL sample, sample, primary
+ *   MAD_SAT factor.x, fogc.x, params.x, params.y
+ *   LRP OUT.xyz, factor.x, sample.xyz, fog_colour.xyz
+ *   MOV OUT.w, sample.w; END
+ *
+ * primary is either a constant (glColor outside glBegin) or COLOR[0]
+ * (glColor inside it).  Nothing else is accepted: different texture
+ * environments, base formats, samplers or fog modes remain software draws.
  */
+
+static bool
+wildcat_fog_dst_is(const struct tgsi_full_dst_register *dst, unsigned file,
+                   int index, unsigned mask)
+{
+   return dst->Register.File == file && dst->Register.Index == index &&
+          !dst->Register.Indirect && !dst->Register.Dimension &&
+          dst->Register.WriteMask == mask;
+}
+
+static bool
+wildcat_fog_src_is(const struct tgsi_full_src_register *src, unsigned file,
+                   int index, unsigned x, unsigned y, unsigned z, unsigned w)
+{
+   return src->Register.File == file && src->Register.Index == index &&
+          !src->Register.Indirect && !src->Register.Negate &&
+          !src->Register.Absolute &&
+          (!src->Register.Dimension ||
+           (file == TGSI_FILE_CONSTANT && !src->Dimension.Indirect &&
+            src->Dimension.Index == 0)) &&
+          src->Register.SwizzleX == x && src->Register.SwizzleY == y &&
+          src->Register.SwizzleZ == z && src->Register.SwizzleW == w;
+}
+
+static bool
+wildcat_vbuf_textured_fog_program(
+   const struct sp_fragment_shader_variant *fs,
+   struct wildcat_fog_program *out)
+{
+   const struct tgsi_shader_info *info = &fs->info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0;
+   int color_in = -1, fog_in = -1, tex_in = -1;
+   int sample_temp = -1, fog_temp = -1;
+   bool match = true;
+
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       (info->num_inputs != 2 && info->num_inputs != 3) ||
+       info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->output_semantic_index[0] != 0 ||
+       info->samplers_declared != 1u ||
+       info->const_buffers_declared != 1u ||
+       info->immediate_count != 0 || info->uses_kill || info->writes_z ||
+       info->indirect_files || info->dim_indirect_files ||
+       info->num_instructions != 7 ||
+       info->opcode_count[TGSI_OPCODE_MOV] != 2 ||
+       info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_MUL] != 1 ||
+       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
+       info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (info->input_semantic_index[i] != 0)
+         return false;
+      switch (info->input_semantic_name[i]) {
+      case TGSI_SEMANTIC_COLOR:
+         if (color_in >= 0)
+            return false;
+         color_in = (int)i;
+         break;
+      case TGSI_SEMANTIC_FOG:
+         if (fog_in >= 0)
+            return false;
+         fog_in = (int)i;
+         break;
+      case TGSI_SEMANTIC_TEXCOORD:
+         if (tex_in >= 0)
+            return false;
+         tex_in = (int)i;
+         break;
+      default:
+         return false;
+      }
+   }
+   if (fog_in < 0 || tex_in < 0 ||
+       info->num_inputs != (unsigned)(color_in >= 0 ? 3 : 2))
+      return false;
+
+   out->params_slot = -1;
+   out->fog_color_slot = -1;
+   out->frag_color_slot = -1;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+
+      switch (instruction++) {
+      case 0:
+         match = op->Opcode == TGSI_OPCODE_MOV && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index >= 0 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    inst->Dst[0].Register.Index,
+                                    TGSI_WRITEMASK_XYZW) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT, tex_in,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_W);
+         if (match)
+            sample_temp = inst->Dst[0].Register.Index;
+         break;
+      case 1:
+         match = op->Opcode == TGSI_OPCODE_TXP && op->Texture &&
+                 !op->Saturate && inst->Texture.NumOffsets == 0 &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_WRITEMASK_XYZW) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                    TGSI_SWIZZLE_W) &&
+                 wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_SAMPLER, 0,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+         break;
+      case 2:
+         match = op->Opcode == TGSI_OPCODE_MUL && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_WRITEMASK_XYZW) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                    TGSI_SWIZZLE_W);
+         if (!match)
+            break;
+         if (color_in >= 0) {
+            match = wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_INPUT,
+                                       color_in, TGSI_SWIZZLE_X,
+                                       TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                       TGSI_SWIZZLE_W);
+         } else {
+            match = inst->Src[1].Register.Index >= 0 &&
+                    wildcat_fog_src_is(
+                       &inst->Src[1], TGSI_FILE_CONSTANT,
+                       inst->Src[1].Register.Index, TGSI_SWIZZLE_X,
+                       TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+            if (match)
+               out->frag_color_slot = inst->Src[1].Register.Index;
+         }
+         break;
+      case 3:
+         match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index >= 0 &&
+                 inst->Dst[0].Register.Index != sample_temp &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    inst->Dst[0].Register.Index,
+                                    TGSI_WRITEMASK_X) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT, fog_in,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
+                 inst->Src[1].Register.Index >= 0 &&
+                 wildcat_fog_src_is(
+                    &inst->Src[1], TGSI_FILE_CONSTANT,
+                    inst->Src[1].Register.Index, TGSI_SWIZZLE_X,
+                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
+                 wildcat_fog_src_is(
+                    &inst->Src[2], TGSI_FILE_CONSTANT,
+                    inst->Src[1].Register.Index, TGSI_SWIZZLE_Y,
+                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X, TGSI_SWIZZLE_X);
+         if (match) {
+            fog_temp = inst->Dst[0].Register.Index;
+            out->params_slot = inst->Src[1].Register.Index;
+         }
+         break;
+      case 4:
+         match = op->Opcode == TGSI_OPCODE_LRP && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_OUTPUT, 0,
+                                    TGSI_WRITEMASK_XYZ) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    fog_temp, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X) &&
+                 wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                    TGSI_SWIZZLE_X) &&
+                 inst->Src[2].Register.Index >= 0 &&
+                 wildcat_fog_src_is(
+                    &inst->Src[2], TGSI_FILE_CONSTANT,
+                    inst->Src[2].Register.Index, TGSI_SWIZZLE_X,
+                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z, TGSI_SWIZZLE_X);
+         if (match)
+            out->fog_color_slot = inst->Src[2].Register.Index;
+         break;
+      case 5:
+         match = op->Opcode == TGSI_OPCODE_MOV && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_OUTPUT, 0,
+                                    TGSI_WRITEMASK_W) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    sample_temp, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_W);
+         break;
+      case 6:
+         match = op->Opcode == TGSI_OPCODE_END && !op->Saturate &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   return match && instruction == 7 && out->params_slot >= 0 &&
+          out->fog_color_slot >= 0 &&
+          (color_in >= 0 || out->frag_color_slot >= 0) &&
+          out->params_slot != out->fog_color_slot &&
+          (out->frag_color_slot < 0 ||
+           (out->frag_color_slot != out->params_slot &&
+            out->frag_color_slot != out->fog_color_slot));
+}
+
 static bool
 wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
-                         struct wildcat_fog_program *out)
+                         struct wildcat_fog_program *out,
+                         bool textured_fog_supported)
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
@@ -2290,6 +2528,10 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
+   if (info->samplers_declared && !textured_fog_supported)
+      return false;
+   if (info->samplers_declared)
+      return wildcat_vbuf_textured_fog_program(fs, out);
    if (info->processor != MESA_SHADER_FRAGMENT ||
        info->num_inputs != 1 || info->num_outputs != 1 ||
        info->input_semantic_name[0] != TGSI_SEMANTIC_FOG ||
@@ -2391,7 +2633,7 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
 }
 
 /*
- * Read the three fog constants and convert them to what the hardware wants.
+ * Read the fog constants and convert them to what the hardware wants.
  *
  * The shader's factor is normalised: f = sat(z*Cs + Cb) with f = 1 unfogged.
  * The hardware coordinate is 16.16 over the ramp domain and counts the OTHER
@@ -6630,6 +6872,19 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
    /*
+    * Pass R1 closes exactly one textured-fog selector state: pre-lit colour,
+    * one ordinary 2D unit, output function 0xbf.  The fragment recognizer can
+    * also appear beside multitexture or a 3D/cube sampler, but no vendor chain
+    * proves those combinations.  Decline before opening the stream; the caller
+    * then clears fog_ok and sends the whole draw to softpipe.
+    */
+   if (wvr->fog_ok && textured &&
+       (units != 1u || wvr->cs.texture.target != WC3C_TEX_TARGET_2D)) {
+      wildcat_hwtl_fallback(wvr,
+         "fog with anything other than one 2D texture");
+      return false;
+   }
+   /*
     * TWO UNITS AND CULLING NEED ABI 1.27.
     *
     * The per-attribute stream is the only one that carries two coordinate sets,
@@ -7724,11 +7979,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
-       * Hardware fog, ABI 1.31/1.32.  Everything has to line up: the kernel
-       * feature, the recognized fragment token pattern, readable constants, the
-       * gate, and -- since 1.32 -- a modelview recovered from the VERTEX
-       * program.  If any of them is missing the draw diverts exactly as before,
-       * which is what keeps this a strict improvement.
+       * Hardware fog, ABI 1.31/1.32, plus ABI 1.37 for a textured program.
+       * Everything has to line up: the applicable kernel feature, the
+       * recognized fragment token pattern, readable constants, the gate, and
+       * -- since 1.32 -- a modelview recovered from the VERTEX program.  If any
+       * of them is missing the draw diverts exactly as before, which is what
+       * keeps this a strict improvement.
        *
        * The vertex reader is usable here because softpipe_update_derived has
        * already run just above (for writes_z), so draw->vs and the mapped
@@ -7736,7 +7992,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       wvr->fog_ok = false;
       if (fog && wvr->cs.fog_supported && wildcat_fog_enabled() &&
-          wildcat_vbuf_fog_program(sp->fs_variant, &wvr->fog_prog) &&
+          wildcat_vbuf_fog_program(sp->fs_variant, &wvr->fog_prog,
+                                   wvr->cs.textured_fog_supported) &&
           wildcat_vbuf_fog_state(wvr, &wvr->fog_prog, &wvr->fog_scale,
                                  &wvr->fog_bias, &wvr->fog_color) &&
           wildcat_vbuf_fog_modelview(wvr, sp)) {
@@ -7786,7 +8043,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * after the divert block.  Every decline happens before the command
        * stream is touched, so the divert below starts from clean state.
        */
-      if (!other_divert && wildcat_hwtl_enabled() && num_draws == 1 &&
+      if (!other_divert && (!fog || wvr->fog_ok) &&
+          wildcat_hwtl_enabled() && num_draws == 1 &&
           !indirect && draws[0].count && info->instance_count) {
          /*
           * softpipe's own preamble, because the hardware path reads the derived
