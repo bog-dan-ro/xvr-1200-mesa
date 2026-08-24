@@ -1386,11 +1386,72 @@ wildcat_vbuf_set_primitive(struct vbuf_render *vbr, enum mesa_prim prim)
  * free, unlike wildcat_vbuf_target(), which warns and counts drops.
  */
 static bool
+wildcat_vbuf_fb_is_offscreen(const struct pipe_framebuffer_state *fb)
+{
+   struct pipe_resource *color;
+
+   if (!fb || fb->nr_cbufs != 1 || !fb->cbufs[0].texture)
+      return false;
+   color = fb->cbufs[0].texture;
+   /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
+    * Ordinary FBO textures and the GLX pbuffer allocation proved by A9 carry
+    * none of those presentation binds.  Keeping SHARED out also leaves DRI3
+    * pixmaps isolated for B2 rather than enabling them accidentally here. */
+   return !(color->bind & (PIPE_BIND_DISPLAY_TARGET |
+                           PIPE_BIND_SCANOUT | PIPE_BIND_SHARED));
+}
+
+static bool
+wildcat_vbuf_offscreen_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+/*
+ * The first A9 target is deliberately narrow: one level-0, one-layer colour
+ * attachment and no ZS attachment.  Every wider Gallium shape remains in
+ * softpipe until its storage and readback lifetime is independently proved.
+ * WILDCAT_NATIVE=2 retains the old scanout-stretch laboratory behaviour.
+ */
+static bool
+wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
+                                const struct pipe_framebuffer_state *fb)
+{
+   const struct pipe_surface *cbuf;
+   unsigned sw, sh;
+
+   if (wildcat_native_mode() != WILDCAT_NATIVE_ON ||
+       !wvr->cs.offscreen_target_supported ||
+       !wildcat_vbuf_fb_is_offscreen(fb) || fb->zsbuf.texture)
+      return false;
+   cbuf = &fb->cbufs[0];
+   if (cbuf->level || cbuf->first_layer || cbuf->last_layer ||
+       cbuf->format != cbuf->texture->format ||
+       !wildcat_vbuf_offscreen_format(cbuf->format))
+      return false;
+   if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
+      return false;
+   return fb->width && fb->height && fb->width <= sw && fb->height <= sh;
+}
+
+static bool
 wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned sw, sh;
 
+   if (wvr->cs.offscreen_target || wildcat_vbuf_fb_is_offscreen(fb))
+      return false;
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
       return false;
    return fb->width == sw && fb->height == sh;
@@ -1442,6 +1503,7 @@ enum wildcat_vbuf_map_result {
    WC_MAP_NO_SCANOUT,		/* nothing is scanning out: no target at all */
    WC_MAP_EMPTY,		/* a zero-sized framebuffer */
    WC_MAP_TOO_BIG,		/* larger than the target, and not stretching */
+   WC_MAP_OFFSCREEN_UNBOUND,	/* FBO must stay in softpipe */
 };
 
 /*
@@ -1457,10 +1519,28 @@ wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
    unsigned scanout_width, scanout_height;
    bool stretch;
 
-   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
-      return WC_MAP_NO_SCANOUT;
    if (!fb->width || !fb->height)
       return WC_MAP_EMPTY;
+
+   if (wildcat_native_mode() == WILDCAT_NATIVE_ON &&
+       wildcat_vbuf_fb_is_offscreen(fb)) {
+      if (!wvr->cs.offscreen_target ||
+          fb->width != wvr->cs.target_width ||
+          fb->height != wvr->cs.target_height)
+         return WC_MAP_OFFSCREEN_UNBOUND;
+      map->target_width = wvr->cs.target_width;
+      map->target_height = wvr->cs.target_height;
+      map->fb_width = fb->width;
+      map->fb_height = fb->height;
+      map->map_width = map->target_width;
+      map->map_height = map->target_height;
+      map->y_off = 0;
+      map->sub_rect = true;
+      return WC_MAP_OK;
+   }
+
+   if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
+      return WC_MAP_NO_SCANOUT;
 
    /*
     * Stretch only when FORCE is set AND the framebuffer really differs: FORCE
@@ -1511,6 +1591,7 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
       }
       return false;
    case WC_MAP_TOO_BIG:
+   case WC_MAP_OFFSCREEN_UNBOUND:
    default:
       /*
        * Larger than the target has nowhere to go.  Rendering only the part
@@ -1520,10 +1601,15 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
       wildcat_drops.drops_framebuffer++;
       if (!wvr->warned_framebuffer) {
          wvr->warned_framebuffer = true;
-         mesa_logw("wildcat: refusing native draw into a %ux%u framebuffer; "
-                   "it does not fit in the render target the kernel binds "
-                   "(set WILDCAT_NATIVE=2 to stretch it onto the screen)\n",
-                   fb->width, fb->height);
+         if (wildcat_vbuf_fb_is_offscreen(fb))
+            mesa_logw("wildcat: keeping unsupported or unbound offscreen "
+                      "%ux%u framebuffer in softpipe\n",
+                      fb->width, fb->height);
+         else
+            mesa_logw("wildcat: refusing native draw into a %ux%u "
+                      "framebuffer; it does not fit in the render target "
+                      "the kernel binds (set WILDCAT_NATIVE=2 to stretch "
+                      "it onto the screen)\n", fb->width, fb->height);
       }
       return false;
    }
@@ -8376,7 +8462,7 @@ wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
 }
 
 /* Fill a mapping already known to be fillable, and writable (see the plan). */
-static void
+static bool
 wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                       const struct wildcat_vbuf_map *map,
                       const unsigned off[4], bool fmt_has_alpha,
@@ -8386,12 +8472,12 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
    const unsigned r_off = off[0], g_off = off[1];
    const unsigned b_off = off[2], a_off = off[3];
    uint8_t *rows = ptr;
-   uint32_t *line;
-   unsigned i;
+   uint32_t *raw;
+   unsigned i, src_top;
 
-   line = malloc((size_t)box->width * 4);
-   if (!line)
-      return;
+   raw = malloc((size_t)box->width * box->height * sizeof(*raw));
+   if (!raw)
+      return false;
    /*
     * Drain our own rendering first.  wildcat_cs_readback() only FLUSHES the
     * command buffer -- it hands the words to the kernel and returns without
@@ -8414,26 +8500,28 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * content in place, exactly as the readback-ioctl error path below does.
     */
    if (wildcat_cs_finish(&wvr->cs)) {
-      free(line);
-      return;
+      free(raw);
+      return false;
+   }
+   /* One userspace round trip for the rectangle.  The kernel already splits
+    * it into bounded 32-row DMA chunks and returns top-first rows.  Issuing an
+    * ioctl per row made an otherwise small FBO stage need hundreds of engine
+    * setup/close chains. */
+   src_top = wvr->last_flip_y ? box->y :
+      map->fb_height - box->y - box->height;
+   if (wildcat_cs_readback(&wvr->cs, 0, box->x, src_top,
+                           box->width, box->height, raw, box->width * 4)) {
+      free(raw);
+      return false;
    }
    for (i = 0; i < box->height; i++) {
-      /* The kernel counts rows from the top of the scanout, and the
-       * sub-rectangle is top-aligned there, so a framebuffer row is a target
-       * row directly.  Whether the resource's row 0 is that same row depends
-       * on the orientation the draw used, so undo exactly that -- mirroring
-       * within the framebuffer, which for a fullscreen one is the scanout. */
-      unsigned src_y = wvr->last_flip_y
-                       ? box->y + i
-                       : map->fb_height - 1 - (box->y + i);
+      /* Whether resource row 0 is the target's first or last returned row
+       * depends on the orientation used by the draw. */
+      unsigned src_row = wvr->last_flip_y ? i : box->height - 1u - i;
+      const uint32_t *line = raw + (size_t)src_row * box->width;
       uint8_t *dst = rows + (size_t)i * transfer->stride;
       unsigned x;
 
-      if (wildcat_cs_readback(&wvr->cs, 0, box->x, src_y, box->width, 1,
-                              line, box->width * 4)) {
-         free(line);
-         return;
-      }
       for (x = 0; x < box->width; x++) {
          uint32_t p = line[x];
 
@@ -8446,13 +8534,14 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
          dst[x * 4 + a_off] = fmt_has_alpha ? (p >> 24) & 0xff : 0xff;
       }
    }
-   free(line);
+   free(raw);
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: read back %ux%u at %u,%u (%s), first pixel "
                 "%02x%02x%02x%02x\n",
                 box->width, box->height, box->x, box->y,
                 wvr->last_flip_y ? "same-row" : "y-mirrored",
                 rows[off[0]], rows[off[1]], rows[off[2]], rows[off[3]]);
+   return true;
 }
 
 /*
@@ -8683,9 +8772,13 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
          *out_transfer = NULL;
          ptr = NULL;
       }
-   } else if (ptr && fill)
-      wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
-                            *out_transfer, ptr);
+   } else if (ptr && fill &&
+              !wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
+                                     *out_transfer, ptr)) {
+      pipe->texture_unmap(pipe, *out_transfer);
+      *out_transfer = NULL;
+      ptr = NULL;
+   }
    if (ptr && requested_write && !wvr->binding_framebuffer) {
       wildcat_vbuf_invalidate_native_color(wvr, resource);
       if (util_format_is_depth_or_stencil(resource->format))
@@ -8726,11 +8819,65 @@ wildcat_set_polygon_stipple(struct pipe_context *pipe,
 static void (*wildcat_fallback_set_framebuffer_state)(
    struct pipe_context *pipe, const struct pipe_framebuffer_state *fb);
 
+/*
+ * Materialise the complete colour attachment while its explicit target is
+ * still selected.  The map goes through wildcat_texture_map(), which performs
+ * FINISH followed by the ordered engine readback and format conversion.  Once
+ * it succeeds the ordinary Gallium resource is authoritative, so sampling it
+ * takes the already-proved texture upload path rather than guessing that the
+ * framebuffer tile layout is sampler-compatible.
+ */
+static bool
+wildcat_vbuf_stage_offscreen_color(struct pipe_context *pipe,
+                                   struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_surface *cbuf;
+   struct pipe_resource *resource;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box;
+   void *ptr;
+
+   if (!wildcat_vbuf_fb_is_offscreen(fb) || !wvr->cs.offscreen_target)
+      return true;
+   cbuf = &fb->cbufs[0];
+   resource = cbuf->texture;
+   if (wvr->native_color != resource)
+      return true;
+
+   box.x = 0;
+   box.y = 0;
+   box.z = cbuf->first_layer;
+   box.width = fb->width;
+   box.height = fb->height;
+   box.depth = 1;
+   ptr = pipe->texture_map(pipe, resource, cbuf->level, PIPE_MAP_READ,
+                           &box, &transfer);
+   if (!ptr) {
+      mesa_logw("wildcat: failed to stage %ux%u offscreen colour target; "
+                "keeping subsequent work in softpipe\n",
+                fb->width, fb->height);
+      return false;
+   }
+   pipe->texture_unmap(pipe, transfer);
+   wildcat_shadow_clear_forget(wvr, resource);
+   wildcat_vbuf_tex_invalidate_resource(wvr, resource);
+   wildcat_vbuf_mark_software_color(wvr, resource);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: staged %ux%u offscreen target for sampling\n",
+                fb->width, fb->height);
+   return true;
+}
+
 static void
 wildcat_set_framebuffer_state(struct pipe_context *pipe,
                               const struct pipe_framebuffer_state *fb)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *old_fb;
+   struct pipe_resource *old_color = NULL, *new_color = NULL;
+   bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
+   bool target_bound = false;
 
    /*
     * The call must always go through: dropping a framebuffer bind would leave
@@ -8745,12 +8892,38 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       return;
    }
 
+   old_fb = &wvr->softpipe->framebuffer;
+   old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
+                   wildcat_vbuf_fb_is_offscreen(old_fb);
+   new_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
+                   wildcat_vbuf_fb_is_offscreen(fb);
+   eligible = wildcat_vbuf_offscreen_eligible(wvr, fb);
+   if (old_offscreen)
+      old_color = old_fb->cbufs[0].texture;
+   if (new_offscreen)
+      new_color = fb->cbufs[0].texture;
+   keep_native = old_offscreen && new_offscreen && old_color == new_color &&
+                 eligible && wvr->cs.offscreen_target &&
+                 wvr->cs.target_width == fb->width &&
+                 wvr->cs.target_height == fb->height;
+
    /*
     * Every batched draw was built for the framebuffer that is bound NOW -- its
     * viewport, its scissor and its target extent.  Get it to the engine before
     * the target moves out from under it.
     */
    (void)wildcat_cs_flush(&wvr->cs);
+
+   if (old_offscreen && !keep_native)
+      staged = wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+
+   if (eligible && staged)
+      target_bound = wildcat_cs_set_target(&wvr->cs, true,
+                                            fb->width, fb->height) == 0;
+   else {
+      (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
+      target_bound = false;
+   }
 
    /*
     * A bind is the one place a mode change reliably becomes visible, so this
@@ -8787,6 +8960,18 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    wvr->binding_framebuffer = true;
    wvr->fallback_set_framebuffer_state(pipe, fb);
    wvr->binding_framebuffer = false;
+
+   /* A new or unsupported offscreen resource starts software-authoritative.
+    * A complete native clear is the only operation that can establish the
+    * kernel reservation without needing its previous pixels; its success path
+    * calls wildcat_vbuf_mark_native_color() and releases this gate. */
+   if (new_offscreen && !(keep_native && target_bound))
+      wildcat_vbuf_mark_software_color(wvr, new_color);
+   if (wildcat_trace_enabled() && fb && fb->nr_cbufs && fb->cbufs[0].texture)
+      mesa_logw("wildcat: framebuffer %ux%u bind %#x -> %s%s\n",
+                fb->width, fb->height, fb->cbufs[0].texture->bind,
+                new_offscreen ? "offscreen" : "display",
+                new_offscreen && !target_bound ? " (software)" : "");
 }
 
 static void
@@ -9025,7 +9210,15 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          wildcat_drops.outside_ns +=
             os_time_get_nano() - wildcat_drops.last_frame_end;
       wildcat_drops.frames++;
-      {
+      if (wvr->cs.offscreen_target) {
+         int64_t t0 = os_time_get_nano();
+
+         /* A pbuffer/FBO is never presented.  Its end-of-frame operation is
+          * the render-finished boundary; SUBMIT_SWAP is display policy and an
+          * explicit target has no front/back pair. */
+         (void)wildcat_cs_finish(&wvr->cs);
+         wildcat_drops.finish_ns += os_time_get_nano() - t0;
+      } else {
          int64_t t0 = os_time_get_nano();
 
          wildcat_cs_swap(&wvr->cs);

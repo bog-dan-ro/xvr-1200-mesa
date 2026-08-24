@@ -192,12 +192,13 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    /*
     * PERSISTENT COUGAR REGISTERS MUST BE CLAIMED, NOT ASSUMED.
     *
-    * Cougar register 7's stipple field and CG_DLCTRL's ROP have no enable bit:
-    * they stay latched in the device until something rewrites them, and they
-    * outlive the PROCESS that set them.  The "prev" trackers exist so a frame
-    * that stops using one still writes it once -- but a fresh context starting
-    * with prev = false believes the register is already at its default and
-    * emits nothing, so it silently INHERITS whatever the last client left.
+    * Cougar register 7's stipple field, CG_DLCTRL's ROP and the two texture
+    * combiner records have no per-process lifetime: they stay latched in the
+    * device until something rewrites them, and outlive the PROCESS that set
+    * them.  The "prev" trackers exist so a frame that stops using one still
+    * writes it once -- but a fresh context starting with prev = false believes
+    * the register is already at its default and emits nothing, so it silently
+    * INHERITS whatever the last client left.
     *
     * Measured, on 2026-08-22: `probe/glwcstipple` exits with a stipple armed,
     * and every GL client started after it in the same X session then had its
@@ -207,11 +208,24 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * was sticky across processes and survived until something rewrote the
     * register.  The gate caught it; nothing else could have.
     *
-    * So start both trackers ARMED.  The first frame of every context then
-    * writes the register to its known default whether or not this client wants
-    * the feature, which costs two words once per process and makes the state
+    * Measured again on 2026-08-24: `probe/glwctexenv` left a GL_BLEND combiner
+    * live, and the next fresh untextured GLX pbuffer returned 1ae64dcc instead
+    * of its d050a0ff triangle until the module was reloaded.  The enabled ->
+    * disabled texture frame is the proved explicit teardown for both 0x6d
+    * records.
+    *
+    * So start all three trackers ARMED.  The first frame of every context then
+    * writes each persistent register group to its known default whether or not
+    * this client wants the feature.  That one-time cost makes the state
     * something we own rather than something we hope about.
     */
+   cs->texture.prev_enabled = 1;
+   /* `prev_enabled` also participates in the register-27 transition gate.
+    * A fresh context does not know the persistent wrap nibble either, so do
+    * not let calloc's zero make an initial clamp-to-border draw look unchanged.
+    * The first emitted texture block replaces this sentinel with the real
+    * value; an initially untextured block replaces it with zero. */
+   cs->texture.prev_wrap = ~0u;
    cs->poly_stipple.prev_enabled = 1;
    cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
@@ -233,6 +247,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       info->abi_major == 1 && info->abi_minor >= 34;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
+   cs->offscreen_target_supported =
+      features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
    /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
     * texture at address 0 and answers a second ALLOC with -EBUSY, so the
     * resident set above has to collapse to a single slot there. */
@@ -638,6 +654,8 @@ wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
 void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
+   if (cs->offscreen_target)
+      (void)wildcat_cs_set_target(cs, false, 0, 0);
    if (cs->bo_map) {
       munmap(cs->bo_map, cs->bo_map_size);
       cs->bo_map = NULL;
@@ -1562,6 +1580,68 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
       return ret;
    }
    cs->double_buffered = enable;
+   return 0;
+}
+
+int
+wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
+                      uint32_t width, uint32_t height)
+{
+   struct drm_wildcat_target target = {0};
+   int ret;
+
+   if (!cs->offscreen_target_supported) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+   if (offscreen) {
+      if (!width || !height) {
+         errno = EINVAL;
+         return -1;
+      }
+      if (cs->offscreen_target && cs->target_width == width &&
+          cs->target_height == height)
+         return 0;
+   } else {
+      if (width || height) {
+         errno = EINVAL;
+         return -1;
+      }
+      if (!cs->offscreen_target)
+         return 0;
+   }
+
+   if (wildcat_cs_submit_disabled()) {
+      cs->offscreen_target = offscreen;
+      cs->target_width = offscreen ? width : 0;
+      cs->target_height = offscreen ? height : 0;
+      cs->render_pending = false;
+      return 0;
+   }
+   if (offscreen && wildcat_cs_set_double_buffer(cs, false))
+      return -1;
+   /* The resource switch is an ordering boundary even though the kernel also
+    * drains defensively: userspace owns the queued batch and its render fence. */
+   if (wildcat_cs_finish(cs))
+      return -1;
+
+   target.size = sizeof(target);
+   target.op = offscreen ? DRM_WILDCAT_TARGET_OFFSCREEN :
+                           DRM_WILDCAT_TARGET_DISPLAY;
+   target.width = offscreen ? width : 0;
+   target.height = offscreen ? height : 0;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TARGET, &target);
+   if (ret) {
+      mesa_logw("wildcat: TARGET/%s %ux%u failed: %s\n",
+                offscreen ? "OFFSCREEN" : "DISPLAY", width, height,
+                strerror(errno));
+      return ret;
+   }
+
+   cs->offscreen_target = offscreen;
+   cs->target_width = offscreen ? width : 0;
+   cs->target_height = offscreen ? height : 0;
+   cs->render_pending = false;
    return 0;
 }
 

@@ -169,6 +169,13 @@ struct wildcat_cs {
    bool double_buffer_supported;
    bool double_buffered;
    bool warned_double_buffer;
+   /* ABI 1.36: one file-owned explicit colour target.  Dimensions are kept
+    * here because every viewport/readback decision must agree with the exact
+    * target the kernel selected, not merely with the current Gallium surface. */
+   bool offscreen_target_supported;
+   bool offscreen_target;
+   uint32_t target_width;
+   uint32_t target_height;
    /* Bytes of texture memory the kernel will hand out (ABI 1.15); 0 means the
     * kernel is older and only one texture can be live, at address 0. */
    uint64_t tex_pool_bytes;
@@ -471,6 +478,12 @@ int wildcat_cs_swap(struct wildcat_cs *cs);
 
 /* Per-client double buffering; best effort, see wildcat_cs.c. */
 int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
+
+/* Select the live display or a bounded kernel-owned offscreen target.  Target
+ * switches are render-finished boundaries and OFFSCREEN disables the display
+ * double buffer first. */
+int wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
+                          uint32_t width, uint32_t height);
 
 /* Typed full-target clear.  `buffers` uses DRM_WILDCAT_CLEAR_* bits; `argb`
  * and `color_mask` are canonical AARRGGBB for ABI 1.20, and `depth` is
