@@ -68,6 +68,7 @@
 #include "softpipe/sp_context.h"
 #include "softpipe/sp_query.h"
 #include "softpipe/sp_state.h"
+#include "softpipe/sp_tile_cache.h"
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_parse.h"
 /* softpipe_resource(): its `timestamp` field is the write counter the resident
@@ -417,7 +418,9 @@ struct wildcat_vbuf_render {
 
    /* Depth ownership mirrors color ownership.  Hardware depth has a separate
     * allocation from the softpipe resource, so every consumer must know which
-    * copy contains the newest samples. */
+    * copy contains the newest samples.  These two pointers describe DEPTH
+    * only; stencil has its own authority below.  A packed Gallium resource may
+    * legitimately have hardware-owned stencil beside software-owned depth. */
    struct pipe_resource *native_depth;
    struct pipe_resource *software_depth;
    /*
@@ -435,7 +438,8 @@ struct wildcat_vbuf_render {
     *
     * So this is set only by an operation that actually put stencil on the
     * hardware -- a native stencil clear, or a native draw whose stencil
-    * operations write -- and dropped whenever software writes the zs resource.
+    * operations write -- and dropped only when software writes the stencil
+    * plane (or an untyped packed-ZS write might have done so).
     * wildcat_depth_readback_fill() reads the stencil half only while it holds.
     */
    struct pipe_resource *native_stencil;
@@ -661,6 +665,7 @@ static struct {
    unsigned soft_texture_program;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
+   unsigned soft_stencil_depth_equal;
    unsigned soft_owned_color;
    unsigned soft_owned_depth;
    unsigned untextured_draws;
@@ -729,7 +734,9 @@ static void wildcat_report_drops(void)
        !wildcat_drops.soft_second_color && !wildcat_drops.soft_fog &&
        !wildcat_drops.soft_fog_declined && !wildcat_drops.soft_blend_equation &&
        !wildcat_drops.soft_texture_program && !wildcat_drops.soft_shader_depth &&
-       !wildcat_drops.soft_samples_depth && !wildcat_drops.soft_owned_color &&
+       !wildcat_drops.soft_samples_depth &&
+       !wildcat_drops.soft_stencil_depth_equal &&
+       !wildcat_drops.soft_owned_color &&
        !wildcat_drops.soft_owned_depth)
       return;
    {
@@ -853,12 +860,14 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
+       wildcat_drops.soft_stencil_depth_equal ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth ||
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
                 "texture-program=%u "
-                "shader-depth=%u depth-sampler=%u sw-owned-color=%u "
+                "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
+                "sw-owned-color=%u "
                 "sw-owned-depth=%u; fog dropped on the draw module=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
                 wildcat_drops.soft_poly_stipple,
@@ -868,6 +877,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_texture_program,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
+                wildcat_drops.soft_stencil_depth_equal,
                 wildcat_drops.soft_owned_color,
                 wildcat_drops.soft_owned_depth,
                 wildcat_drops.soft_fog_declined);
@@ -1036,36 +1046,18 @@ wildcat_texenv_enabled(void)
 }
 
 /*
- * Hardware stencil test, ABI 1.34 -- DEFAULT OFF, and the reason is a driver
- * integration blocker, not the hardware.
+ * Hardware stencil test, ABI 1.34.
  *
- * The registers, the clear and the readback are all proved and exercised:
- * tests/wc3dstencil is 61 PASS through the ioctl and probe/glwcstencil is 78
- * PASS through GL.  What is NOT solved is the ownership of the zs shadow:
+ * Depth and stencil authority are separate even when Gallium packs them into
+ * one resource.  wildcat_depth_readback_plan() snapshots which of the two
+ * hardware planes is authoritative for each accepted map, and every supported
+ * software consumer synchronises that map before touching the shadow.  A
+ * stencil-only clear therefore does not need native depth ownership, and the
+ * clear can omit softpipe's lazy stencil fill without a later write-map
+ * revoking the ownership it just established.
  *
- *   - hardware stencil testing needs the hardware planes initialised, which
- *     needs the hardware to take glClear(GL_STENCIL_BUFFER_BIT);
- *   - a software reader that the readback PLAN declines -- it requires the bound
- *     zsbuf, the scanout target, no stretch, an in-bounds rect and native depth
- *     ownership -- reads softpipe's shadow instead, so the shadow must also be
- *     filled.  Skipping that fill cost 13 piglit tests (masked-clear,
- *     stencil-drawpixels, draw-pixels, every depthstencil-default_fb-*);
- *   - but softpipe's zs clear is LAZY: its write-map lands at the next flush,
- *     after wildcat_clear() has marked native ownership, and that map revokes it
- *     exactly as `binding_framebuffer` was introduced to prevent for another
- *     case.  Measured: probe/glwcstencil still reported 78 PASS while diverting
- *     68 of 69 draws to softpipe -- passing on the CPU, which is the trap
- *     00_COMMON warns about.
- *
- * Filling the shadow and owning the planes are therefore mutually exclusive
- * under the current two-state ownership model.  The way out is to make EVERY zs
- * reader go through the readback so the shadow is never consulted, which means
- * widening wildcat_depth_readback_plan() -- a real piece of design, not a patch.
- *
- * So the feature ships complete and off.  WILDCAT_STENCIL=1 turns it on for that
- * work; with it off the stencil clear also stays in software, which is byte-for
- * byte the pre-1.34 behaviour.
- * findings/phase8_go_wild/A2_A3_done_2026-08-22.md.
+ * WILDCAT_STENCIL=0 remains the exact pre-1.34 reference arm.
+ * findings/phase8_go_wild/enablement/A2_A3_stencil_ownership.md.
  */
 static bool
 wildcat_stencil_enabled(void)
@@ -1073,7 +1065,7 @@ wildcat_stencil_enabled(void)
    static int cached = -1;
 
    if (cached < 0)
-      cached = debug_get_bool_option("WILDCAT_STENCIL", false);
+      cached = debug_get_bool_option("WILDCAT_STENCIL", true);
    return cached != 0;
 }
 
@@ -1547,29 +1539,15 @@ wildcat_vbuf_draw_writes_color(struct wildcat_vbuf_render *wvr)
    return fb->nr_cbufs && fb->cbufs[0].texture && mask;
 }
 
-/*
- * "Uses the zs resource."  ABI 1.34 folds the STENCIL test in, because it reads
- * the same resource and the ownership flags are per resource: a stencil-only
- * draw that did not count here would leave the zs surface marked native while a
- * software draw had just written its shadow, or the reverse.  The name is kept
- * for the depth callers; there is one zs attachment and one pair of flags.
- */
 static bool
 wildcat_vbuf_draw_uses_depth(struct wildcat_vbuf_render *wvr)
 {
    const struct softpipe_context *sp = wvr->softpipe;
    const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
 
-   return sp->framebuffer.zsbuf.texture && dsa &&
-          (dsa->depth_enabled || dsa->stencil[0].enabled);
+   return sp->framebuffer.zsbuf.texture && dsa && dsa->depth_enabled;
 }
 
-/*
- * ...and writes it.  A stencil test writes whenever any of its three operations
- * is not KEEP and its write mask lets something through -- GL_KEEP with a zero
- * mask is a pure read, which is what a masking pass does after it has built the
- * mask, and treating that as a write would move ownership for nothing.
- */
 static bool
 wildcat_vbuf_draw_writes_depth(struct wildcat_vbuf_render *wvr)
 {
@@ -1578,9 +1556,28 @@ wildcat_vbuf_draw_writes_depth(struct wildcat_vbuf_render *wvr)
 
    if (!wildcat_vbuf_draw_uses_depth(wvr))
       return false;
-   if (dsa->depth_enabled && dsa->depth_writemask)
-      return true;
-   return dsa->stencil[0].enabled && dsa->stencil[0].writemask &&
+   return dsa->depth_writemask;
+}
+
+static bool
+wildcat_vbuf_draw_uses_stencil(struct wildcat_vbuf_render *wvr)
+{
+   const struct softpipe_context *sp = wvr->softpipe;
+   const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
+
+   return sp->framebuffer.zsbuf.texture && dsa && dsa->stencil[0].enabled;
+}
+
+/* A stencil test writes whenever any of its three operations is not KEEP and
+ * its write mask lets something through.  KEEP with a zero mask is a pure read,
+ * which is what a masking pass does after it has built the mask. */
+static bool
+wildcat_vbuf_draw_writes_stencil(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_depth_stencil_alpha_state *dsa =
+      wvr->softpipe->depth_stencil;
+
+   return wildcat_vbuf_draw_uses_stencil(wvr) && dsa->stencil[0].writemask &&
           (dsa->stencil[0].fail_op != PIPE_STENCIL_OP_KEEP ||
            dsa->stencil[0].zfail_op != PIPE_STENCIL_OP_KEEP ||
            dsa->stencil[0].zpass_op != PIPE_STENCIL_OP_KEEP);
@@ -1627,7 +1624,6 @@ wildcat_vbuf_mark_native_depth(struct wildcat_vbuf_render *wvr)
       pipe_resource_reference(&wvr->native_depth, resource);
       if (wvr->software_depth == resource)
          pipe_resource_reference(&wvr->software_depth, NULL);
-   pipe_resource_reference(&wvr->native_stencil, NULL);
    }
 }
 
@@ -1662,8 +1658,24 @@ wildcat_vbuf_mark_software_depth(struct wildcat_vbuf_render *wvr,
    pipe_resource_reference(&wvr->software_depth, resource);
    if (wvr->native_depth == resource)
       pipe_resource_reference(&wvr->native_depth, NULL);
-   /* Software owns the whole zs resource from here, stencil included. */
+}
+
+static void
+wildcat_vbuf_mark_software_stencil(struct wildcat_vbuf_render *wvr,
+                                   struct pipe_resource *resource)
+{
+   if (!resource)
+      return;
    wildcat_vbuf_invalidate_native_stencil(wvr, resource);
+}
+
+/* An untyped write-map of a packed ZS resource might modify either plane. */
+static void
+wildcat_vbuf_mark_software_zs(struct wildcat_vbuf_render *wvr,
+                              struct pipe_resource *resource)
+{
+   wildcat_vbuf_mark_software_depth(wvr, resource);
+   wildcat_vbuf_mark_software_stencil(wvr, resource);
 }
 
 static void
@@ -1672,15 +1684,11 @@ wildcat_vbuf_invalidate_native_depth(struct wildcat_vbuf_render *wvr,
 {
    if (!resource || wvr->native_depth == resource)
       pipe_resource_reference(&wvr->native_depth, NULL);
-   wildcat_vbuf_invalidate_native_stencil(wvr, resource);
 }
 
 static void
 wildcat_vbuf_mark_native_outputs(struct wildcat_vbuf_render *wvr)
 {
-   const struct pipe_depth_stencil_alpha_state *dsa =
-      wvr->softpipe->depth_stencil;
-
    if (wildcat_vbuf_draw_writes_color(wvr))
       wildcat_vbuf_mark_native_color(wvr);
    if (wildcat_vbuf_draw_writes_depth(wvr))
@@ -1690,10 +1698,7 @@ wildcat_vbuf_mark_native_outputs(struct wildcat_vbuf_render *wvr)
     * operation that is not KEEP with a mask that lets something through.  A
     * draw that writes DEPTH says nothing about the stencil planes.
     */
-   if (dsa && dsa->stencil[0].enabled && dsa->stencil[0].writemask &&
-       (dsa->stencil[0].fail_op != PIPE_STENCIL_OP_KEEP ||
-        dsa->stencil[0].zfail_op != PIPE_STENCIL_OP_KEEP ||
-        dsa->stencil[0].zpass_op != PIPE_STENCIL_OP_KEEP))
+   if (wildcat_vbuf_draw_writes_stencil(wvr))
       wildcat_vbuf_mark_native_stencil(wvr);
 }
 
@@ -5205,7 +5210,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
             }
          }
          mesa_logw("wildcat: frame %u batch %u: %u verts x[%.3f %.3f] "
-                   "y[%.3f %.3f] z[%.4f %.4f] rgb[%.2f %.2f %.2f] a=%.2f tex=%d %ux%u@%#x "
+                   "y[%.3f %.3f] z[%.9g %.9g] rgb[%.2f %.2f %.2f] a=%.2f tex=%d %ux%u@%#x "
                    "s[%.3f %.3f] t[%.3f %.3f] blend=%d %d/%d func=%d "
                    "atest=%d/%d depth=%d/%d/%d\n",
                    wildcat_drops.frames, wildcat_drops.draws_submitted, chunk,
@@ -7407,8 +7412,8 @@ wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
 }
 
 static void
-wildcat_vbuf_sync_native_depth(struct pipe_context *pipe,
-                               struct wildcat_vbuf_render *wvr)
+wildcat_vbuf_sync_native_zs(struct pipe_context *pipe,
+                            struct wildcat_vbuf_render *wvr)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    struct pipe_resource *resource = fb->zsbuf.texture;
@@ -7416,8 +7421,14 @@ wildcat_vbuf_sync_native_depth(struct pipe_context *pipe,
    struct pipe_box box;
    void *ptr;
 
-   if (!resource || wvr->native_depth != resource)
+   if (!resource || (wvr->native_depth != resource &&
+                     wvr->native_stencil != resource))
       return;
+   /* Cached tiles predate the native writes we are about to read back.  Flush
+    * any genuinely software-dirty content and invalidate every cache entry so
+    * the next softpipe access reloads the refreshed transfer backing. */
+   if (wvr->softpipe->zsbuf_cache)
+      sp_flush_tile_cache(wvr->softpipe->zsbuf_cache);
    box.x = 0;
    box.y = 0;
    box.z = fb->zsbuf.first_layer;
@@ -7506,11 +7517,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * The extra condition is the OWNERSHIP boundary, and it is the reason
        * this needed a kernel readback rather than just a register: the
        * hardware's stencil planes and softpipe's shadow zs surface are two
-       * copies, and a draw may only use the hardware ones while the shadow is
-       * not the authority.  `software_depth` below already tracks exactly that
-       * for the zs resource as a whole, so stencil rides it; what ABI 1.34 adds
-       * is DRM_WILDCAT_READBACK_STENCIL, which lets the shadow be refreshed
-       * from the planes instead of the resource being stuck software-owned.
+       * copies, and a draw may only use the hardware ones while those planes
+       * are authoritative.  Depth and stencil ownership are independent;
+       * DRM_WILDCAT_READBACK_STENCIL lets a software consumer refresh the
+       * stencil half without requiring the depth half to be native too.
        *
        * Two-sided stencil is GL 2.0 and stays here: the hardware has one state
        * tuple, so there is nothing to express it with.
@@ -7589,9 +7599,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                                      blend->rt[0].alpha_func;
       bool samples_depth;
       bool shader_writes_depth;
+      bool stencil_depth_equal;
       bool second_color, fog, texture_program, other_divert;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
+      bool uses_stencil = wildcat_vbuf_draw_uses_stencil(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
+      bool writes_stencil = wildcat_vbuf_draw_writes_stencil(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
       bool software_depth = uses_depth && fb->zsbuf.texture &&
@@ -7605,6 +7618,23 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
+      /*
+       * Fail closed for the one combined state whose two proved depth
+       * producers cannot agree bit-for-bit.  RHEL3's viewport writes
+       * ZScale/ZCenter as float values derived from dwDepthMaxValue
+       * 0xffffff00.  A fragment at window z=0.75 therefore rounds in the
+       * geometry pipeline to 0xbfffff00, while the typed CLEAR's exact UNORM32
+       * scaling writes 0xbfffff40.  Measured on the Blade: LESS passes, EQUAL
+       * fails, and forcing ALWAYS passes the otherwise identical
+       * depthstencil-default_fb-clear draw.
+       *
+       * This is not a stencil-register limitation, and the native stencil
+       * oracle uses depth ALWAYS.  Only a stencil draw that also depends on
+       * depth EQUAL takes this fallback.  The ZS sync below refreshes both
+       * independently-owned planes before softpipe compares them.
+       */
+      stencil_depth_equal = uses_stencil && uses_depth && dsa &&
+                            dsa->depth_func == PIPE_FUNC_EQUAL;
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
@@ -7648,8 +7678,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       other_divert = logicop || stencil || poly_stipple || second_color ||
                      blend_equation_split || texture_program ||
-                     shader_writes_depth || samples_depth || software_color ||
-                     software_depth;
+                     shader_writes_depth || samples_depth ||
+                     stencil_depth_equal || software_color || software_depth;
 
       /*
        * The geometry path is attempted HERE, before the divert decision rather
@@ -7715,6 +7745,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_shader_depth++;
          if (samples_depth)
             wildcat_drops.soft_samples_depth++;
+         if (stencil_depth_equal)
+            wildcat_drops.soft_stencil_depth_equal++;
          if (software_color)
             wildcat_drops.soft_owned_color++;
          if (software_depth)
@@ -7728,12 +7760,14 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                          "stencil=%d poly-stipple=%d second-color=%d "
                          "texture-program=%d "
                          "shader-depth=%d depth-sampler=%d "
+                         "stencil-depth-equal=%d "
                          "sw-owned-color=%d sw-owned-depth=%d "
                          "(%u draws submitted natively before it)\n",
                          logicop, stencil, poly_stipple, second_color,
                          texture_program,
-                         shader_writes_depth, samples_depth, software_color,
-                         software_depth, wildcat_drops.draws_submitted);
+                         shader_writes_depth, samples_depth,
+                         stencil_depth_equal, software_color, software_depth,
+                         wildcat_drops.draws_submitted);
             }
          }
 
@@ -7746,9 +7780,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           */
          (void)wildcat_cs_flush(&wvr->cs);
 
-         if (uses_depth && wvr->native_depth == fb->zsbuf.texture)
-            wildcat_vbuf_sync_native_depth(pipe, wvr);
-         else if (uses_depth)
+         if ((uses_depth || uses_stencil || shader_writes_depth) &&
+             (wvr->native_depth == fb->zsbuf.texture ||
+              wvr->native_stencil == fb->zsbuf.texture))
+            wildcat_vbuf_sync_native_zs(pipe, wvr);
+         else if (uses_depth || shader_writes_depth)
             wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
 
          /* A logic operation reads and modifies destination color, so it must
@@ -7815,8 +7851,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_vbuf_tex_invalidate_resource(wvr, color);
             wildcat_vbuf_mark_software_color(wvr, color);
          }
-         if (writes_depth)
+         if (writes_depth || shader_writes_depth)
             wildcat_vbuf_mark_software_depth(wvr, fb->zsbuf.texture);
+         if (writes_stencil)
+            wildcat_vbuf_mark_software_stencil(wvr, fb->zsbuf.texture);
          return;
       }
    }
@@ -7931,13 +7969,19 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
     * mask clears nothing, so software can have it.
     */
    if ((buffers & PIPE_CLEAR_STENCIL) &&
-       (!wvr->cs.stencil_supported || !wildcat_stencil_enabled()))
+       (!wvr->cs.stencil_supported ||
+        !wvr->cs.stencil_readback_supported ||
+        !wildcat_stencil_enabled()))
       WILDCAT_CLEAR_SKIP("kernel has no ABI 1.34 stencil feature");
    if ((buffers & PIPE_CLEAR_STENCIL) && !(stencil_clear_mask & 0xff))
       WILDCAT_CLEAR_SKIP("stencil clear fully masked out");
    if ((buffers & PIPE_CLEAR_STENCIL) &&
        !wvr->softpipe->framebuffer.zsbuf.texture)
       WILDCAT_CLEAR_SKIP("stencil requested but the framebuffer has no zsbuf");
+   if ((buffers & (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL)) ==
+          (PIPE_CLEAR_DEPTH | PIPE_CLEAR_STENCIL) &&
+       wildcat_shadow_depth_enabled())
+      WILDCAT_CLEAR_SKIP("combined ZS clear requested with shadow-depth mode");
    if (!softpipe_check_render_cond(wvr->softpipe))
       WILDCAT_CLEAR_SKIP("render condition");
    if ((buffers & PIPE_CLEAR_COLOR0) &&
@@ -7953,6 +7997,20 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
       WILDCAT_CLEAR_SKIP("no usable render target");
    target_width = map.target_width;
    target_height = map.target_height;
+   /* Once hardware owns stencil, every supported software consumer gets the
+    * authoritative plane through readback.  Do not create ownership that the
+    * readback plan could never service: stretched targets, mip/layer surfaces
+    * and non-stencil formats remain wholly in softpipe. */
+   if (buffers & PIPE_CLEAR_STENCIL) {
+      const struct pipe_surface *zs = &wvr->softpipe->framebuffer.zsbuf;
+      const struct util_format_description *desc =
+         util_format_description(zs->texture->format);
+
+      if (!map.sub_rect || zs->level || zs->first_layer || zs->last_layer ||
+          zs->format != zs->texture->format || !desc ||
+          !util_format_has_stencil(desc))
+         WILDCAT_CLEAR_SKIP("stencil surface has no exact readback mapping");
+   }
    /*
     * The typed CLEAR always covers the whole target, so a scissor is only
     * harmless when it covers the whole framebuffer.  That is the case
@@ -7991,48 +8049,19 @@ software_clear:
        */
       unsigned sw_buffers = buffers;
 
-      /*
-       * ...and the DEPTH shadow fill is dropped only for a clear that carries
-       * NO stencil.
-       *
-       * Before ABI 1.34 a glClear(DEPTH|STENCIL) failed the "plain colour and/or
-       * depth" gate above, so the whole clear -- depth included -- went to
-       * software and this deferral never ran for that shape.  Letting the
-       * hardware take the combined clear silently extended the deferral to a
-       * path it had never been validated on, and `fbo-depthstencil default_fb
-       * drawpixels 24_8` reads depth back as 0.0 where it wrote 0.25: 14884
-       * failures, with every draw already on softpipe and nothing rejected.
-       *
-       * The deferral is a measured optimisation for the HOT path -- ioquake3
-       * clears depth alone, once per view, and the fill was 14.1% of a frame.
-       * A clear carrying stencil is not that path, so it keeps the software fill
-       * and the pre-1.34 behaviour with it.  WILDCAT_STENCIL=0 vs =1 on one
-       * build is what localised this.
-       */
       if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH) &&
-          !(buffers & PIPE_CLEAR_STENCIL) &&
           !wildcat_shadow_depth_enabled())
          sw_buffers &= ~(unsigned)PIPE_CLEAR_DEPTH;
       /*
-       * THE STENCIL SHADOW IS DELIBERATELY STILL CLEARED, unlike depth's.
-       *
-       * Depth's fill can be dropped because every software consumer of hardware
-       * depth goes through wildcat_depth_readback_fill(), so the shadow is
-       * refreshed on demand.  Stencil has no such guarantee: that fill only runs
-       * when the readback PLAN accepts (the bound zsbuf, the scanout target, no
-       * stretch, an in-bounds rect, depth natively owned), and a reader the plan
-       * declines gets the shadow as it stands.
-       *
-       * Dropping it cost 13 piglit tests -- masked-clear, stencil-drawpixels,
-       * draw-pixels and every depthstencil-default_fb-* -- which is measured, not
-       * theoretical: WILDCAT_STENCIL=0 passed and =1 failed on the same build.
-       * masked-clear does not use the stencil TEST at all, which is what pinned
-       * it on the clear rather than on the draw path.
-       *
-       * So the hardware planes get the clear value for native stencil draws AND
-       * softpipe's shadow gets it for everyone else.  Same reasoning, and the
-       * same wording, as the colour shadow above.
+       * The accepted stencil target is pixel-exact and every supported zs reader
+       * now refreshes each hardware-owned plane independently.  Keeping the
+       * softpipe stencil clear would be actively wrong: softpipe performs it
+       * lazily, and its later write-map would revoke the native ownership this
+       * clear is about to establish.  Unsupported surfaces were rejected above,
+       * before either owner changed.
        */
+      if (hw_clear_ok && (buffers & PIPE_CLEAR_STENCIL))
+         sw_buffers &= ~(unsigned)PIPE_CLEAR_STENCIL;
       /*
        * A masked clear is never deferred.  A deferral can end up being run
        * against a resource that is no longer the bound framebuffer, and the
@@ -8045,6 +8074,15 @@ software_clear:
           (color_clear_mask & PIPE_MASK_RGBA) == PIPE_MASK_RGBA &&
           !wildcat_shadow_color_enabled())
          sw_buffers &= ~(unsigned)PIPE_CLEAR_COLOR0;
+      /* A software clear preserves the packed resource's unselected plane.
+       * Refresh any hardware-owned half before softpipe makes that preservation
+       * decision, otherwise a depth-only clear can preserve stale stencil (or
+       * vice versa). */
+      if (!hw_clear_ok && (sw_buffers & (PIPE_CLEAR_DEPTH |
+                                        PIPE_CLEAR_STENCIL)) &&
+          (wvr->native_depth == wvr->softpipe->framebuffer.zsbuf.texture ||
+           wvr->native_stencil == wvr->softpipe->framebuffer.zsbuf.texture))
+         wildcat_vbuf_sync_native_zs(pipe, wvr);
       if (sw_buffers)
          wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
                              stencil_clear_mask, scissor_state, color, depth,
@@ -8070,6 +8108,9 @@ software_clear:
                wvr, wvr->softpipe->framebuffer.cbufs[0].texture);
          if (sw_buffers & PIPE_CLEAR_DEPTH)
             wildcat_vbuf_mark_software_depth(
+               wvr, wvr->softpipe->framebuffer.zsbuf.texture);
+         if (sw_buffers & PIPE_CLEAR_STENCIL)
+            wildcat_vbuf_mark_software_stencil(
                wvr, wvr->softpipe->framebuffer.zsbuf.texture);
          return;
       }
@@ -8104,6 +8145,14 @@ software_clear:
                 target_width, target_height,
                 clear_buffers, argb, color_mask, depth_unorm,
                 stencil & 0xff, stencil_clear_mask & 0xff, alpha_buffer);
+   /* Finish and invalidate softpipe's packed-ZS tiles before the hardware
+    * changes either plane.  Otherwise a tile cached before this clear can later
+    * bypass the freshly read-back backing store, and a lazy clear flag can be
+    * materialized after native ownership was established. */
+   if ((clear_buffers & (DRM_WILDCAT_CLEAR_DEPTH |
+                         DRM_WILDCAT_CLEAR_STENCIL)) &&
+       wvr->softpipe->zsbuf_cache)
+      sp_flush_tile_cache(wvr->softpipe->zsbuf_cache);
    {
       int ret = wildcat_cs_clear(&wvr->cs, clear_buffers, argb, depth_unorm,
                                  color_mask, alpha_buffer, stencil,
@@ -8124,9 +8173,16 @@ software_clear:
       if (clear_buffers & DRM_WILDCAT_CLEAR_STENCIL) {
          if (!ret)
             wildcat_vbuf_mark_native_stencil(wvr);
-         else
-            wildcat_vbuf_invalidate_native_stencil(
+         else {
+            /* The software clear was deliberately omitted above.  The ioctl
+             * did not establish hardware authority, so execute that exact
+             * stencil clear now and keep the plane software-owned. */
+            wvr->fallback_clear(pipe, PIPE_CLEAR_STENCIL, 0,
+                                stencil_clear_mask, scissor_state, color,
+                                depth, stencil);
+            wildcat_vbuf_mark_software_stencil(
                wvr, wvr->softpipe->framebuffer.zsbuf.texture);
+         }
       }
       if (clear_buffers & DRM_WILDCAT_CLEAR_DEPTH) {
          if (!ret) {
@@ -8265,24 +8321,43 @@ static bool
 wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
                             struct pipe_resource *resource, unsigned level,
                             const struct pipe_box *box,
-                            struct wildcat_vbuf_map *map)
+                            struct wildcat_vbuf_map *map, bool *read_depth,
+                            bool *read_stencil)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    const struct util_format_description *desc;
+   bool depth, stencil;
 
-   if (!wvr->cs.depth_readback_supported || level || !box)
+   *read_depth = false;
+   *read_stencil = false;
+   if (!box || fb->zsbuf.texture != resource)
       return false;
-   if (fb->zsbuf.texture != resource || wvr->native_depth != resource)
+   /* The hardware target represents exactly this bound surface.  A different
+    * mip or layer has no proved address correspondence to the display-owned
+    * depth/stencil allocations, even when it shares the pipe_resource. */
+   if (level != fb->zsbuf.level || level || fb->zsbuf.first_layer ||
+       fb->zsbuf.last_layer || box->z != (int)fb->zsbuf.first_layer ||
+       box->depth != 1 || fb->zsbuf.format != resource->format)
       return false;
    desc = util_format_description(resource->format);
-   if (!desc || !util_format_has_depth(desc))
+   if (!desc)
+      return false;
+   depth = util_format_has_depth(desc) &&
+           wvr->cs.depth_readback_supported &&
+           wvr->native_depth == resource;
+   stencil = util_format_has_stencil(desc) &&
+             wvr->cs.stencil_readback_supported &&
+             wvr->native_stencil == resource;
+   /* Depth and stencil are independent authorities.  In particular, a
+    * stencil-only clear must be readable without inventing depth ownership. */
+   if (!depth && !stencil)
       return false;
    if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
       return false;
    if (!map->sub_rect) {
       if (!wvr->warned_depth_readback) {
          wvr->warned_depth_readback = true;
-         mesa_logw("wildcat: not reading back stretched hardware depth for "
+         mesa_logw("wildcat: not reading back stretched hardware ZS for "
                    "a %ux%u framebuffer on the %ux%u target\n",
                    map->fb_width, map->fb_height,
                    map->target_width, map->target_height);
@@ -8291,8 +8366,12 @@ wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
    }
    if (box->x < 0 || box->y < 0 || box->width <= 0 || box->height <= 0 ||
        box->x + box->width > map->fb_width ||
-       box->y + box->height > map->fb_height)
+       box->y + box->height > map->fb_height ||
+       box->x + box->width > (int)u_minify(resource->width0, level) ||
+       box->y + box->height > (int)u_minify(resource->height0, level))
       return false;
+   *read_depth = depth;
+   *read_stencil = stencil;
    return true;
 }
 
@@ -8383,41 +8462,21 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
  * ABI 1.34 adds the STENCIL half, and it is what makes hardware stencil
  * CORRECT rather than merely fast: the hardware planes and this shadow are two
  * copies of the same GL buffer, and every software consumer -- a diverted draw,
- * glReadPixels(GL_STENCIL_INDEX), a blit -- reads the shadow.  Without a way to
- * refresh it the shadow would go stale the moment a native draw wrote stencil,
- * silently, with no way back.  So the two reads happen together, and a format
- * carrying stencil that cannot be read is a failure rather than a partial fill.
+ * glReadPixels(GL_STENCIL_INDEX), a blit -- reads the shadow.  The plan snapshots
+ * depth and stencil authority separately; this fill updates exactly the native
+ * halves and preserves the software-owned half of a packed resource.
  */
 static bool
 wildcat_depth_readback_fill(struct wildcat_vbuf_render *wvr,
                             const struct wildcat_vbuf_map *map,
+                            bool want_depth, bool want_stencil,
                             const struct pipe_box *box,
                             struct pipe_transfer *transfer, void *ptr)
 {
    const enum pipe_format format = transfer->resource->format;
-   const struct util_format_description *desc =
-      util_format_description(format);
-   /*
-    * ONLY while the hardware owns the stencil half.  The plan that got us here
-    * checked DEPTH ownership; stencil is tracked separately because the two are
-    * written by different operations and can legitimately disagree for the same
-    * resource at the same instant -- see native_stencil's comment.
-    */
-   const bool want_stencil = desc && util_format_has_stencil(desc) &&
-                             wvr->native_stencil == transfer->resource;
-   const bool want_depth = !desc || util_format_has_depth(desc);
    uint32_t *raw;
    uint8_t *bytes = NULL;
    unsigned src_top;
-
-   /*
-    * A stencil-carrying shadow needs the readback, so refuse the fill outright
-    * on a kernel that cannot do it rather than hand back a plausible depth
-    * plane beside a stale stencil one.  The caller then leaves the resource
-    * software-owned, which is correct if slower.
-    */
-   if (want_stencil && !wvr->cs.stencil_readback_supported)
-      return false;
 
    raw = malloc((size_t)box->width * box->height * sizeof(*raw));
    if (!raw)
@@ -8465,12 +8524,40 @@ wildcat_depth_readback_fill(struct wildcat_vbuf_render *wvr,
 
          for (unsigned x = 0; x < (unsigned)box->width; x++)
             bytes[x] = line[x] & 0xff;
-         util_format_pack_s_8uint(format, dst, bytes, box->width);
+         /* util_format_z24_unorm_s8_uint_pack_s_8uint() converts the existing
+          * word from little endian but stores the result as a native word.  On
+          * this big-endian host that puts stencil in byte 3 while the matching
+          * unpacker reads native bits 31:24 (byte 0): hardware returned 0x00,
+          * the immediate map was ff ff ff 00, and glReadPixels saw 0xff.
+          * Preserve depth and replace the native stencil field directly for
+          * this format, exactly as pack_separate() does. */
+         if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+            uint32_t *words = (uint32_t *)dst;
+
+            for (unsigned x = 0; x < (unsigned)box->width; x++)
+               words[x] = (words[x] & 0x00ffffffu) |
+                          ((uint32_t)bytes[x] << 24);
+         } else {
+            util_format_pack_s_8uint(format, dst, bytes, box->width);
+         }
+         if (!i && wildcat_trace_enabled()) {
+            uint8_t packed = 0;
+
+            util_format_unpack_s_8uint(format, &packed, dst, 1);
+            mesa_logw("wildcat: stencil readback raw %02x packed %02x "
+                      "format %u\n", bytes[0], packed, format);
+         }
       }
    }
    free(bytes);
    free(raw);
-   wvr->shadow_depth_clear_pending = false;
+   /* A partial read does not materialize the rest of a deferred depth clear.
+    * Keep the deferral until a full sync or an external write-map (which forces
+    * that full sync before ownership changes in wildcat_texture_map()). */
+   if (want_depth && box->x == 0 && box->y == 0 &&
+       box->width >= (int)map->fb_width &&
+       box->height >= (int)map->fb_height)
+      wvr->shadow_depth_clear_pending = false;
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: read back hardware %s%s%ux%u at %u,%u (%s)\n",
                 want_depth ? "depth" : "",
@@ -8493,7 +8580,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    struct wildcat_vbuf_map map;
    unsigned off[4] = {0};
-   bool fill, fill_depth, requested_write, fmt_has_alpha = false;
+   bool fill, fill_depth, read_depth = false, read_stencil = false;
+   bool requested_write, fmt_has_alpha = false;
    void *ptr;
 
    if (!wvr)
@@ -8507,8 +8595,20 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    requested_write = usage & PIPE_MAP_WRITE;
+   /* A caller that can write a packed ZS mapping may preserve either plane and
+    * alter the other.  Before that untyped write transfers authority to
+    * software, refresh the WHOLE supported surface so pixels outside a partial
+    * box do not remain stale.  The recursive map is READ-only, so it does not
+    * re-enter this arm.  Softpipe raster/blit fallbacks do their equivalent
+    * full sync explicitly before setting software_render. */
+   if (requested_write && !wvr->software_render &&
+       !wvr->binding_framebuffer &&
+       util_format_is_depth_or_stencil(resource->format) &&
+       (wvr->native_depth == resource || wvr->native_stencil == resource))
+      wildcat_vbuf_sync_native_zs(pipe, wvr);
    fill_depth = !wvr->software_render && (usage & PIPE_MAP_READ) &&
-                wildcat_depth_readback_plan(wvr, resource, level, box, &map);
+                wildcat_depth_readback_plan(wvr, resource, level, box, &map,
+                                            &read_depth, &read_stencil);
    fill = fill_depth ||
           (!wvr->software_render && (usage & PIPE_MAP_READ) &&
            wildcat_readback_plan(wvr, resource, level, box, &map, off,
@@ -8576,15 +8676,20 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
 
    ptr = wvr->fallback_texture_map(pipe, resource, level, usage, box,
                                    out_transfer);
-   if (ptr && fill_depth)
-      wildcat_depth_readback_fill(wvr, &map, box, *out_transfer, ptr);
-   else if (ptr && fill)
+   if (ptr && fill_depth) {
+      if (!wildcat_depth_readback_fill(wvr, &map, read_depth, read_stencil,
+                                       box, *out_transfer, ptr)) {
+         pipe->texture_unmap(pipe, *out_transfer);
+         *out_transfer = NULL;
+         ptr = NULL;
+      }
+   } else if (ptr && fill)
       wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
                             *out_transfer, ptr);
    if (ptr && requested_write && !wvr->binding_framebuffer) {
       wildcat_vbuf_invalidate_native_color(wvr, resource);
       if (util_format_is_depth_or_stencil(resource->format))
-         wildcat_vbuf_mark_software_depth(wvr, resource);
+         wildcat_vbuf_mark_software_zs(wvr, resource);
    }
    return ptr;
 }
@@ -8838,14 +8943,16 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (fb->zsbuf.texture == info->dst.resource)
       dst_bound = true;
 
-   /* Native depth clears deliberately defer the matching softpipe fill.  A
-    * depth CopyTexImage reads that shadow through this blit, so make the clear
-    * visible before the saved blitter samples the source resource. */
-   if ((info->mask & PIPE_MASK_Z) &&
+   /* A ZS blit samples softpipe's packed resource.  Refresh every plane the
+    * hardware owns, independently: stencil-only ownership must not depend on
+    * native depth, and a depth-only copy must still preserve native stencil in
+    * the destination's packed words. */
+   if ((info->mask & PIPE_MASK_ZS) &&
        fb->zsbuf.texture == info->src.resource) {
-      if (wvr->native_depth == info->src.resource)
-         wildcat_vbuf_sync_native_depth(pipe, wvr);
-      else
+      if (wvr->native_depth == info->src.resource ||
+          wvr->native_stencil == info->src.resource)
+         wildcat_vbuf_sync_native_zs(pipe, wvr);
+      else if (info->mask & PIPE_MASK_Z)
          wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
    }
 
@@ -8854,6 +8961,9 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       if ((info->mask & PIPE_MASK_Z) &&
           fb->zsbuf.texture == info->dst.resource)
          wildcat_vbuf_mark_software_depth(wvr, info->dst.resource);
+      if ((info->mask & PIPE_MASK_S) &&
+          fb->zsbuf.texture == info->dst.resource)
+         wildcat_vbuf_mark_software_stencil(wvr, info->dst.resource);
       return;
    }
 
@@ -8867,6 +8977,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
       wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
       wildcat_vbuf_invalidate_native_depth(wvr, info->dst.resource);
+      wildcat_vbuf_invalidate_native_stencil(wvr, info->dst.resource);
       return;
    }
 
@@ -8889,6 +9000,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
    wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
    wildcat_vbuf_invalidate_native_depth(wvr, info->dst.resource);
+   wildcat_vbuf_invalidate_native_stencil(wvr, info->dst.resource);
 }
 
 static void
