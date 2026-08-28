@@ -46,6 +46,63 @@ wildcat_get_device_vendor(struct pipe_screen *screen)
    return "3Dlabs";
 }
 
+static bool
+wildcat_is_format_supported(struct pipe_screen *screen,
+                            enum pipe_format format,
+                            enum pipe_texture_target target,
+                            unsigned sample_count,
+                            unsigned storage_sample_count,
+                            unsigned bindings)
+{
+   struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
+
+   /* Native 4x storage is a window/resolver lifetime, not a general Gallium
+    * resource.  Declining it here keeps multisample FBOs honest. */
+   if (sample_count > 1 || storage_sample_count > 1)
+      return false;
+   return wildcat->fallback_is_format_supported(
+      screen, format, target, sample_count, storage_sample_count, bindings);
+}
+
+static bool
+wildcat_is_native_window_msaa_supported(struct pipe_screen *screen,
+                                        enum pipe_format color_format,
+                                        enum pipe_format zs_format,
+                                        unsigned sample_count,
+                                        bool double_buffered)
+{
+   struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
+
+   if (!wildcat->have_drm_info ||
+       wildcat->drm_info.abi_major != DRM_WILDCAT_ABI_MAJOR ||
+       wildcat->drm_info.abi_minor < 39 ||
+       !(wildcat->drm_info.features & DRM_WILDCAT_FEATURE_MSAA4) ||
+       sample_count != 4 || !double_buffered)
+      return false;
+
+   switch (color_format) {
+   case PIPE_FORMAT_B8G8R8X8_UNORM:
+   case PIPE_FORMAT_R8G8B8X8_UNORM:
+   /* GLX's BGRX8888 config aliases to host-order X8R8G8B8 on SPARC64.
+    * This is the XRGB8888 window format exported by the Wildcat DDX. */
+   case PIPE_FORMAT_X8R8G8B8_UNORM:
+      break;
+   default:
+      return false;
+   }
+
+   switch (zs_format) {
+   case PIPE_FORMAT_NONE:
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_X8Z24_UNORM:
+   case PIPE_FORMAT_Z32_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static void
 wildcat_screen_destroy(struct pipe_screen *screen)
 {
@@ -88,6 +145,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
       wildcat->drm_info = *drm_info;
    wildcat->fallback_destroy = screen->destroy;
    wildcat->fallback_context_create = screen->context_create;
+   wildcat->fallback_is_format_supported = screen->is_format_supported;
    screen->winsys_priv = wildcat;
 
    /* Best effort: nothing may have set a mode yet, in which case the draw
@@ -100,6 +158,9 @@ wildcat_screen_create(struct sw_winsys *winsys,
    screen->get_vendor = wildcat_get_vendor;
    screen->get_device_vendor = wildcat_get_device_vendor;
    screen->context_create = wildcat_context_create;
+   screen->is_format_supported = wildcat_is_format_supported;
+   screen->is_native_window_msaa_supported =
+      wildcat_is_native_window_msaa_supported;
 
    /* XVR-1200 is PCI 3d3d:07a2. Rendering remains explicitly unaccelerated. */
    struct pipe_caps *caps = const_cast<struct pipe_caps *>(&screen->caps);

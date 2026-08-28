@@ -530,6 +530,12 @@ struct wildcat_vbuf_render {
                                           const struct pipe_framebuffer_state *fb);
    void (*fallback_set_polygon_stipple)(struct pipe_context *pipe,
                                         const struct pipe_poly_stipple *stipple);
+   void (*fallback_set_sample_coverage)(struct pipe_context *pipe,
+                                        bool enabled, float value,
+                                        bool invert);
+   bool sample_coverage_enabled;
+   bool sample_coverage_invert;
+   float sample_coverage_value;
 
    /*
     * ABI 1.33: the live polygon stipple, in Gallium's own form -- 32 rows with
@@ -1387,11 +1393,67 @@ wildcat_vbuf_set_primitive(struct vbuf_render *vbr, enum mesa_prim prim)
  * free, unlike wildcat_vbuf_target(), which warns and counts drops.
  */
 static bool
-wildcat_vbuf_fb_is_offscreen(const struct pipe_framebuffer_state *fb)
+wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
+                                  const struct pipe_framebuffer_state *fb)
+{
+   const struct pipe_surface *color, *zs;
+   unsigned sw, sh;
+
+   if (!fb || wildcat_native_mode() != WILDCAT_NATIVE_ON ||
+       !wvr->cs.msaa_supported || fb->nr_cbufs != 1 ||
+       !fb->cbufs[0].texture ||
+       !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
+       !sw || !sh || fb->width != sw || fb->height != sh)
+      return false;
+
+   color = &fb->cbufs[0];
+   if (color->level || color->first_layer || color->last_layer ||
+       color->format != color->texture->format ||
+       (color->texture->target != PIPE_TEXTURE_2D &&
+        color->texture->target != PIPE_TEXTURE_RECT) ||
+       color->texture->width0 != sw || color->texture->height0 != sh ||
+       color->texture->nr_samples != 4 ||
+       color->texture->nr_storage_samples != 4 ||
+       !(color->texture->bind & PIPE_BIND_RENDER_TARGET))
+      return false;
+   if (color->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+       color->format != PIPE_FORMAT_R8G8B8X8_UNORM &&
+       color->format != PIPE_FORMAT_X8R8G8B8_UNORM)
+      return false;
+
+   zs = &fb->zsbuf;
+   if (!zs->texture)
+      return true;
+   if (zs->level || zs->first_layer || zs->last_layer ||
+       zs->format != zs->texture->format ||
+       (zs->texture->target != PIPE_TEXTURE_2D &&
+        zs->texture->target != PIPE_TEXTURE_RECT) ||
+       zs->texture->width0 != sw || zs->texture->height0 != sh ||
+       zs->texture->nr_samples != 4 ||
+       zs->texture->nr_storage_samples != 4)
+      return false;
+   switch (zs->format) {
+   case PIPE_FORMAT_Z16_UNORM:
+   case PIPE_FORMAT_Z24X8_UNORM:
+   case PIPE_FORMAT_X8Z24_UNORM:
+   case PIPE_FORMAT_Z32_UNORM:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+wildcat_vbuf_fb_is_offscreen(struct wildcat_vbuf_render *wvr,
+                             const struct pipe_framebuffer_state *fb)
 {
    struct pipe_resource *color;
 
    if (!fb || fb->nr_cbufs != 1 || !fb->cbufs[0].texture)
+      return false;
+   /* DRI's private four-sample attachment intentionally has no scanout bind,
+    * but the actual storage is the kernel-owned native window store. */
+   if (wildcat_vbuf_native_msaa_eligible(wvr, fb))
       return false;
    color = fb->cbufs[0].texture;
    /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
@@ -1433,7 +1495,9 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
 
    if (wildcat_native_mode() != WILDCAT_NATIVE_ON ||
        !wvr->cs.offscreen_target_supported ||
-       !wildcat_vbuf_fb_is_offscreen(fb) || fb->zsbuf.texture)
+       !wildcat_vbuf_fb_is_offscreen(wvr, fb) || fb->zsbuf.texture ||
+       fb->cbufs[0].texture->nr_samples > 1 ||
+       fb->cbufs[0].texture->nr_storage_samples > 1)
       return false;
    cbuf = &fb->cbufs[0];
    if (cbuf->level || cbuf->first_layer || cbuf->last_layer ||
@@ -1451,12 +1515,15 @@ wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned sw, sh;
 
-   if (wvr->cs.offscreen_target || wildcat_vbuf_fb_is_offscreen(fb))
+   if (wvr->cs.offscreen_target || wildcat_vbuf_fb_is_offscreen(wvr, fb))
       return false;
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
       return false;
    return fb->width == sw && fb->height == sh;
 }
+
+static bool
+wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr);
 
 /*
  * Where a GL framebuffer sits inside the one hardware render target, and how
@@ -1505,6 +1572,7 @@ enum wildcat_vbuf_map_result {
    WC_MAP_EMPTY,		/* a zero-sized framebuffer */
    WC_MAP_TOO_BIG,		/* larger than the target, and not stretching */
    WC_MAP_OFFSCREEN_UNBOUND,	/* FBO must stay in softpipe */
+   WC_MAP_MSAA_UNBOUND,		/* native store/resolver acquisition failed */
 };
 
 /*
@@ -1522,9 +1590,11 @@ wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
 
    if (!fb->width || !fb->height)
       return WC_MAP_EMPTY;
+   if (wildcat_vbuf_framebuffer_multisampled(wvr) && !wvr->cs.msaa_active)
+      return WC_MAP_MSAA_UNBOUND;
 
    if (wildcat_native_mode() == WILDCAT_NATIVE_ON &&
-       wildcat_vbuf_fb_is_offscreen(fb)) {
+       wildcat_vbuf_fb_is_offscreen(wvr, fb)) {
       if (!wvr->cs.offscreen_target ||
           fb->width != wvr->cs.target_width ||
           fb->height != wvr->cs.target_height)
@@ -1593,6 +1663,7 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
       return false;
    case WC_MAP_TOO_BIG:
    case WC_MAP_OFFSCREEN_UNBOUND:
+   case WC_MAP_MSAA_UNBOUND:
    default:
       /*
        * Larger than the target has nowhere to go.  Rendering only the part
@@ -1602,7 +1673,11 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
       wildcat_drops.drops_framebuffer++;
       if (!wvr->warned_framebuffer) {
          wvr->warned_framebuffer = true;
-         if (wildcat_vbuf_fb_is_offscreen(fb))
+         if (wildcat_vbuf_framebuffer_multisampled(wvr) &&
+             !wvr->cs.msaa_active)
+            mesa_logw("wildcat: keeping an unowned multisample framebuffer "
+                      "in softpipe\n");
+         else if (wildcat_vbuf_fb_is_offscreen(wvr, fb))
             mesa_logw("wildcat: keeping unsupported or unbound offscreen "
                       "%ux%u framebuffer in softpipe\n",
                       fb->width, fb->height);
@@ -2893,6 +2968,35 @@ wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr)
 }
 
 static bool
+wildcat_vbuf_msaa_control(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_rasterizer_state *raster = wvr->softpipe->rasterizer;
+   const struct pipe_blend_state *blend = wvr->softpipe->blend;
+   uint32_t control = WC3C_MSAA_MODE_DISABLED;
+
+   if (!wvr->cs.msaa_active)
+      return true;
+   if (raster && raster->multisample)
+      control |= WC3C_MSAA_ENABLE;
+   if (wvr->sample_coverage_enabled) {
+      float value = CLAMP(wvr->sample_coverage_value, 0.0f, 1.0f);
+      uint32_t coverage = (uint32_t)(value * 255.0f + 0.5f);
+
+      control |= WC3C_MSAA_COVERAGE_ENABLE |
+                 (coverage << WC3C_MSAA_COVERAGE_SHIFT);
+      if (wvr->sample_coverage_invert)
+         control |= WC3C_MSAA_COVERAGE_INVERT;
+   }
+   if (blend) {
+      if (blend->alpha_to_coverage)
+         control |= WC3C_MSAA_ALPHA_TO_COVERAGE;
+      if (blend->alpha_to_one)
+         control |= WC3C_MSAA_ALPHA_TO_ONE;
+   }
+   return wildcat_cs_set_msaa_control(&wvr->cs, control) == 0;
+}
+
+static bool
 wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                             struct wc3c_fragment_state *state)
 {
@@ -2909,6 +3013,17 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
 
    wvr->bitmap_alpha_carrier = wvr->bitmap_mask && !have_alpha;
    memset(state, 0, sizeof(*state));
+   /*
+    * MSCTRL is composed before this function is called.  Alpha-to-coverage
+    * consumes source alpha only while multisampling itself is live; alpha-to-
+    * one does not.  Carrying this derived predicate in the fragment state
+    * makes the existing RGB/RGBA vertex-layout selection do the right thing
+    * without inventing a Cougar register word.
+    */
+   state->sample_alpha_to_coverage =
+      wvr->cs.msaa_active &&
+      (wvr->cs.msctrl & WC3C_MSAA_ENABLE) &&
+      (wvr->cs.msctrl & WC3C_MSAA_ALPHA_TO_COVERAGE);
    /*
     * ABI 1.32: fog only where the modelview went with it.  The kernel requires
     * the pair, and the reason it does is that fog without the matrix is not a
@@ -2949,7 +3064,7 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    state->dst_rgb = WC3C_BLEND_ZERO;
    state->src_alpha = WC3C_BLEND_ONE;
    state->dst_alpha = WC3C_BLEND_ZERO;
-   if (wvr->cs.dest_alpha_supported) {
+   if (wvr->cs.dest_alpha_supported && !wvr->cs.msaa_active) {
       unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
 
       if (!have_color)
@@ -3038,6 +3153,18 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       return wildcat_vbuf_fragment_unsupported(wvr,
          "the kernel has no ABI 1.6 alpha-test feature");
 
+   if (wvr->cs.msaa_active) {
+      unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
+
+      /* This bounded visual has no alpha or stencil planes, and the RHEL3
+       * MS fragment frame carries no independently validated colour-mask
+       * form.  Preserve exactness by accepting only full RGB writes. */
+      state->stencil = 0;
+      if ((mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
+         return wildcat_vbuf_fragment_unsupported(wvr,
+            "native MSAA requires full RGB colour writes");
+   }
+
    if (!blend)
       return true;
    /*
@@ -3054,7 +3181,8 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
     */
    if (blend->advanced_blend_func ||
        ((blend->alpha_to_coverage || blend->alpha_to_one) &&
-        wildcat_vbuf_framebuffer_multisampled(wvr)))
+        wildcat_vbuf_framebuffer_multisampled(wvr) &&
+        !wvr->cs.msaa_active))
       return wildcat_vbuf_fragment_unsupported(wvr,
          "multisample or advanced blending is not exposed");
    if (blend->independent_blend_enable && blend->max_rt)
@@ -5406,6 +5534,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * the top of the display; see the file comment. */
    flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
    wvr->last_flip_y = flip_y;
+   if (!wildcat_vbuf_msaa_control(wvr))
+      return;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
@@ -7336,6 +7466,8 @@ probed:
     * it may arm fog (ABI 1.32).
     */
    wildcat_cs_set_modelview(&wvr->cs, wvr->fog_ok ? wvr->fog_modelview : NULL);
+   if (!wildcat_vbuf_msaa_control(wvr))
+      return true;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return true;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
@@ -9074,6 +9206,21 @@ wildcat_set_polygon_stipple(struct pipe_context *pipe,
       wvr->fallback_set_polygon_stipple(pipe, stipple);
 }
 
+static void
+wildcat_set_sample_coverage(struct pipe_context *pipe, bool enabled,
+                            float value, bool invert)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr) {
+      wvr->sample_coverage_enabled = enabled;
+      wvr->sample_coverage_value = value;
+      wvr->sample_coverage_invert = invert;
+      if (wvr->fallback_set_sample_coverage)
+         wvr->fallback_set_sample_coverage(pipe, enabled, value, invert);
+   }
+}
+
 static void (*wildcat_fallback_set_framebuffer_state)(
    struct pipe_context *pipe, const struct pipe_framebuffer_state *fb);
 
@@ -9096,7 +9243,7 @@ wildcat_vbuf_stage_offscreen_color(struct pipe_context *pipe,
    struct pipe_box box;
    void *ptr;
 
-   if (!wildcat_vbuf_fb_is_offscreen(fb) || !wvr->cs.offscreen_target)
+   if (!wildcat_vbuf_fb_is_offscreen(wvr, fb) || !wvr->cs.offscreen_target)
       return true;
    cbuf = &fb->cbufs[0];
    resource = cbuf->texture;
@@ -9135,6 +9282,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    const struct pipe_framebuffer_state *old_fb;
    struct pipe_resource *old_color = NULL, *new_color = NULL;
    bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
+   bool new_msaa;
    bool target_bound = false;
 
    /*
@@ -9151,10 +9299,16 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    old_fb = &wvr->softpipe->framebuffer;
+   /* Native-MS eligibility compares against the live scanout, so invalidate a
+    * mismatched cached mode before that comparison rather than afterwards. */
+   if (fb && (fb->width != wvr->screen->scanout_width ||
+              fb->height != wvr->screen->scanout_height))
+      wildcat_screen_invalidate_scanout(wvr->screen);
+   new_msaa = wildcat_vbuf_native_msaa_eligible(wvr, fb);
    old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
-                   wildcat_vbuf_fb_is_offscreen(old_fb);
+                   wildcat_vbuf_fb_is_offscreen(wvr, old_fb);
    new_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
-                   wildcat_vbuf_fb_is_offscreen(fb);
+                   wildcat_vbuf_fb_is_offscreen(wvr, fb);
    eligible = wildcat_vbuf_offscreen_eligible(wvr, fb);
    if (old_offscreen)
       old_color = old_fb->cbufs[0].texture;
@@ -9172,6 +9326,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     */
    (void)wildcat_cs_flush(&wvr->cs);
 
+   if (wvr->cs.msaa_active && !new_msaa)
+      (void)wildcat_cs_set_msaa(&wvr->cs, false);
+
    if (old_offscreen && !keep_native)
       staged = wildcat_vbuf_stage_offscreen_color(pipe, wvr);
 
@@ -9181,6 +9338,17 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    else {
       (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
       target_bound = false;
+   }
+
+   /* Unlike ordinary windows, the resolver must target a hidden image from
+    * the first draw.  Acquire double buffering and the native store before
+    * exposing the private four-sample attachment to the state tracker. */
+   if (new_msaa && !wvr->cs.msaa_active) {
+      if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
+          !wildcat_cs_set_msaa(&wvr->cs, true)) {
+         if (wildcat_trace_enabled())
+            mesa_logw("wildcat: native 4x MSAA framebuffer acquired\n");
+      }
    }
 
    /*
@@ -9195,10 +9363,6 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * the CRTC and the re-query (drmModeGetResources plus a GetCrtc per CRTC)
     * would be pure overhead on the common path.
     */
-   if (fb && (fb->width != wvr->screen->scanout_width ||
-              fb->height != wvr->screen->scanout_height))
-      wildcat_screen_invalidate_scanout(wvr->screen);
-
    /*
     * A rebind needs to do nothing to a deferred colour clear any more: the
     * deferral is recorded against its own resource, so it survives the
@@ -9225,6 +9389,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * calls wildcat_vbuf_mark_native_color() and releases this gate. */
    if (new_offscreen && !(keep_native && target_bound))
       wildcat_vbuf_mark_software_color(wvr, new_color);
+   if (new_msaa && !wvr->cs.msaa_active)
+      wildcat_vbuf_mark_software_color(wvr, fb->cbufs[0].texture);
    if (wildcat_trace_enabled() && fb && fb->nr_cbufs && fb->cbufs[0].texture)
       mesa_logw("wildcat: framebuffer %ux%u bind %#x -> %s%s\n",
                 fb->width, fb->height, fb->cbufs[0].texture->bind,
@@ -9354,6 +9520,40 @@ wildcat_translate_packed_zs_blit(struct pipe_context *pipe,
    return translated;
 }
 
+static bool
+wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
+                            const struct pipe_blit_info *info)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_resource *src = info->src.resource;
+   const struct pipe_resource *dst = info->dst.resource;
+
+   if (!wvr->cs.msaa_active || !src || !dst || fb->nr_cbufs != 1 ||
+       fb->cbufs[0].texture != src || src->nr_samples != 4 ||
+       src->nr_storage_samples != 4 || dst->nr_samples > 1 ||
+       dst->nr_storage_samples > 1 || src->format != dst->format ||
+       info->src.format != info->dst.format || info->src.level ||
+       info->dst.level || info->src.box.x || info->src.box.y ||
+       info->src.box.z || info->dst.box.x || info->dst.box.y ||
+       info->dst.box.z || info->src.box.depth != 1 ||
+       info->dst.box.depth != 1 ||
+       info->src.box.width != (int)src->width0 ||
+       info->src.box.height != (int)src->height0 ||
+       info->dst.box.width != (int)dst->width0 ||
+       info->dst.box.height != (int)dst->height0 ||
+       src->width0 != dst->width0 || src->height0 != dst->height0 ||
+       (info->mask & PIPE_MASK_RGB) != PIPE_MASK_RGB ||
+       (info->mask & PIPE_MASK_ZS) || info->dst_sample ||
+       info->sample0_only || info->scissor_enable || info->swizzle_enable ||
+       info->num_window_rectangles || info->render_condition_enable ||
+       info->alpha_blend)
+      return false;
+
+   /* The kernel-owned resolver has already written this exact display target;
+    * a Gallium blit would resolve the unrelated softpipe shadow over it. */
+   return true;
+}
+
 /*
  * Keep Gallium's internal off-screen blits off the native draw backend.
  *
@@ -9376,6 +9576,12 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    /* Both arms below read or write surfaces a batched draw may still be
     * queued against, so drain it before either of them runs. */
    (void)wildcat_cs_flush(&wvr->cs);
+
+   if (wildcat_native_msaa_resolve(wvr, info)) {
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: native 4x resolve already completed by hardware\n");
+      return;
+   }
 
    fb = &wvr->softpipe->framebuffer;
    for (unsigned i = 0; i < fb->nr_cbufs; i++)
@@ -9591,6 +9797,7 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->softpipe = softpipe;
    wvr->screen = screen;
+   wvr->sample_coverage_value = 1.0f;
    /* Never leave these zero: the packer multiplies every texcoord by them,
     * so a zeroed scale would silently collapse the whole image to texel
     * (0,0) -- the exact failure mode the configuration-word bug had. */
@@ -9667,6 +9874,8 @@ wildcat_vbuf_install(struct pipe_context *context)
     */
    wvr->fallback_set_polygon_stipple = context->set_polygon_stipple;
    context->set_polygon_stipple = wildcat_set_polygon_stipple;
+   wvr->fallback_set_sample_coverage = context->set_sample_coverage;
+   context->set_sample_coverage = wildcat_set_sample_coverage;
    if (wvr->cs.poly_stipple_supported && wildcat_pstipple_enabled() &&
        softpipe->draw->pipeline.pstipple) {
       wvr->poly_stipple_hw = true;
