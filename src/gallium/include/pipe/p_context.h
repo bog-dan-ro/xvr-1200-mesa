@@ -447,6 +447,11 @@ struct pipe_context {
    void (*set_sample_mask)(struct pipe_context *,
                            unsigned sample_mask);
 
+   /** Exact GL sample-coverage state for hardware whose coverage control is
+    * not representable by Gallium's reduced sample mask alone.  Optional. */
+   void (*set_sample_coverage)(struct pipe_context *, bool enabled,
+                               float value, bool invert);
+
    void (*set_min_samples)(struct pipe_context *,
                            unsigned min_samples);
 

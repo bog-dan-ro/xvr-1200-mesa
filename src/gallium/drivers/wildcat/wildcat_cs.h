@@ -171,6 +171,11 @@ struct wildcat_cs {
    bool double_buffer_supported;
    bool double_buffered;
    bool warned_double_buffer;
+   /* ABI 1.39 native-window 4x multisample store/resolver ownership. */
+   bool msaa_supported;
+   bool msaa_active;
+   bool warned_msaa;
+   uint32_t msctrl;
    /* ABI 1.36: one file-owned explicit colour target.  Dimensions are kept
     * here because every viewport/readback decision must agree with the exact
     * target the kernel selected, not merely with the current Gallium surface. */
@@ -250,6 +255,9 @@ struct wildcat_cs {
     * the stream, because the validator resets with the submission.
     */
    uint32_t stream_tex_bits;
+   /* Kernel execute-table image required by every primitive in this batch.
+    * A transition cuts the batch before a differently indexed primitive. */
+   uint32_t stream_execute_function;
 
    /* Circular command arena, created lazily and never reallocated. */
    uint32_t bo_handle;
@@ -480,6 +488,12 @@ int wildcat_cs_swap(struct wildcat_cs *cs);
 
 /* Per-client double buffering; best effort, see wildcat_cs.c. */
 int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
+
+/* Acquire/release the native 4x store and resolver for this DRM file. */
+int wildcat_cs_set_msaa(struct wildcat_cs *cs, bool enable);
+
+/* Set the exact RHEL3 live GL multisample-control word for the next draw. */
+int wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl);
 
 /* Select the live display or a bounded kernel-owned offscreen target.  Target
  * switches are render-finished boundaries and OFFSCREEN disables the display

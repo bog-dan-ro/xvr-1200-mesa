@@ -36,6 +36,12 @@ struct wildcat_screen {
    struct pipe_context *(*fallback_context_create)(struct pipe_screen *screen,
                                                    void *priv,
                                                    unsigned flags);
+   bool (*fallback_is_format_supported)(struct pipe_screen *screen,
+                                        enum pipe_format format,
+                                        enum pipe_texture_target target,
+                                        unsigned sample_count,
+                                        unsigned storage_sample_count,
+                                        unsigned bindings);
 
    struct pipe_resource *(*fallback_resource_create)(
       struct pipe_screen *screen, const struct pipe_resource *templ);
