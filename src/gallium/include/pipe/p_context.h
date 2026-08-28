@@ -711,6 +711,20 @@ struct pipe_context {
    void (*blit)(struct pipe_context *pipe,
                 const struct pipe_blit_info *info);
 
+   /**
+    * Optional native mirror of a successfully completed software legacy
+    * accumulation-buffer operation.  The state tracker keeps its signed-16
+    * software buffer authoritative, so returning false is always a safe
+    * fallback.  x/y name GL bottom-origin framebuffer coordinates.
+    */
+   bool (*accum)(struct pipe_context *pipe,
+                 enum pipe_accum_op op,
+                 float value,
+                 const float clear_color[4],
+                 unsigned x, unsigned y,
+                 unsigned width, unsigned height,
+                 bool flip_y);
+
    /*@}*/
 
    /**
