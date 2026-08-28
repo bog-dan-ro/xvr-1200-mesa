@@ -128,6 +128,10 @@ drilIndexConfigAttrib(const __DRIconfig *_config, int index,
          *value = !!config->samples;
          break;
 
+      case __DRI_ATTRIB_CONFIG_CAVEAT:
+         *value = accum_format ? __DRI_ATTRIB_SLOW_BIT : 0;
+         break;
+
       case __DRI_ATTRIB_BUFFER_SIZE: {
          unsigned int red = 0, green = 0, blue = 0, alpha = 0;
          drilIndexConfigAttrib(_config, __DRI_ATTRIB_RED_SIZE, attrib, &red);
@@ -396,8 +400,8 @@ init_dri2_configs(int fd)
    if (!peglGetConfigs(dpy, NULL, 0, &num_configs))
       goto out_egl;
    eglconfigs = malloc(sizeof(EGLConfig) * num_configs);
-   /* overestimate: num_configs * doubleBuffer * sRGB + NULL */
-   configs = calloc(num_configs * 2 * 2 + 1, sizeof(struct gl_config));
+   /* overestimate: num_configs * doubleBuffer * accum * sRGB + NULL */
+   configs = calloc(num_configs * 2 * 2 * 2 + 1, sizeof(*configs));
    if (!peglGetConfigs(dpy, eglconfigs, num_configs, &num_configs))
       goto out_egl;
 
@@ -434,6 +438,16 @@ init_dri2_configs(int fd)
             struct gl_config *cfg = configs[c++];
             cfg->samples = samples;
             cfg->doubleBufferMode = k;
+
+            /* EGL has no accumulation-buffer config attribute, but the
+             * direct DRI driver exposes Mesa's signed-16 software
+             * accumulation buffer for every single-sample config.  Mirror
+             * that variant here so Xorg's GLX list can match the driver. */
+            if (!samples) {
+               configs[c] = mem_dup(cfg, sizeof(*cfg));
+               cfg = configs[c++];
+               cfg->accum_format = PIPE_FORMAT_R16G16B16A16_SNORM;
+            }
          }
          break;
       }
@@ -504,7 +518,8 @@ drilCreateNewScreen(int scrn, int fd,
       if (fd != -1)
          return NULL;
       // otherwise set configs to point to our config list
-      configs = calloc(ARRAY_SIZE(drilConfigs) * 2 + 1, sizeof(void *));
+      configs = calloc(ARRAY_SIZE(drilConfigs) * 2 * 2 + 1,
+                       sizeof(*configs));
       int c = 0;
       for (int i = 0; i < ARRAY_SIZE(drilConfigs); i++) {
          /* If GBM init was successful, we'd be checking against a list
@@ -518,10 +533,20 @@ drilCreateNewScreen(int scrn, int fd,
          /* create normal config */
          configs[c++] = mem_dup(&drilConfigs[i], sizeof(drilConfigs[i]));
 
+         /* and its signed-16 software accumulation variant */
+         configs[c] = mem_dup(&drilConfigs[i], sizeof(drilConfigs[i]));
+         struct gl_config *cfg = (void *)configs[c++];
+         cfg->accum_format = PIPE_FORMAT_R16G16B16A16_SNORM;
+
          /* create double-buffered config */
          configs[c] = mem_dup(&drilConfigs[i], sizeof(drilConfigs[i]));
-         struct gl_config *cfg = (void*)configs[c++];
+         cfg = (void *)configs[c++];
          cfg->doubleBufferMode = 1;
+
+         /* and its signed-16 software accumulation variant */
+         configs[c] = mem_dup(cfg, sizeof(*cfg));
+         cfg = (void *)configs[c++];
+         cfg->accum_format = PIPE_FORMAT_R16G16B16A16_SNORM;
       }
    }
 

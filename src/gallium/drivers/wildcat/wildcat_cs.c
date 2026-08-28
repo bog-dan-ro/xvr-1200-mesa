@@ -16,9 +16,12 @@
 #include "util/u_debug.h"
 #include "util/u_endian.h"
 #include "util/u_math.h"
+#include "util/u_atomic.h"
 #include "util/os_time.h"
 
 #include "wildcat_cs.h"
+
+static int32_t wildcat_accum_cookie_next;
 
 /* Scalar fallback for big-endian architectures without SPARC's fused store. */
 static inline uint32_t wildcat_le32(uint32_t v)
@@ -252,6 +255,15 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->msaa_supported =
       info->abi_major == 1 && info->abi_minor >= 39 &&
       (features & DRM_WILDCAT_FEATURE_MSAA4);
+   cs->accum_supported =
+      info->abi_major == 1 && info->abi_minor >= 40 &&
+      (features & DRM_WILDCAT_FEATURE_ACCUM);
+   if (cs->accum_supported) {
+      do {
+         cs->accum_cookie =
+            (uint32_t)p_atomic_inc_return(&wildcat_accum_cookie_next);
+      } while (!cs->accum_cookie);
+   }
    cs->msctrl = WC3C_MSAA_MODE_DISABLED;
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    cs->offscreen_target_supported =
@@ -661,6 +673,7 @@ wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
 void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
+   wildcat_cs_accum_release(cs);
    if (cs->msaa_active)
       (void)wildcat_cs_set_msaa(cs, false);
    if (cs->offscreen_target)
@@ -1913,4 +1926,99 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
    if (ret)
       mesa_logw("wildcat: WAIT after CLEAR failed: %s\n", strerror(errno));
    return ret;
+}
+
+int
+wildcat_cs_accum(struct wildcat_cs *cs, uint32_t op, float value,
+                 const int32_t clear_rgba[4], uint32_t color_mask,
+                 bool alpha_buffer, uint32_t x, uint32_t y,
+                 uint32_t width, uint32_t height)
+{
+   struct drm_wildcat_accum request = {0};
+   float translated = 0.0f;
+   int ret;
+
+   if (!cs->accum_supported || op > DRM_WILDCAT_ACCUM_ADD ||
+       !width || !height) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+   switch (op) {
+   case DRM_WILDCAT_ACCUM_CLEAR:
+      if (!clear_rgba) {
+         errno = EINVAL;
+         return -1;
+      }
+      break;
+   case DRM_WILDCAT_ACCUM_LOAD:
+   case DRM_WILDCAT_ACCUM_ACCUM:
+      translated = value * 0.50194544f;
+      break;
+   case DRM_WILDCAT_ACCUM_RETURN:
+      translated = value * 1.9922483f;
+      break;
+   case DRM_WILDCAT_ACCUM_MULT:
+      translated = value;
+      break;
+   case DRM_WILDCAT_ACCUM_ADD:
+      translated = value * 127.99609f;
+      break;
+   default:
+      errno = EINVAL;
+      return -1;
+   }
+
+   /* glAccum is ordered with all preceding drawing.  The ioctl itself drains
+    * the kernel ring and returns only after the fragment-finished readback. */
+   if (wildcat_cs_flush(cs))
+      return -1;
+   if (wildcat_cs_submit_disabled())
+      return 0;
+
+   request.size = sizeof(request);
+   request.op = op;
+   request.flags = alpha_buffer ? DRM_WILDCAT_ACCUM_ALPHA_BUFFER : 0;
+   request.x = x;
+   request.y = y;
+   request.width = width;
+   request.height = height;
+   request.context_cookie = cs->accum_cookie;
+   memcpy(&request.factor_bits, &translated, sizeof(translated));
+   if (op == DRM_WILDCAT_ACCUM_CLEAR) {
+      request.clear_red = clear_rgba[0];
+      request.clear_green = clear_rgba[1];
+      request.clear_blue = clear_rgba[2];
+      request.clear_alpha = clear_rgba[3];
+   } else if (op == DRM_WILDCAT_ACCUM_RETURN) {
+      request.color_mask = color_mask;
+   }
+
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_ACCUM, &request);
+   if (ret) {
+      if (!cs->warned_accum) {
+         cs->warned_accum = true;
+         mesa_logw("wildcat: typed ACCUM failed: %s; keeping the exact "
+                   "software shadow\n", strerror(errno));
+      }
+      return ret;
+   }
+   cs->last_draw_seq = request.out_sequence;
+   cs->last_render_seq = request.out_sequence;
+   cs->render_pending = false;
+   wildcat_cs_retire_bos(cs);
+   return 0;
+}
+
+void
+wildcat_cs_accum_release(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_accum request = {0};
+
+   if (!cs->accum_supported || !cs->accum_cookie ||
+       wildcat_cs_submit_disabled())
+      return;
+   request.size = sizeof(request);
+   request.flags = DRM_WILDCAT_ACCUM_RELEASE;
+   request.context_cookie = cs->accum_cookie;
+   (void)drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_ACCUM, &request);
 }

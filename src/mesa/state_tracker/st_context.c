@@ -741,6 +741,62 @@ st_set_background_context(struct gl_context *ctx,
    fscreen->set_background_context(st, queue_info);
 }
 
+static GLboolean
+st_accum(struct gl_context *ctx, GLenum op, GLfloat value,
+         const GLfloat clear_color[4], GLint x, GLint y,
+         GLsizei width, GLsizei height, GLboolean flip_y)
+{
+   struct st_context *st = ctx->st;
+   enum pipe_accum_op pipe_op;
+
+   if (!st->pipe->accum)
+      return GL_FALSE;
+   /* The pipe callback operates on the currently bound draw target.  A GL
+    * LOAD/ACCUM may instead name a different read framebuffer or front/back
+    * colour attachment; keep that legal case entirely in Mesa's exact shadow
+    * unless both roles are the same single colour buffer. */
+   if ((op == GL_LOAD || op == GL_ACCUM) &&
+       (ctx->ReadBuffer != ctx->DrawBuffer ||
+        ctx->DrawBuffer->_NumColorDrawBuffers != 1 ||
+        ctx->ReadBuffer->_ColorReadBuffer !=
+           ctx->DrawBuffer->_ColorDrawBuffers[0]))
+      return GL_FALSE;
+   switch (op) {
+   case 0:
+      pipe_op = PIPE_ACCUM_CLEAR;
+      break;
+   case GL_LOAD:
+      pipe_op = PIPE_ACCUM_LOAD;
+      break;
+   case GL_ACCUM:
+      pipe_op = PIPE_ACCUM_ACCUM;
+      break;
+   case GL_RETURN:
+      pipe_op = PIPE_ACCUM_RETURN;
+      break;
+   case GL_MULT:
+      pipe_op = PIPE_ACCUM_MULT;
+      break;
+   case GL_ADD:
+      pipe_op = PIPE_ACCUM_ADD;
+      break;
+   default:
+      return GL_FALSE;
+   }
+   /* Core Mesa's accum_return has just applied the GL colour write mask in
+    * software.  The pipe blend state that carries the same mask is only
+    * refreshed at draw validation, so bring it up to date before the mirror
+    * reads it -- exactly what a draw or st_Clear would do first. */
+   {
+      st_state_bitset pipeline_mask = {0};
+
+      BITSET_SET(pipeline_mask, ST_NEW_BLEND);
+      st_validate_state(st, pipeline_mask);
+   }
+   return st->pipe->accum(st->pipe, pipe_op, value, clear_color,
+                          x, y, width, height, flip_y);
+}
+
 static void
 st_init_driver_functions(struct pipe_screen *screen,
                          struct dd_function_table *functions,
@@ -749,6 +805,7 @@ st_init_driver_functions(struct pipe_screen *screen,
    st_init_draw_functions(screen, functions);
 
    functions->NewProgram = _mesa_new_program;
+   functions->Accum = st_accum;
    st_init_flush_functions(screen, functions);
 
    /* GL_ARB_get_program_binary */
