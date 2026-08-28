@@ -66,6 +66,7 @@ _mesa_clear_accum_buffer(struct gl_context *ctx)
    GLubyte *accMap;
    GLint accRowStride;
    struct gl_renderbuffer *accRb;
+   GLboolean success = GL_FALSE;
 
    if (!ctx->DrawBuffer)
       return;
@@ -92,11 +93,15 @@ _mesa_clear_accum_buffer(struct gl_context *ctx)
    }
 
    if (accRb->Format == MESA_FORMAT_RGBA_SNORM16) {
-      const GLshort clearR = FLOAT_TO_SHORT(ctx->Accum.ClearColor[0]);
-      const GLshort clearG = FLOAT_TO_SHORT(ctx->Accum.ClearColor[1]);
-      const GLshort clearB = FLOAT_TO_SHORT(ctx->Accum.ClearColor[2]);
-      const GLshort clearA = FLOAT_TO_SHORT(ctx->Accum.ClearColor[3]);
+      GLshort clearR, clearG, clearB, clearA;
       GLuint i, j;
+
+      /* RHEL3 __TCAccumFlush uses nearest-integer signed-15 conversion,
+       * including -1.0 -> -32767 rather than generic SNORM16's -32768. */
+      UNCLAMPED_FLOAT_TO_SHORT(clearR, ctx->Accum.ClearColor[0]);
+      UNCLAMPED_FLOAT_TO_SHORT(clearG, ctx->Accum.ClearColor[1]);
+      UNCLAMPED_FLOAT_TO_SHORT(clearB, ctx->Accum.ClearColor[2]);
+      UNCLAMPED_FLOAT_TO_SHORT(clearA, ctx->Accum.ClearColor[3]);
 
       for (j = 0; j < height; j++) {
          GLshort *row = (GLshort *) accMap;
@@ -109,6 +114,7 @@ _mesa_clear_accum_buffer(struct gl_context *ctx)
          }
          accMap += accRowStride;
       }
+      success = GL_TRUE;
    }
    else {
       /* other types someday? */
@@ -116,6 +122,9 @@ _mesa_clear_accum_buffer(struct gl_context *ctx)
    }
 
    _mesa_unmap_renderbuffer(ctx, accRb);
+   if (success && width && height && ctx->Driver.Accum)
+      ctx->Driver.Accum(ctx, 0, 0.0F, ctx->Accum.ClearColor,
+                        x, y, width, height, ctx->DrawBuffer->FlipY);
 }
 
 
@@ -125,7 +134,7 @@ _mesa_clear_accum_buffer(struct gl_context *ctx)
  * else
  *    Accum *= value
  */
-static void
+static GLboolean
 accum_scale_or_bias(struct gl_context *ctx, GLfloat value,
                     GLint xpos, GLint ypos, GLint width, GLint height,
                     GLboolean bias)
@@ -134,6 +143,7 @@ accum_scale_or_bias(struct gl_context *ctx, GLfloat value,
       ctx->DrawBuffer->Attachment[BUFFER_ACCUM].Renderbuffer;
    GLubyte *accMap;
    GLint accRowStride;
+   GLboolean success = GL_FALSE;
 
    assert(accRb);
 
@@ -144,7 +154,7 @@ accum_scale_or_bias(struct gl_context *ctx, GLfloat value,
 
    if (!accMap) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
-      return;
+      return GL_FALSE;
    }
 
    if (accRb->Format == MESA_FORMAT_RGBA_SNORM16) {
@@ -169,12 +179,14 @@ accum_scale_or_bias(struct gl_context *ctx, GLfloat value,
             accMap += accRowStride;
          }
       }
+      success = GL_TRUE;
    }
    else {
       /* other types someday? */
    }
 
    _mesa_unmap_renderbuffer(ctx, accRb);
+   return success;
 }
 
 
@@ -184,7 +196,7 @@ accum_scale_or_bias(struct gl_context *ctx, GLfloat value,
  * else
  *    Accum += ColorBuf * value
  */
-static void
+static GLboolean
 accum_or_load(struct gl_context *ctx, GLfloat value,
               GLint xpos, GLint ypos, GLint width, GLint height,
               GLboolean load)
@@ -195,10 +207,11 @@ accum_or_load(struct gl_context *ctx, GLfloat value,
    GLubyte *accMap, *colorMap;
    GLint accRowStride, colorRowStride;
    GLbitfield mappingFlags;
+   GLboolean success = GL_FALSE;
 
    if (!colorRb) {
       /* no read buffer - OK */
-      return;
+      return GL_FALSE;
    }
 
    assert(accRb);
@@ -213,7 +226,7 @@ accum_or_load(struct gl_context *ctx, GLfloat value,
                       ctx->DrawBuffer->FlipY);
    if (!accMap) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
-      return;
+      return GL_FALSE;
    }
 
    /* Map color buffer */
@@ -224,7 +237,7 @@ accum_or_load(struct gl_context *ctx, GLfloat value,
    if (!colorMap) {
       _mesa_unmap_renderbuffer(ctx, accRb);
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
-      return;
+      return GL_FALSE;
    }
 
    if (accRb->Format == MESA_FORMAT_RGBA_SNORM16) {
@@ -263,6 +276,7 @@ accum_or_load(struct gl_context *ctx, GLfloat value,
          }
 
          free(rgba);
+         success = GL_TRUE;
       }
       else {
          _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
@@ -274,13 +288,14 @@ accum_or_load(struct gl_context *ctx, GLfloat value,
 
    _mesa_unmap_renderbuffer(ctx, accRb);
    _mesa_unmap_renderbuffer(ctx, colorRb);
+   return success;
 }
 
 
 /**
  * ColorBuffer = Accum * value
  */
-static void
+static GLboolean
 accum_return(struct gl_context *ctx, GLfloat value,
              GLint xpos, GLint ypos, GLint width, GLint height)
 {
@@ -289,6 +304,7 @@ accum_return(struct gl_context *ctx, GLfloat value,
    GLubyte *accMap, *colorMap;
    GLint accRowStride, colorRowStride;
    GLuint buffer;
+   GLboolean success = GL_TRUE;
 
    /* Map accum buffer */
    _mesa_map_renderbuffer(ctx, accRb, xpos, ypos, width, height,
@@ -296,7 +312,7 @@ accum_return(struct gl_context *ctx, GLfloat value,
                                &accMap, &accRowStride, fb->FlipY);
    if (!accMap) {
       _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
-      return;
+      return GL_FALSE;
    }
 
    /* Loop over destination buffers */
@@ -317,6 +333,7 @@ accum_return(struct gl_context *ctx, GLfloat value,
                                   fb->FlipY);
       if (!colorMap) {
          _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
+         success = GL_FALSE;
          continue;
       }
 
@@ -372,31 +389,35 @@ accum_return(struct gl_context *ctx, GLfloat value,
          }
          else {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "glAccum");
+            success = GL_FALSE;
          }
          free(rgba);
          free(dest);
       }
       else {
          /* other types someday? */
+         success = GL_FALSE;
       }
 
       _mesa_unmap_renderbuffer(ctx, colorRb);
    }
 
    _mesa_unmap_renderbuffer(ctx, accRb);
+   return success;
 }
 
 
 
 /**
- * Software fallback for glAccum.  A hardware driver that supports
- * signed 16-bit color channels could implement hardware accumulation
- * operations, but no driver does so at this time.
+ * The signed-16 software buffer is authoritative.  After a complete software
+ * operation, an optional driver callback may mirror the same operation into a
+ * native accumulation surface; callback failure never loses the exact shadow.
  */
 static void
 accum(struct gl_context *ctx, GLenum op, GLfloat value)
 {
    GLint xpos, ypos, width, height;
+   GLboolean success = GL_FALSE;
 
    if (!ctx->DrawBuffer->Attachment[BUFFER_ACCUM].Renderbuffer) {
       _mesa_warning(ctx, "Calling glAccum() without an accumulation buffer");
@@ -416,29 +437,36 @@ accum(struct gl_context *ctx, GLenum op, GLfloat value)
    switch (op) {
    case GL_ADD:
       if (value != 0.0F) {
-         accum_scale_or_bias(ctx, value, xpos, ypos, width, height, GL_TRUE);
+         success = accum_scale_or_bias(ctx, value, xpos, ypos,
+                                       width, height, GL_TRUE);
       }
       break;
    case GL_MULT:
       if (value != 1.0F) {
-         accum_scale_or_bias(ctx, value, xpos, ypos, width, height, GL_FALSE);
+         success = accum_scale_or_bias(ctx, value, xpos, ypos,
+                                       width, height, GL_FALSE);
       }
       break;
    case GL_ACCUM:
       if (value != 0.0F) {
-         accum_or_load(ctx, value, xpos, ypos, width, height, GL_FALSE);
+         success = accum_or_load(ctx, value, xpos, ypos,
+                                 width, height, GL_FALSE);
       }
       break;
    case GL_LOAD:
-      accum_or_load(ctx, value, xpos, ypos, width, height, GL_TRUE);
+      success = accum_or_load(ctx, value, xpos, ypos,
+                              width, height, GL_TRUE);
       break;
    case GL_RETURN:
-      accum_return(ctx, value, xpos, ypos, width, height);
+      success = accum_return(ctx, value, xpos, ypos, width, height);
       break;
    default:
       UNREACHABLE("invalid mode in _mesa_Accum()");
       break;
    }
+   if (success && width && height && ctx->Driver.Accum)
+      ctx->Driver.Accum(ctx, op, value, NULL, xpos, ypos, width, height,
+                        ctx->DrawBuffer->FlipY);
 }
 
 

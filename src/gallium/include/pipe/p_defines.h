@@ -98,6 +98,16 @@ enum pipe_stencil_op {
    PIPE_STENCIL_OP_INVERT,
 };
 
+/** Legacy GL accumulation-buffer operations. */
+enum pipe_accum_op {
+   PIPE_ACCUM_CLEAR,
+   PIPE_ACCUM_LOAD,
+   PIPE_ACCUM_ACCUM,
+   PIPE_ACCUM_RETURN,
+   PIPE_ACCUM_MULT,
+   PIPE_ACCUM_ADD,
+};
+
 /** Texture types.
  * See the documentation for info on PIPE_TEXTURE_RECT vs PIPE_TEXTURE_2D
  */

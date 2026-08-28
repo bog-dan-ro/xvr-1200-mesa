@@ -88,6 +88,7 @@
 #include "util/format/u_format.h"
 #include "util/u_pack_color.h"
 #include "util/u_surface.h"
+#include "util/rounding.h"
 
 #include "wildcat_cs.h"
 #include "wildcat_screen.h"
@@ -416,6 +417,10 @@ struct wildcat_vbuf_render {
     * target.  Keep that ownership explicit so later draws stay in softpipe
     * until a successful native clear re-establishes hardware ownership. */
    struct pipe_resource *software_color;
+
+   /* The hardware accumulation half mirrors Mesa's signed-16 software shadow
+    * only while every successful operation has reached both copies. */
+   bool accum_hw_valid;
 
    /* Depth ownership mirrors color ownership.  Hardware depth has a separate
     * allocation from the softpipe resource, so every consumer must know which
@@ -1524,6 +1529,14 @@ wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
 
 static bool
 wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr);
+
+static void
+wildcat_accum_invalidate(struct wildcat_vbuf_render *wvr)
+{
+   if (wvr->accum_hw_valid)
+      wildcat_cs_accum_release(&wvr->cs);
+   wvr->accum_hw_valid = false;
+}
 
 /*
  * Where a GL framebuffer sits inside the one hardware render target, and how
@@ -2949,6 +2962,122 @@ wildcat_vbuf_clear_write_mask(unsigned mask, bool alpha_buffer)
    if (!alpha_buffer)
       canonical |= 0xff000000;
    return canonical;
+}
+
+static bool
+wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr);
+
+/*
+ * Mirror Mesa's already-completed signed-16 accumulation operation into the
+ * current kernel-owned target.  The software renderbuffer remains the exact
+ * fallback and source of truth; this function only advances `accum_hw_valid`
+ * after the synchronous typed ioctl succeeds.
+ */
+static bool
+wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
+              const float clear_color[4], unsigned x, unsigned y,
+              unsigned width, unsigned height, bool flip_y)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *fb;
+   const struct pipe_surface *cbuf;
+   struct wildcat_vbuf_map map = {0};
+   int32_t clear_rgba[4] = {0};
+   uint32_t drm_op, color_mask = 0;
+   unsigned hw_y;
+   bool alpha_buffer;
+   int ret;
+
+   /* GL's own FlipY says how the caller addresses the renderbuffer; what this
+    * mirror needs is how the DRIVER laid the last image into the target, which
+    * is what the readback path reads too.  Hence last_flip_y below, not this. */
+   (void)flip_y;
+   if (!wvr)
+      return false;
+   fb = &wvr->softpipe->framebuffer;
+   if (op > PIPE_ACCUM_ADD)
+      goto invalidate;
+   drm_op = (uint32_t)op;
+
+   if (op == PIPE_ACCUM_RETURN && fb->nr_cbufs && fb->cbufs[0].texture)
+      wildcat_vbuf_mark_software_color(wvr, fb->cbufs[0].texture);
+
+   if (!wvr->cs.accum_supported || wvr->cs.msaa_active ||
+       wvr->software_render ||
+       wildcat_vbuf_framebuffer_multisampled(wvr) ||
+       wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
+       fb->nr_cbufs != 1 || !fb->cbufs[0].texture)
+      goto invalidate;
+   cbuf = &fb->cbufs[0];
+   if (cbuf->level || cbuf->first_layer || cbuf->last_layer ||
+       cbuf->format != cbuf->texture->format ||
+       x >= map.fb_width || y >= map.fb_height ||
+       width > map.fb_width - x || height > map.fb_height - y ||
+       map.y_off >= map.target_height ||
+       map.fb_height > map.target_height - map.y_off)
+      goto invalidate;
+
+   /* Core Mesa has just written the exact RETURN result into this resource.
+    * Keep that ownership if any gate or the ioctl below fails. */
+   if (op != PIPE_ACCUM_CLEAR && op != PIPE_ACCUM_LOAD &&
+       !wvr->accum_hw_valid)
+      goto invalidate;
+   /*
+    * The engine's float bias path returned the ABSOLUTE value of a negative
+    * constant on hardware (glwcaccum section A, 2026-08-28: a -0.25 clear
+    * came back as +0.25).  CLEAR now goes through the sign-exact RHEL3 fill,
+    * but ADD's bias and MULT's coefficient still travel that path, so a
+    * negative operand stays in the exact software shadow.
+    */
+   if ((op == PIPE_ACCUM_ADD || op == PIPE_ACCUM_MULT) && value < 0.0f)
+      goto invalidate;
+   if ((op == PIPE_ACCUM_LOAD || op == PIPE_ACCUM_ACCUM) &&
+       (wvr->native_color != cbuf->texture ||
+        wvr->software_color == cbuf->texture))
+      goto invalidate;
+
+   alpha_buffer = wvr->cs.dest_alpha_supported &&
+                  wildcat_vbuf_color_buffer_has_alpha(wvr);
+   if (op == PIPE_ACCUM_CLEAR) {
+      if (!clear_color)
+         goto invalidate;
+      for (unsigned i = 0; i < 4; i++)
+         clear_rgba[i] = (int32_t)_mesa_lroundevenf(
+            CLAMP(clear_color[i], -1.0f, 1.0f) * 32767.0f);
+   } else if (op == PIPE_ACCUM_RETURN) {
+      /* st_accum validates the render state first, so this is the blend
+       * state carrying the GL colour mask core Mesa just applied. */
+      const struct pipe_blend_state *blend = wvr->softpipe->blend;
+      unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
+
+      color_mask = wildcat_vbuf_clear_write_mask(mask, alpha_buffer);
+   }
+
+   /*
+    * Where GL row y lives in the target.  This is the readback path's own
+    * expression (`last_flip_y ? box->y : fb_height - box->y - box->height`)
+    * plus the framebuffer's placement: the engine's accumulation copy is
+    * mirrored inside the drawable, so a rectangle handed over unmirrored
+    * lands on the opposite rows.  Both halves are invisible whenever the
+    * rectangle is the whole framebuffer, which is why a full-screen probe
+    * could not see either of them -- `clear-accum` in a 400x200 window
+    * could (2026-08-28).
+    */
+   hw_y = map.y_off + (wvr->last_flip_y ? y : map.fb_height - y - height);
+   ret = wildcat_cs_accum(&wvr->cs, drm_op, value, clear_rgba,
+                          color_mask, alpha_buffer, x, hw_y,
+                          width, height);
+   if (ret)
+      goto invalidate;
+   if (op == PIPE_ACCUM_CLEAR || op == PIPE_ACCUM_LOAD)
+      wvr->accum_hw_valid = true;
+   if (op == PIPE_ACCUM_RETURN)
+      wildcat_vbuf_mark_native_color(wvr);
+   return true;
+
+invalidate:
+   wildcat_accum_invalidate(wvr);
+   return false;
 }
 
 /*
@@ -9319,6 +9448,11 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
                  wvr->cs.target_width == fb->width &&
                  wvr->cs.target_height == fb->height;
 
+   /* The hardware accumulation store has no drawable identity.  A bind may
+    * move the target or change its placement, so only CLEAR/LOAD in the new
+    * binding may establish a fresh mirror. */
+   wildcat_accum_invalidate(wvr);
+
    /*
     * Every batched draw was built for the framebuffer that is bound NOW -- its
     * viewport, its scissor and its target extent.  Get it to the engine before
@@ -9854,6 +9988,7 @@ wildcat_vbuf_install(struct pipe_context *context)
    context->flush = wildcat_flush;
    wvr->fallback_clear = context->clear;
    context->clear = wildcat_clear;
+   context->accum = wildcat_accum;
    /*
     * Hardware T&L takes the whole draw, so it has to sit above the draw module
     * rather than behind it -- the vbuf_render backend above only ever sees

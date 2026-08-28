@@ -176,6 +176,10 @@ struct wildcat_cs {
    bool msaa_active;
    bool warned_msaa;
    uint32_t msctrl;
+   /* ABI 1.40 typed accumulation operations. */
+   bool accum_supported;
+   bool warned_accum;
+   uint32_t accum_cookie;
    /* ABI 1.36: one file-owned explicit colour target.  Dimensions are kept
     * here because every viewport/readback decision must agree with the exact
     * target the kernel selected, not merely with the current Gallium surface. */
@@ -510,6 +514,15 @@ int wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
                      uint32_t argb, uint32_t depth, uint32_t color_mask,
                      bool alpha_buffer, uint32_t stencil,
                      uint32_t stencil_mask);
+
+/* Synchronous typed accumulation operation.  clear_rgba is signed-15 and is
+ * used only by CLEAR; color_mask is canonical AARRGGBB and used only by
+ * RETURN.  The scalar is translated to the exact RHEL3 factor here. */
+int wildcat_cs_accum(struct wildcat_cs *cs, uint32_t op, float value,
+                     const int32_t clear_rgba[4], uint32_t color_mask,
+                     bool alpha_buffer, uint32_t x, uint32_t y,
+                     uint32_t width, uint32_t height);
+void wildcat_cs_accum_release(struct wildcat_cs *cs);
 
 #ifdef __cplusplus
 }

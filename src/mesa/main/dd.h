@@ -169,6 +169,12 @@ struct dd_function_table {
                                 const struct pipe_draw_start_count_bias *draws,
                                 const unsigned char *mode,
                                 unsigned num_draws);
+
+   /** Optional native mirror after Mesa's software accumulation succeeds.
+    * op == 0 denotes accumulation-buffer clear; other values are GL_* ops. */
+   GLboolean (*Accum)(struct gl_context *ctx, GLenum op, GLfloat value,
+                      const GLfloat clear_color[4], GLint x, GLint y,
+                      GLsizei width, GLsizei height, GLboolean flip_y);
    /*@}*/
 
    /**
