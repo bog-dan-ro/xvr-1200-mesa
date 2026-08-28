@@ -496,6 +496,37 @@ dri_fill_in_modes(struct dri_screen *screen)
             configs = driConcatConfigs(configs, new_configs);
          }
       }
+
+      /* Some fixed-function hardware owns multisample storage and resolve as
+       * part of the native window rather than as a general pipe_resource.
+       * Keep that capability out of is_format_supported (and therefore out of
+       * FBO/resource claims), but allow the screen to add exact native-only
+       * configurations here.  Build one ZS/DB combination at a time so the
+       * callback's restrictions cannot be broadened by a Cartesian product. */
+      if (p_screen->is_native_window_msaa_supported) {
+         bool regular_4x = false;
+
+         for (i = 0; i < num_msaa_modes; i++)
+            regular_4x |= msaa_modes[i] == 4;
+         if (!regular_4x) {
+            for (unsigned z = 0; z < num_zs_formats; z++) {
+               for (unsigned d = 0; d < ARRAY_SIZE(db_modes); d++) {
+                  uint8_t samples = 4;
+                  bool double_buffered = db_modes[d];
+
+                  if (!p_screen->is_native_window_msaa_supported(
+                         p_screen, pipe_formats[f], zs_formats[z], samples,
+                         double_buffered))
+                     continue;
+                  new_configs = driCreateConfigs(
+                     pipe_formats[f], &zs_formats[z], 1,
+                     &double_buffered, 1, &samples, 1,
+                     GL_FALSE, !mixed_color_depth);
+                  configs = driConcatConfigs(configs, new_configs);
+               }
+            }
+         }
+      }
    }
 
    if (configs == NULL) {

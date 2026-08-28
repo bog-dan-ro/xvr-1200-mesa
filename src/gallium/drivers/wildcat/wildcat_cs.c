@@ -249,6 +249,11 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       info->abi_major == 1 && info->abi_minor >= 34;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
+   cs->msaa_supported =
+      info->abi_major == 1 && info->abi_minor >= 39 &&
+      (features & DRM_WILDCAT_FEATURE_MSAA4);
+   cs->msctrl = WC3C_MSAA_MODE_DISABLED;
+   cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    cs->offscreen_target_supported =
       features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
    /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
@@ -656,8 +661,18 @@ wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
 void
 wildcat_cs_fini(struct wildcat_cs *cs)
 {
+   if (cs->msaa_active)
+      (void)wildcat_cs_set_msaa(cs, false);
    if (cs->offscreen_target)
       (void)wildcat_cs_set_target(cs, false, 0, 0);
+   /* A native window context owns double buffering independently of the X
+    * drawable.  Waiting for the shared DRM file's postclose hook would retain
+    * that ownership after glXDestroyContext(), preventing the next client from
+    * acquiring it and leaving 2D work aimed at whichever image was hidden.
+    * MSAA has already been retired above, so the ordinary ordered disable is
+    * now legal and restores IMAGE0 before dropping the owner. */
+   if (cs->double_buffered)
+      (void)wildcat_cs_set_double_buffer(cs, false);
    if (cs->bo_map) {
       munmap(cs->bo_map, cs->bo_map_size);
       cs->bo_map = NULL;
@@ -790,6 +805,21 @@ wildcat_cs_batch_pending(const struct wildcat_cs *cs)
    return cs->stream_open;
 }
 
+static uint32_t
+wildcat_cs_msaa_execute_function(const struct wildcat_cs *cs,
+                                 const struct wc3c_fragment_state *fragment)
+{
+   if (!cs->msaa_active || !(cs->msctrl & WC3C_MSAA_ENABLE))
+      return WC3C_EXEC_FUNCTION;
+   if (wildcat_cs_units(cs) == 2u ||
+       (cs->texture.enabled &&
+        (cs->texture.target == WC3C_TEX_TARGET_3D ||
+         cs->texture.target == WC3C_TEX_TARGET_CUBE)))
+      return WC3C_EXEC_FUNCTION_STR_POINT;
+   return cs->texture.enabled || fragment->fog ?
+      WC3C_EXEC_FUNCTION_CULL_TEX : WC3C_EXEC_FUNCTION_CULL;
+}
+
 int
 wildcat_cs_flush(struct wildcat_cs *cs)
 {
@@ -804,6 +834,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
                  const struct wc3c_fragment_state *fragment)
 {
    bool alpha_effective;
+   uint32_t execute_function;
 
    if (!fragment)
       return -1;
@@ -821,6 +852,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->texture1.enabled &&
        cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES)
       return -1;
+   execute_function = wildcat_cs_msaa_execute_function(cs, fragment);
 
    /*
     * Batching.  When primitives are already committed and another state block
@@ -828,6 +860,16 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * and costs one ioctl pair instead of one per draw.  When it does not fit,
     * this is where the batch is cut.
     */
+   if (cs->stream_open) {
+      /* The kernel installs one execute-table image for the whole DRAW.  Its
+       * validator therefore (correctly) refuses a submission that mixes two
+       * MS vertex-function indices.  Cut before the transition. */
+      if (cs->stream_execute_function != execute_function) {
+         cs->batch_boundary++;
+         if (wildcat_cs_submit(cs))
+            return -1;
+      }
+   }
    if (cs->stream_open) {
       if (!wildcat_cs_room_for_state_block(cs)) {
          if (cs->stream.entry_count + WC3C_MAX_STATE_BLOCK_ENTRIES +
@@ -848,6 +890,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       cs->stream.entry_count = 0;
       cs->stream.failed = 0;
       cs->stream_tex_bits = 0;
+      cs->stream_execute_function = execute_function;
    }
 
    if (wc3c_append_state_block_hw_primitive_live_mv(
@@ -858,6 +901,20 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
    cs->rgba_vertices = false;
+
+   /*
+    * RHEL3's common-C3 order is rasterization/MSCTRL, texturing, then
+    * fragment state.  Keep that order here as well: the fragment vertex mode
+    * can then be coupled to an already validated alpha-to-coverage bit.  The
+    * Tomcat raster/clip/function overrides still belong last because texture,
+    * fragment and polygon-offset state write the same selectors.
+    */
+   if (cs->msaa_active) {
+      wc3c_emit_multisample_control(&cs->stream, wildcat_cs_units(cs),
+                                    cs->msctrl);
+      if (cs->stream.failed)
+         return -1;
+   }
 
    /*
     * Texturing first: wc3c_emit_texture_state must precede
@@ -992,8 +1049,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          wc3c_emit_cull_functions(&cs->stream, &cs->cull, 1);
       if (cs->stream.failed)
          return -1;
-      cs->batch_draws++;
-      return 0;
+      goto multisample_functions;
    }
 
    if (fragment->blend || alpha_effective)
@@ -1001,13 +1057,26 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (!cs->depth_supported) {
       if (fragment->depth_test)
          return -1;
-      cs->batch_draws++;
-      return 0;
+      goto multisample_functions;
    }
    wc3c_emit_depth_state(&cs->stream, fragment->depth_func,
                          fragment->depth_write, fragment->depth_test);
    if (cs->stream.failed)
       return -1;
+
+multisample_functions:
+   if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) {
+      bool offset_routines =
+         wc3c_polygon_offset_armed(&cs->poly_offset) &&
+         cs->poly_offset.factor != 1.0f;
+
+      wc3c_emit_multisample_functions(&cs->stream,
+                                      &cs->primitive_raster,
+                                      offset_routines,
+                                      execute_function);
+      if (cs->stream.failed)
+         return -1;
+   }
    cs->batch_draws++;
    return 0;
 }
@@ -1136,10 +1205,13 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       }
       wc3c_emit_triangles_attr_exec(&cs->stream, vertices, n_vertices,
                                     cs->rgba_vertices,
-                                    cs->cull.enabled &&
-                                    cs->two_unit_cull_supported ?
-                                    WC3C_EXEC_FUNCTION_CULL_STR :
-                                    WC3C_EXEC_FUNCTION_STR);
+                                    cs->msaa_active &&
+                                    (cs->msctrl & WC3C_MSAA_ENABLE) ?
+                                    cs->stream_execute_function :
+                                    (cs->cull.enabled &&
+                                     cs->two_unit_cull_supported ?
+                                     WC3C_EXEC_FUNCTION_CULL_STR :
+                                     WC3C_EXEC_FUNCTION_STR));
       return cs->stream.failed ? -1 : 0;
    }
 
@@ -1148,6 +1220,9 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * native STR masks 0x84/0x8c select 0x20/0x22. */
    wc3c_emit_triangles_layout(&cs->stream, vertices, n_vertices,
                               wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              cs->msaa_active &&
+                              (cs->msctrl & WC3C_MSAA_ENABLE) ?
+                              cs->stream_execute_function :
                               wc3c_target_exec_function(&cs->cull,
                                                         cs->texture.enabled ||
                                                         cs->fog_active,
@@ -1163,13 +1238,25 @@ wildcat_cs_primitives(struct wildcat_cs *cs, const float *vertices,
    case WC3C_PRIMITIVE_TRIANGLES:
       return wildcat_cs_triangles(cs, vertices, n_vertices);
    case WC3C_PRIMITIVE_POINTS:
-      wc3c_emit_points_layout(&cs->stream, vertices, n_vertices,
-                              wildcat_cs_texcoords(cs), cs->rgba_vertices,
-                              &cs->primitive_raster);
+      if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))
+         wc3c_emit_points_layout_exec(&cs->stream, vertices, n_vertices,
+                                      wildcat_cs_texcoords(cs),
+                                      cs->rgba_vertices,
+                                      cs->stream_execute_function);
+      else
+         wc3c_emit_points_layout(&cs->stream, vertices, n_vertices,
+                                 wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                                 &cs->primitive_raster);
       break;
    case WC3C_PRIMITIVE_LINES:
-      wc3c_emit_lines_layout(&cs->stream, vertices, n_vertices,
-                             wildcat_cs_texcoords(cs), cs->rgba_vertices);
+      if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))
+         wc3c_emit_lines_layout_exec(&cs->stream, vertices, n_vertices,
+                                     wildcat_cs_texcoords(cs),
+                                     cs->rgba_vertices,
+                                     cs->stream_execute_function);
+      else
+         wc3c_emit_lines_layout(&cs->stream, vertices, n_vertices,
+                                wildcat_cs_texcoords(cs), cs->rgba_vertices);
       break;
    default:
       return -1;
@@ -1540,6 +1627,73 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    return ret;
 }
 
+int
+wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl)
+{
+   const uint32_t variable = WC3C_MSAA_ENABLE |
+      WC3C_MSAA_COVERAGE_ENABLE | WC3C_MSAA_COVERAGE_INVERT |
+      WC3C_MSAA_ALPHA_TO_COVERAGE | WC3C_MSAA_ALPHA_TO_ONE |
+      WC3C_MSAA_COVERAGE_MASK;
+
+   if ((msctrl & ~variable) != WC3C_MSAA_MODE_DISABLED) {
+      errno = EINVAL;
+      return -1;
+   }
+   cs->msctrl = msctrl;
+   return 0;
+}
+
+int
+wildcat_cs_set_msaa(struct wildcat_cs *cs, bool enable)
+{
+   struct drm_wildcat_msaa request = {0};
+   int ret;
+
+   if (cs->msaa_active == enable)
+      return 0;
+   if (!cs->msaa_supported) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+   /* The bounded hardware lifetime resolves into the hidden display image.
+    * It is neither a general multisample resource nor an offscreen target. */
+   if (enable && (!cs->double_buffered || cs->offscreen_target)) {
+      errno = EINVAL;
+      return -1;
+   }
+   /* Store/link/resolver ownership changes only at a render-finished boundary. */
+   if (wildcat_cs_finish(cs))
+      return -1;
+
+   if (wildcat_cs_submit_disabled()) {
+      cs->msaa_active = enable;
+      cs->msctrl = WC3C_MSAA_MODE_DISABLED;
+      cs->stream_execute_function = WC3C_EXEC_FUNCTION;
+      return 0;
+   }
+
+   request.size = sizeof(request);
+   request.samples = enable ? DRM_WILDCAT_MSAA_SAMPLES_4 :
+                              DRM_WILDCAT_MSAA_SAMPLES_NONE;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_MSAA, &request);
+   if (ret) {
+      if (enable && !cs->warned_msaa) {
+         cs->warned_msaa = true;
+         mesa_logw("wildcat: native 4x MSAA unavailable (%s)\n",
+                   strerror(errno));
+      } else if (!enable) {
+         mesa_logw("wildcat: native 4x MSAA release failed: %s\n",
+                   strerror(errno));
+      }
+      return ret;
+   }
+
+   cs->msaa_active = enable;
+   cs->msctrl = WC3C_MSAA_MODE_DISABLED;
+   cs->stream_execute_function = WC3C_EXEC_FUNCTION;
+   return 0;
+}
+
 /*
  * Ask the kernel for double buffering, for this client only.
  *
@@ -1560,6 +1714,8 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
 
    if (!cs->double_buffer_supported || cs->double_buffered == enable)
       return 0;
+   if (!enable && cs->msaa_active && wildcat_cs_set_msaa(cs, false))
+      return -1;
    if (wildcat_cs_submit_disabled())
       return 0;
    /* It moves the draw image, so nothing may still be queued for the old one. */
@@ -1596,6 +1752,8 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
       errno = EOPNOTSUPP;
       return -1;
    }
+   if (offscreen && cs->msaa_active && wildcat_cs_set_msaa(cs, false))
+      return -1;
    if (offscreen) {
       if (!width || !height) {
          errno = EINVAL;

@@ -116,6 +116,12 @@ st_update_sample_state(struct st_context *st)
    unsigned sample_mask = 0xffffffff;
    unsigned sample_count = st->state.fb_num_samples;
 
+   if (st->pipe->set_sample_coverage)
+      st->pipe->set_sample_coverage(
+         st->pipe, st->ctx->Multisample.SampleCoverage,
+         st->ctx->Multisample.SampleCoverageValue,
+         st->ctx->Multisample.SampleCoverageInvert);
+
    if (_mesa_is_multisample_enabled(st->ctx) && sample_count > 1) {
       /* unlike in gallium/d3d10 the mask is only active if msaa is enabled */
       if (st->ctx->Multisample.SampleCoverage) {

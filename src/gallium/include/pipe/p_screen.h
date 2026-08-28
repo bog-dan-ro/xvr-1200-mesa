@@ -223,6 +223,19 @@ struct pipe_screen {
                                unsigned bindings);
 
    /**
+    * Optional native-window-only multisample configuration query.
+    *
+    * This does not advertise general multisample resources or FBO support.
+    * DRI uses it only while constructing native drawable configurations whose
+    * private multisample attachment is backed by a winsys-specific lifetime.
+    */
+   bool (*is_native_window_msaa_supported)(struct pipe_screen *,
+                                           enum pipe_format color_format,
+                                           enum pipe_format zs_format,
+                                           unsigned sample_count,
+                                           bool double_buffered);
+
+   /**
     * Check if the given pipe_format is supported as output for this
     * codec/profile.
     * \param profile  profile to check, may also be PIPE_VIDEO_PROFILE_UNKNOWN
