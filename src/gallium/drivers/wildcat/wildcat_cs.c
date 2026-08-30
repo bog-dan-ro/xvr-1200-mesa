@@ -242,6 +242,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->fog_texture_targets_supported = cs->textured_fog_supported &&
       (features & DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS);
    cs->user_clip_supported = features & DRM_WILDCAT_FEATURE_USER_CLIP;
+   cs->polygon_mode_supported = cs->blend_supported && cs->points_lines_supported &&
+      (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -791,6 +793,18 @@ wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
    cs->cull.enabled = enabled;
    cs->cull.cull_front = cull_front;
    cs->cull.front_ccw = front_ccw;
+   /* The draw-module path sets cull and nothing else; it has already
+    * decomposed unfilled polygons, so the hardware must fill. */
+   cs->cull.polygon_front = WC3C_POLYGON_FILL;
+   cs->cull.polygon_back = WC3C_POLYGON_FILL;
+}
+
+void
+wildcat_cs_set_polygon_mode(struct wildcat_cs *cs, uint32_t front,
+                            uint32_t back)
+{
+   cs->cull.polygon_front = front;
+   cs->cull.polygon_back = back;
 }
 
 void
@@ -895,6 +909,30 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          return -1;
       execute_function = WC3C_EXEC_FUNCTION_CLIP;
    }
+   /*
+    * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
+    * triangle lists, no multisampling, no user clipping, no point smoothing
+    * under a POINT face (the vendor moves the raster output to 0xb5 there),
+    * and differing faces only with at most one ordinary 2D unit, because the
+    * two-sided routine class is 0x22 beside a 3D/cube target or two units and
+    * that stream was not measured.  Refused here so a kernel -EINVAL can
+    * never take a whole batch with it; the layer above keeps such draws on
+    * the draw module in the first place.
+    */
+   if (cs->cull.polygon_front != WC3C_POLYGON_FILL ||
+       cs->cull.polygon_back != WC3C_POLYGON_FILL) {
+      if (!cs->polygon_mode_supported ||
+          cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          cs->clip.enabled ||
+          (cs->primitive_raster.point_smooth &&
+           wc3c_polygon_has(&cs->cull, WC3C_POLYGON_POINT)) ||
+          (wc3c_polygon_two_sided(&cs->cull) &&
+           (cs->texture1.enabled ||
+            (cs->texture.enabled &&
+             cs->texture.target != WC3C_TEX_TARGET_2D))))
+         return -1;
+   }
 
    /*
     * Batching.  When primitives are already committed and another state block
@@ -969,6 +1007,8 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 
       textured.texture = wildcat_cs_texture_vertex_bits(cs);
       textured.texture_units = wildcat_cs_units(cs);
+      textured.polygon_front = cs->cull.polygon_front;
+      textured.polygon_back = cs->cull.polygon_back;
       wc3c_emit_texture_state_units(&cs->stream, &cs->texture,
                                     cs->texture1.enabled ? &cs->texture1 : NULL,
                                     &textured, &cs->primitive_raster);
@@ -1045,6 +1085,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        * the block that decides whether the two-unit routine survives; it has to
        * recompose the same word the texture block did. */
       textured.texture_units = wildcat_cs_units(cs);
+      /* ABI 1.43: the same five words the state and texture blocks sent. */
+      textured.polygon_front = cs->cull.polygon_front;
+      textured.polygon_back = cs->cull.polygon_back;
       /*
        * ABI 1.34.  CG_DLCTRL has no enable bit, so the ROP stays latched across
        * submissions and the frame that turns logic op off has to say so once --
