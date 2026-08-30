@@ -388,6 +388,7 @@ struct wc_vs_semantics {
    bool lit;			/* any lighting state uniform */
    bool unsupported;		/* a lighting form this ABI does not take */
    bool eye_space;		/* STATE_MODELVIEW_MATRIX_INVTRANS: lit in eye space */
+   bool normalize;		/* a frsq: GL_NORMALIZE's normalize of the normal */
    int in_normal, in_color;	/* vertex input index, -1 = absent */
    int cur_normal, cur_color;	/* STATE_CURRENT_ATTRIB slots */
    int normal_scale;
@@ -6173,6 +6174,27 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          break;
       }
    }
+   /*
+    * GL_NORMALIZE leaves no state slot behind: ffvertex_prog.c's
+    * get_transformed_normal() emits normalize_vec3 (fdot3, frsq, fmul) on
+    * the normal in place of the STATE_NORMAL_SCALE multiply.  In the
+    * object-space directional form this ABI takes, that frsq is the only one
+    * Mesa emits -- a positional light, a local viewer or an eye-space half
+    * vector load STATE_LIGHT_POSITION / STATE_MODELVIEW_MATRIX_INVTRANS
+    * first and are refused on those.  The lit routines dot the normal
+    * exactly as sent (draw-elements-vs-inputs read N.L = 1 for a raw
+    * (1,1,1) under GL_NORMALIZE), so a normalizing program stays on the
+    * draw module.
+    */
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_alu &&
+                nir_instr_as_alu(instr)->op == nir_op_frsq)
+               sem->normalize = true;
+         }
+      }
+   }
 }
 
 static struct wc_vs_semantics *
@@ -6284,6 +6306,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    if (sem->eye_space) {
       *why = "eye-space lighting (a positional light, local viewer or "
              "separate specular)";
+      return false;
+   }
+   if (sem->normalize) {
+      *why = "GL_NORMALIZE (the lit routines take the normal as sent; the "
+             "vendor's normalizing routine pair is not in ABI 1.44)";
       return false;
    }
    /*
