@@ -138,6 +138,15 @@ struct wildcat_cs {
     * only whether the kernel takes the non-FILL vertex-mode words.
     */
    bool polygon_mode_supported;
+   /*
+    * ABI 1.44: fixed-function lighting.  `lighting` is the frame's state
+    * (lights in object space, raw colours, the material); `normals` says the
+    * primitive layout carries a normal, which is exactly "lighting.enabled"
+    * at begin time and is what the payload sizing reads.
+    */
+   struct wc3c_lighting_state lighting;
+   bool lighting_supported;
+   bool normals;
    bool readback_supported;
    bool depth_readback_supported;
    bool scissor_supported;
@@ -463,6 +472,14 @@ void wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
  */
 void wildcat_cs_set_polygon_mode(struct wildcat_cs *cs, uint32_t front,
                                  uint32_t back);
+/*
+ * ABI 1.44: the lighting state for the next begin (a copy; NULL disables).
+ * `enabled` draws run the lit routines and their vertices carry a normal after
+ * the colour.  Refused by wildcat_cs_begin beside two units, a 3D/cube
+ * target, fog, multisampling, user clipping or points/lines.
+ */
+void wildcat_cs_set_lighting(struct wildcat_cs *cs,
+                             const struct wc3c_lighting_state *light);
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,
