@@ -129,6 +129,9 @@ struct wildcat_cs {
    bool modelview_valid;
    float modelview[16];
    struct wc3c_cull_state cull;
+   /* ABI 1.42: user clip planes, in the space the caller chose for Tomcat. */
+   struct wc3c_clip_state clip;
+   bool user_clip_supported;
    bool readback_supported;
    bool depth_readback_supported;
    bool scissor_supported;
@@ -435,6 +438,9 @@ void wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m);
  * without the other.
  */
 void wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m);
+/* ABI 1.42: `enable_mask` bit i = plane i, up to six; NULL planes disables. */
+void wildcat_cs_set_clip(struct wildcat_cs *cs, uint32_t enable_mask,
+                         const float planes[6][4]);
 
 /*
  * Backface culling for the next begin.  `front_ccw` is the winding in the

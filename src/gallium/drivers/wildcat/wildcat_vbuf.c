@@ -989,6 +989,20 @@ wildcat_trace_enabled(void)
  * a fog range different from its depth range: eight probes, hardware within one
  * 8-bit level of the software reference across the whole curve.
  */
+/*
+ * WILDCAT_USER_CLIP=0 keeps user clip planes on the draw module (the CPU
+ * clipper) for an A/B; the default is the geometry engine (ABI 1.42).
+ */
+static bool
+wildcat_user_clip_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_USER_CLIP", true);
+   return cached != 0;
+}
+
 static bool
 wildcat_fog_enabled(void)
 {
@@ -7134,6 +7148,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
    bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2];
+   bool clip_hw;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -7159,8 +7174,18 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * decomposition and provoking-vertex preservation; the vbuf backend then
     * makes each independent primitive's packed colour constant.
     */
+   /*
+    * ABI 1.42: user clip planes go to the geometry engine's routine 0x24 --
+    * triangles only, six planes, no multisampling -- and the planes are
+    * re-expressed below once the transform is known.  Anything else keeps the
+    * draw module's clipper.
+    */
+   clip_hw = rast->clip_plane_enable != 0 && wvr->cs.user_clip_supported &&
+             wildcat_user_clip_enabled() &&
+             !(rast->clip_plane_enable & ~0x3fu) && !wvr->cs.msaa_active;
    if (rast->rasterizer_discard || rast->clip_halfz ||
-       rast->clip_plane_enable || rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+       (rast->clip_plane_enable && !clip_hw) ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL ||
        rast->fill_back != PIPE_POLYGON_MODE_FILL) {
       wildcat_hwtl_fallback(wvr, "polygon mode, user clip planes "
                             "or rasterizer discard");
@@ -7656,6 +7681,45 @@ probed:
       return true;		/* GL draws nothing at all */
    cull_front = rast->cull_face == PIPE_FACE_FRONT;
    front_ccw = flip_y ? rast->front_ccw : !rast->front_ccw;
+
+   /*
+    * ABI 1.42: the user clip planes, in the space routine 0x24 sees them in.
+    * st/mesa hands over _ClipUserPlane, i.e. planes in CLIP space.  The vendor
+    * loads its EYE-space planes and sends no modelview for a pure clip state,
+    * which left the routine's input space open; the Blade settled it on
+    * 2026-08-30 (probe glwcclip): the routine dots the planes with the RAW
+    * VERTEX and ignores the modelview register -- identity modelview plus
+    * object-space planes cut at the exact eye-space column, while the real
+    * modelview plus eye-space planes cut where those numbers read as an
+    * object-space plane.  So the planes go out in OBJECT space regardless of
+    * fog: p_obj = MVP^T p_clip, with the recovered `pos.a` as the map from
+    * the raw attribute to clip space and its bias (a clip-space translation)
+    * folded into w.
+    */
+   if (clip_hw) {
+      float planes[6][4] = { { 0 } };
+      /* softpipe forwards set_clip_state to the draw module without keeping
+       * a copy; the planes live behind its six frustum planes. */
+      const float (*ucp)[4] = (const float (*)[4])&draw->plane[6];
+      unsigned p;
+
+      for (p = 0; p < 6; p++) {
+         if (!(rast->clip_plane_enable & (1u << p)))
+            continue;
+         for (j = 0; j < 4; j++) {
+            float v = 0.0f;
+
+            for (i = 0; i < 4; i++)
+               v += pos.a[i][j] * ucp[p][i];
+            planes[p][j] = v;
+         }
+         for (i = 0; i < 4; i++)
+            planes[p][3] += pos.bias[i] * ucp[p][i];
+      }
+      wildcat_cs_set_clip(&wvr->cs, rast->clip_plane_enable, planes);
+   } else {
+      wildcat_cs_set_clip(&wvr->cs, 0, NULL);
+   }
 
    /*
     * Before the fragment state, which reads modelview_valid to decide whether
