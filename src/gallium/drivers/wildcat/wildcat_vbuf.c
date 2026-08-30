@@ -2408,7 +2408,7 @@ wildcat_vbuf_textured_fog_program(
    unsigned instruction = 0;
    int color_in = -1, fog_in = -1, tex_in = -1;
    int sample_temp = -1, fog_temp = -1;
-   bool match = true;
+   bool match = true, direct = false;
 
    if (info->processor != MESA_SHADER_FRAGMENT ||
        (info->num_inputs != 2 && info->num_inputs != 3) ||
@@ -2419,9 +2419,17 @@ wildcat_vbuf_textured_fog_program(
        info->const_buffers_declared != 1u ||
        info->immediate_count != 0 || info->uses_kill || info->writes_z ||
        info->indirect_files || info->dim_indirect_files ||
-       info->num_instructions != 7 ||
-       info->opcode_count[TGSI_OPCODE_MOV] != 2 ||
-       info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
+       /*
+        * Seven instructions with a 2D sampler (a coordinate MOV first), six
+        * with a 3D or cube sampler, which st/mesa feeds from the input
+        * directly (dumped 2026-08-30: `TXP TEMP[0], IN[1], SAMP[0], 3D` and
+        * `TEX TEMP[0], IN[1].xyzz, SAMP[0], CUBE`).
+        */
+       (info->num_instructions != 7 && info->num_instructions != 6) ||
+       info->opcode_count[TGSI_OPCODE_MOV] !=
+          (info->num_instructions == 7 ? 2u : 1u) ||
+       info->opcode_count[TGSI_OPCODE_TXP] +
+          info->opcode_count[TGSI_OPCODE_TEX] != 1 ||
        info->opcode_count[TGSI_OPCODE_MUL] != 1 ||
        info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
        info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
@@ -2471,8 +2479,22 @@ wildcat_vbuf_textured_fog_program(
       inst = &parse.FullToken.FullInstruction;
       op = &inst->Instruction;
 
+      /*
+       * A 3D or cube program has no coordinate MOV: its sampler instruction
+       * comes first and reads the input.  Start such a program at stage 1 so
+       * the sampler check below sees it, and remember it did so that the
+       * stage can require the input-sourced form.
+       */
+      if (instruction == 0 && op->Opcode != TGSI_OPCODE_MOV) {
+         direct = true;
+         instruction = 1;
+      }
       switch (instruction++) {
       case 0:
+         /*
+          * st/mesa's projective coordinate move for a 2D sampler: .xyxw
+          * (z is dead).  Only the 2D program carries it.
+          */
          match = op->Opcode == TGSI_OPCODE_MOV && !op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
@@ -2487,19 +2509,50 @@ wildcat_vbuf_textured_fog_program(
             sample_temp = inst->Dst[0].Register.Index;
          break;
       case 1:
-         match = op->Opcode == TGSI_OPCODE_TXP && op->Texture &&
-                 !op->Saturate && inst->Texture.NumOffsets == 0 &&
-                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+         /*
+          * The sampler instruction, in one of the three exact shapes dumped:
+          *   2D    TXP TEMP[s], TEMP[s],    SAMP[0], 2D    (after the MOV)
+          *   3D    TXP TEMP[s], IN[tex],    SAMP[0], 3D    (direct)
+          *   CUBE  TEX TEMP[s], IN[tex].xyzz, SAMP[0], CUBE (direct)
+          * Any other pairing of opcode, source and target is a program this
+          * recognizer has never seen and fails closed.
+          */
+         match = op->Texture && !op->Saturate &&
+                 inst->Texture.NumOffsets == 0 &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
-                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
-                                    sample_temp, TGSI_WRITEMASK_XYZW) &&
-                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
-                                    sample_temp, TGSI_SWIZZLE_X,
-                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
-                                    TGSI_SWIZZLE_W) &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index >= 0 &&
                  wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_SAMPLER, 0,
                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
                                     TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+         if (!match)
+            break;
+         if (!direct) {
+            match = op->Opcode == TGSI_OPCODE_TXP &&
+                    inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                    wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                       sample_temp, TGSI_WRITEMASK_XYZW) &&
+                    wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                       sample_temp, TGSI_SWIZZLE_X,
+                                       TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                       TGSI_SWIZZLE_W);
+         } else {
+            sample_temp = inst->Dst[0].Register.Index;
+            match = wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                       sample_temp, TGSI_WRITEMASK_XYZW) &&
+                    ((op->Opcode == TGSI_OPCODE_TXP &&
+                      inst->Texture.Texture == TGSI_TEXTURE_3D &&
+                      wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT,
+                                         tex_in, TGSI_SWIZZLE_X,
+                                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                         TGSI_SWIZZLE_W)) ||
+                     (op->Opcode == TGSI_OPCODE_TEX &&
+                      inst->Texture.Texture == TGSI_TEXTURE_CUBE &&
+                      wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT,
+                                         tex_in, TGSI_SWIZZLE_X,
+                                         TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                         TGSI_SWIZZLE_Z)));
+         }
          break;
       case 2:
          match = op->Opcode == TGSI_OPCODE_MUL && !op->Saturate &&
@@ -3168,6 +3221,13 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
     * because a program the fog gate recognised has an affine position and an
     * affine colour by construction -- which is what the late declines test.
     */
+   /*
+    * ABI 1.41: register 50 goes out with every frame, fog or not, so a
+    * previous process's 0x88 cannot leak into an unfogged complex-routine
+    * draw and a fogged 3D/cube draw always carries the function it needs.
+    * Two words; the kernel pins the value against the fog witness.
+    */
+   state->light_function_emit = 1;
    if (wvr->fog_ok && !wvr->cs.modelview_valid) {
       wildcat_drops.soft_fog_declined++;
    } else if (wvr->fog_ok) {
@@ -7131,16 +7191,23 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
    /*
-    * Pass R1 closes exactly one textured-fog selector state: pre-lit colour,
-    * one ordinary 2D unit, output function 0xbf.  The fragment recognizer can
-    * also appear beside multitexture or a 3D/cube sampler, but no vendor chain
-    * proves those combinations.  Decline before opening the stream; the caller
-    * then clears fog_ok and sends the whole draw to softpipe.
+    * Pass R1 closed one textured-fog selector state: pre-lit colour, one
+    * ordinary 2D unit, output function 0xbf.  ABI 1.41 adds one 3D or cube
+    * unit on the same producer -- __TC3ValidateFunctions@00139acc's fog arms
+    * never read the target, and the Solaris device libraries encode the same
+    * 0xbc + 2*textured + (lit||fog) rule.  Two units stay declined: the
+    * vendor rewrites a depth-tested two-unit fogged draw's vertex-mode target
+    * to 0x70000 for a single-level equal-filter unit-0 texture, and that
+    * stream has not been measured.  Decline before opening the stream; the
+    * caller then clears fog_ok and sends the whole draw to softpipe.
     */
    if (wvr->fog_ok && textured &&
-       (units != 1u || wvr->cs.texture.target != WC3C_TEX_TARGET_2D)) {
+       (units != 1u ||
+        (wvr->cs.texture.target != WC3C_TEX_TARGET_2D &&
+         !wvr->cs.fog_texture_targets_supported))) {
       wildcat_hwtl_fallback(wvr,
-         "fog with anything other than one 2D texture");
+         units != 1u ? "fog with two texture units" :
+         "fog with a 3D/cube texture on a kernel without ABI 1.41");
       return false;
    }
    /*

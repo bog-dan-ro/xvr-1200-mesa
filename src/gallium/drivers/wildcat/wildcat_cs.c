@@ -239,6 +239,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->fog_supported = features & DRM_WILDCAT_FEATURE_FOG;
    cs->textured_fog_supported = cs->fog_supported &&
       (features & DRM_WILDCAT_FEATURE_TEXTURED_FOG);
+   cs->fog_texture_targets_supported = cs->textured_fog_supported &&
+      (features & DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS);
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;

@@ -136,6 +136,8 @@ struct wildcat_cs {
    bool fog_supported;
    /* ABI 1.37: the same fog state with exactly one ordinary 2D texture. */
    bool textured_fog_supported;
+   /* ABI 1.41: fog beside one 3D or cube-map texture (FOG_TEXTURE_TARGETS). */
+   bool fog_texture_targets_supported;
    /*
     * ABI 1.34: colour logic operations and the stencil test.
     *
