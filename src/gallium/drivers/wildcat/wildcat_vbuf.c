@@ -168,6 +168,18 @@
 struct wc_hwtl_slot {
    bool present;
    bool linear;		/* false: constant, and only `bias` matters */
+   /*
+    * A texture coordinate may be affine in TWO inputs: fixed-function texgen
+    * on S and T takes them from the position while R and Q still come from
+    * the texcoord attribute (glwctexgen, 2026-08-30 -- object- and eye-linear
+    * generation fell back on exactly this).  `two`/`src2` name the second
+    * input; its matrix lives beside the slot (wc_hwtl_cache.tex_a2, the
+    * draw's tex_a2[]) so that this struct, which every cache hit copies four
+    * times, does not grow -- these two bytes are its padding.  Position and
+    * colour never use it.
+    */
+   bool two;
+   uint8_t src2;
    unsigned src;	/* input slot, when linear */
    float a[4][4];	/* out[i] = sum_j a[i][j] * in[src][j] + bias[i] */
    float bias[4];
@@ -237,6 +249,8 @@ struct wc_hwtl_cache {
    int pos_slot, col_slot, tex_slot[2];
    /* The recovered maps live in the entry, so one way is self-contained. */
    struct wc_hwtl_slot pos, col, tex[2];
+   /* The second input's matrix of a two-input texcoord (tex[i].two). */
+   float tex_a2[2][4][4];
 };
 
 /*
@@ -6031,11 +6045,12 @@ wc_hwtl_check_value(unsigned set, unsigned v, unsigned k, unsigned j)
  */
 static bool
 wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
-                unsigned slot, unsigned check_set, struct wc_hwtl_slot *out)
+                unsigned slot, unsigned check_set, struct wc_hwtl_slot *out,
+                float a2[4][4])
 {
    float ak[WC_HWTL_MAX_IN][4][4];
    const float *bias = wvr->hwtl_out[0][slot];
-   unsigned k, i, j, v, nonzero = 0, last = 0;
+   unsigned k, i, j, v, nonzero = 0, first = 0, last = 0;
 
    for (i = 0; i < 4; i++)
       out->bias[i] = bias[i];
@@ -6053,11 +6068,15 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
          }
       }
       if (any) {
+         if (!nonzero)
+            first = k;
          nonzero++;
          last = k;
       }
    }
-   if (nonzero > 1)
+   /* One input, or two for the texgen shape; the caller refuses `two` where
+    * the hardware layout cannot take it (position, colour). */
+   if (nonzero > 2)
       return false;
 
    /*
@@ -6086,11 +6105,19 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
 
    out->present = true;
    out->linear = nonzero != 0;
-   out->src = last;
+   out->src = first;
+   out->two = nonzero == 2;
+   out->src2 = (uint8_t)last;
    if (out->linear)
-      memcpy(out->a, ak[last], sizeof(out->a));
+      memcpy(out->a, ak[first], sizeof(out->a));
    else
       memset(out->a, 0, sizeof(out->a));
+   if (a2) {
+      if (out->two)
+         memcpy(a2, ak[last], sizeof(ak[last]));
+      else
+         memset(a2, 0, sizeof(ak[last]));
+   }
    return true;
 }
 
@@ -6685,7 +6712,8 @@ wc_hwtl_slot_same(const struct wc_hwtl_slot *a, const struct wc_hwtl_slot *b)
       return true;
    if (a->linear != b->linear)
       return false;
-   if (a->linear && a->src != b->src)
+   if (a->linear && (a->src != b->src || a->two != b->two ||
+                     (a->two && a->src2 != b->src2)))
       return false;
    for (i = 0; i < 4; i++) {
       if (fabsf(a->bias[i] - b->bias[i]) >
@@ -6759,7 +6787,8 @@ wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
 #define WC_HWTL_DUMP_CONSTS	16u
 
 static void
-wc_hwtl_dump_slot(const char *what, int slot, const struct wc_hwtl_slot *s)
+wc_hwtl_dump_slot(const char *what, int slot, const struct wc_hwtl_slot *s,
+                  const float a2[4][4])
 {
    if (slot < 0) {
       mesa_logw("wildcat:   %s: absent", what);
@@ -6775,11 +6804,18 @@ wc_hwtl_dump_slot(const char *what, int slot, const struct wc_hwtl_slot *s)
                 s->bias[0], s->bias[1], s->bias[2], s->bias[3]);
       return;
    }
-   mesa_logw("wildcat:   %s: output %d = M * in[%u] + b", what, slot, s->src);
+   mesa_logw("wildcat:   %s: output %d = M * in[%u] + b%s", what, slot, s->src,
+             s->two ? " + M2 * in[src2]" : "");
    for (unsigned i = 0; i < 4; i++)
       mesa_logw("wildcat:     M[%u] = [%.6f %.6f %.6f %.6f]  b[%u] = %.6f",
                 i, s->a[i][0], s->a[i][1], s->a[i][2], s->a[i][3],
                 i, s->bias[i]);
+   if (s->two && a2) {
+      mesa_logw("wildcat:     src2 = in[%u]", s->src2);
+      for (unsigned i = 0; i < 4; i++)
+         mesa_logw("wildcat:     M2[%u] = [%.6f %.6f %.6f %.6f]", i,
+                   a2[i][0], a2[i][1], a2[i][2], a2[i][3]);
+   }
 }
 
 static void
@@ -6829,10 +6865,10 @@ wc_hwtl_dump_vs(const struct draw_context *draw,
                 c[i * 4 + 0], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]);
 
    mesa_logw("wildcat:   recovered maps (nin %u):", e->nin);
-   wc_hwtl_dump_slot("pos", e->pos_slot, &e->pos);
-   wc_hwtl_dump_slot("col", e->col_slot, &e->col);
-   wc_hwtl_dump_slot("tex0", e->tex_slot[0], &e->tex[0]);
-   wc_hwtl_dump_slot("tex1", e->tex_slot[1], &e->tex[1]);
+   wc_hwtl_dump_slot("pos", e->pos_slot, &e->pos, NULL);
+   wc_hwtl_dump_slot("col", e->col_slot, &e->col, NULL);
+   wc_hwtl_dump_slot("tex0", e->tex_slot[0], &e->tex[0], e->tex_a2[0]);
+   wc_hwtl_dump_slot("tex1", e->tex_slot[1], &e->tex[1], e->tex_a2[1]);
 }
 
 /*
@@ -6997,6 +7033,17 @@ wc_hwtl_apply(const struct wc_hwtl_slot *s, const float in[4], float out[4])
                s->a[i][2] * in[2] + s->a[i][3] * in[3];
 }
 
+/* The second input's term of a two-input map, added to `out`. */
+static inline void
+wc_hwtl_apply_add2(const float a2[4][4], const float in2[4], float out[4])
+{
+   unsigned i;
+
+   for (i = 0; i < 4; i++)
+      out[i] += a2[i][0] * in2[0] + a2[i][1] * in2[1] +
+                a2[i][2] * in2[2] + a2[i][3] * in2[3];
+}
+
 static bool
 wc_hwtl_is_identity(const struct wc_hwtl_slot *s)
 {
@@ -7147,7 +7194,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    const struct pipe_viewport_state *vp;
    struct draw_context *draw = sp->draw;
    struct wc_hwtl_slot pos = {0}, col = {0}, tex[2] = { {0}, {0} };
-   struct wc_hwtl_attr pos_attr, col_attr, tex_attr[2];
+   struct wc_hwtl_attr pos_attr, col_attr, tex_attr[2], tex_attr2[2];
+   /* The second-input matrices live in the cache entry (hit or fill); this
+    * only points at them, so an ordinary draw carries nothing extra. */
+   const float (*tex_a2)[4][4] = NULL;
+   bool any_two;
    struct wildcat_vbuf_map map;
    unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
@@ -7333,6 +7384,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             col = c->col;
             tex[0] = c->tex[0];
             tex[1] = c->tex[1];
+            tex_a2 = c->tex_a2;
             pos_slot = c->pos_slot;
             col_slot = c->col_slot;
             tex_slot[0] = c->tex_slot[0];
@@ -7401,14 +7453,15 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
 
       if (!read || verify) {
          if (pos_slot >= 0 && (unsigned)pos_slot < WC_HWTL_MAX_OUT)
-            wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos);
+            wc_hwtl_extract(wvr, nin, (unsigned)pos_slot, 0, &pos, NULL);
          /* Check set 1 for colour: it is the clamped output. */
          if (col_slot >= 0 && (unsigned)col_slot < WC_HWTL_MAX_OUT)
             wc_hwtl_extract(wvr, nin, (unsigned)col_slot,
-                            rast->clamp_vertex_color ? 1u : 0u, &col);
+                            rast->clamp_vertex_color ? 1u : 0u, &col, NULL);
          for (i = 0; i < 2; i++)
             if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
-               wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i]);
+               wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i],
+                               wvr->hwtl_fill->tex_a2[i]);
       }
 
       if (verify) {
@@ -7447,12 +7500,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    }
 
    if (pos_slot < 0 || (unsigned)pos_slot >= WC_HWTL_MAX_OUT || !pos.present ||
-       !pos.linear) {
+       !pos.linear || pos.two) {
       wildcat_hwtl_fallback(wvr, "position is not an affine function of one "
                             "vertex attribute");
       return false;
    }
-   if (col_slot >= 0 && !col.present) {
+   if (col_slot >= 0 && (!col.present || col.two)) {
       wildcat_hwtl_fallback(wvr, "the colour output is not affine");
       return false;
    }
@@ -7464,6 +7517,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       e->col = col;
       e->tex[0] = tex[0];
       e->tex[1] = tex[1];
+      /* tex_a2 was written into this entry by the extractor above. */
       e->nin = nin;
       e->pos_slot = pos_slot;
       e->col_slot = col_slot;
@@ -7474,6 +7528,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    }
 
 probed:
+   /* The probe path recovered its maps into the fill entry; the hit path
+    * pointed here at its own entry above. */
+   if (!tex_a2)
+      tex_a2 = wvr->hwtl_fill->tex_a2;
    /* Same rule as the draw-module path: no COLOR varying means the colour is
     * a fragment constant, and only a lone vec4 can be claimed as one.  This is
     * NOT cached -- the fragment constant changes independently of the vertex
@@ -7493,29 +7551,46 @@ probed:
        */
       if (!tex[i].present || tex[i].a[3][0] != 0.0f ||
           tex[i].a[3][1] != 0.0f || tex[i].a[3][2] != 0.0f ||
-          tex[i].a[3][3] + tex[i].bias[3] != 1.0f) {
+          (tex[i].two && (tex_a2[i][3][0] != 0.0f ||
+                          tex_a2[i][3][1] != 0.0f ||
+                          tex_a2[i][3][2] != 0.0f)) ||
+          tex[i].a[3][3] + (tex[i].two ? tex_a2[i][3][3] : 0.0f) +
+             tex[i].bias[3] != 1.0f) {
          wildcat_hwtl_fallback(wvr, "the texture coordinate is projective or "
                                "not affine");
          return false;
       }
    }
 
+   any_two = (tex_slot[0] >= 0 && tex[0].two) ||
+             (tex_slot[1] >= 0 && tex[1].two);
+
    /* Resolve each attribute to a base pointer and a stride. */
    {
       const struct sp_velems_state *ve = sp->velems;
-      const unsigned needed[4] = {
+      const unsigned needed[6] = {
          pos.src,
          col.present && col.linear ? col.src : pos.src,
          tex[0].present && tex[0].linear ? tex[0].src : pos.src,
-         tex[1].present && tex[1].linear ? tex[1].src : pos.src };
-      struct wc_hwtl_attr *dst[4] = { &pos_attr, &col_attr, &tex_attr[0],
-                                      &tex_attr[1] };
+         tex[1].present && tex[1].linear ? tex[1].src : pos.src,
+         tex[0].present && tex[0].two ? tex[0].src2 : pos.src,
+         tex[1].present && tex[1].two ? tex[1].src2 : pos.src };
+      struct wc_hwtl_attr *dst[6] = { &pos_attr, &col_attr, &tex_attr[0],
+                                      &tex_attr[1], &tex_attr2[0],
+                                      &tex_attr2[1] };
+      /* The second texcoord input exists only for the texgen shape (one test
+       * per draw here; the ordinary draw's loop is the four it always was). */
+      const unsigned nattr = any_two ? 6u : 4u;
 
-      for (i = 0; i < 4; i++) {
+      for (i = 0; i < nattr; i++) {
          const struct pipe_vertex_element *e;
          const struct pipe_vertex_buffer *vb;
          const uint8_t *base;
 
+         if (i >= 4 && !(tex[i - 4].present && tex[i - 4].two)) {
+            dst[i]->max_index = UINT_MAX;
+            continue;
+         }
          if (needed[i] >= ve->count) {
             wildcat_hwtl_fallback(wvr, "a shader input has no vertex element");
             return false;
@@ -7564,6 +7639,9 @@ probed:
       max_index = MIN2(MIN3(pos_attr.max_index, col_attr.max_index,
                             tex_attr[0].max_index),
                        tex_attr[1].max_index);
+      if (any_two)
+         max_index = MIN3(max_index, tex_attr2[0].max_index,
+                          tex_attr2[1].max_index);
    }
    if (!wc_hwtl_position_format(pos_attr.format)) {
       wildcat_hwtl_fallback(wvr, "the position array is not 2 or 3 floats");
@@ -7850,7 +7928,7 @@ probed:
       !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format));
    for (i = 0; i < 2; i++)
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
-         (tex[i].linear && wc_hwtl_is_identity(&tex[i]));
+         (tex[i].linear && !tex[i].two && wc_hwtl_is_identity(&tex[i]));
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
                 "RGBA=%u alpha-test=%u func=%u ref=%u\n",
@@ -7919,6 +7997,15 @@ probed:
                      src_v = in;
                   } else {
                      wc_hwtl_apply(&tex[u], in, v);
+#ifndef WILDCAT_HWTL_NO_TWO
+                     if (any_two && tex[u].two) {
+                        float in2[4];
+
+                        if (!wc_hwtl_fetch(&tex_attr2[u], vi, in2))
+                           goto unsupported_format;
+                        wc_hwtl_apply_add2(tex_a2[u], in2, v);
+                     }
+#endif
                      src_v = v;
                   }
                   /* s/q before the POT scale; see wildcat_vbuf_rcp_q().
