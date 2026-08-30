@@ -241,6 +241,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_TEXTURED_FOG);
    cs->fog_texture_targets_supported = cs->textured_fog_supported &&
       (features & DRM_WILDCAT_FEATURE_FOG_TEXTURE_TARGETS);
+   cs->user_clip_supported = features & DRM_WILDCAT_FEATURE_USER_CLIP;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -759,6 +760,20 @@ wildcat_cs_set_transform(struct wildcat_cs *cs, const float *m)
 }
 
 void
+wildcat_cs_set_clip(struct wildcat_cs *cs, uint32_t enable_mask,
+                    const float planes[6][4])
+{
+   if (!planes || !(enable_mask & 0x3fu)) {
+      cs->clip.enabled = 0;
+      cs->clip.enable_mask = 0;
+      return;
+   }
+   cs->clip.enabled = 1;
+   cs->clip.enable_mask = enable_mask & 0x3fu;
+   memcpy(cs->clip.planes, planes, sizeof(cs->clip.planes));
+}
+
+void
 wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m)
 {
    if (m) {
@@ -868,6 +883,18 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES)
       return -1;
    execute_function = wildcat_cs_msaa_execute_function(cs, fragment);
+   /*
+    * ABI 1.42: a clipped draw runs routine 0x24 for every primitive class.
+    * Triangles only, and never beside multisampling -- both refused here so a
+    * kernel rejection can never take a whole batch with it.
+    */
+   if (cs->clip.enabled) {
+      if (!cs->user_clip_supported ||
+          cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)))
+         return -1;
+      execute_function = WC3C_EXEC_FUNCTION_CLIP;
+   }
 
    /*
     * Batching.  When primitives are already committed and another state block
@@ -1080,6 +1107,31 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       return -1;
 
 multisample_functions:
+   /*
+    * ABI 1.42: the clip block goes out with every frame on a kernel that
+    * accepts it -- the enabled form loads the planes, mode 0xe4, the count and
+    * the per-class ids routine 0x24 displaces; the disabled form is the mode
+    * register alone (0xda), which is what keeps a previous process's planes
+    * from clipping this one.  The displaced ids are the routines this very
+    * state selects below, computed here from the same terms.
+    */
+   if (cs->user_clip_supported) {
+      uint32_t pl = (wildcat_cs_units(cs) == 2u ||
+                     (cs->texture.enabled &&
+                      cs->texture.target != WC3C_TEX_TARGET_2D)) ?
+         WC3C_EXEC_FUNCTION_STR : WC3C_EXEC_FUNCTION;
+      uint32_t tris = wildcat_cs_units(cs) == 2u ?
+         (cs->cull.enabled && cs->two_unit_cull_supported ?
+          WC3C_EXEC_FUNCTION_CULL_STR : WC3C_EXEC_FUNCTION_STR) :
+         wc3c_target_exec_function(&cs->cull,
+                                   cs->texture.enabled || fragment->fog,
+                                   cs->texture.target);
+
+      wc3c_emit_clip_state(&cs->stream, &cs->clip,
+                           wc3c_clip_packed_ids(pl, pl, tris));
+      if (cs->stream.failed)
+         return -1;
+   }
    if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) {
       bool offset_routines =
          wc3c_polygon_offset_armed(&cs->poly_offset) &&
@@ -1220,6 +1272,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       }
       wc3c_emit_triangles_attr_exec(&cs->stream, vertices, n_vertices,
                                     cs->rgba_vertices,
+                                    cs->clip.enabled ?
+                                    WC3C_EXEC_FUNCTION_CLIP :
                                     cs->msaa_active &&
                                     (cs->msctrl & WC3C_MSAA_ENABLE) ?
                                     cs->stream_execute_function :
@@ -1235,6 +1289,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * native STR masks 0x84/0x8c select 0x20/0x22. */
    wc3c_emit_triangles_layout(&cs->stream, vertices, n_vertices,
                               wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              cs->clip.enabled ? WC3C_EXEC_FUNCTION_CLIP :
                               cs->msaa_active &&
                               (cs->msctrl & WC3C_MSAA_ENABLE) ?
                               cs->stream_execute_function :
