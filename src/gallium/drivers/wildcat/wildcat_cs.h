@@ -132,6 +132,12 @@ struct wildcat_cs {
    /* ABI 1.42: user clip planes, in the space the caller chose for Tomcat. */
    struct wc3c_clip_state clip;
    bool user_clip_supported;
+   /*
+    * ABI 1.43: glPolygonMode LINE/POINT on the geometry engine.  The modes
+    * themselves live in `cull` (they share its facing convention); this is
+    * only whether the kernel takes the non-FILL vertex-mode words.
+    */
+   bool polygon_mode_supported;
    bool readback_supported;
    bool depth_readback_supported;
    bool scissor_supported;
@@ -449,6 +455,14 @@ void wildcat_cs_set_clip(struct wildcat_cs *cs, uint32_t enable_mask,
  */
 void wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                          bool front_ccw);
+/*
+ * ABI 1.43: the polygon mode of each face (WC3C_POLYGON_*), front and back in
+ * the same device-space facing convention as wildcat_cs_set_cull -- and reset
+ * to FILL by every wildcat_cs_set_cull, so call this AFTER it.  Triangle
+ * streams only; wildcat_cs_begin refuses the rest.
+ */
+void wildcat_cs_set_polygon_mode(struct wildcat_cs *cs, uint32_t front,
+                                 uint32_t back);
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,

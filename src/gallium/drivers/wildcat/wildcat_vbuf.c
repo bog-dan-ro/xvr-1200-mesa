@@ -1003,6 +1003,18 @@ wildcat_user_clip_enabled(void)
    return cached != 0;
 }
 
+/* ABI 1.43: glPolygonMode LINE/POINT on the geometry engine; 0 restores the
+ * draw module's unfilled stage (which then draws hardware lines/points). */
+static bool
+wildcat_polygon_mode_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_POLYGON_MODE", true);
+   return cached != 0;
+}
+
 static bool
 wildcat_fog_enabled(void)
 {
@@ -7149,6 +7161,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2];
    bool clip_hw;
+   bool poly_hw;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -7183,10 +7196,31 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    clip_hw = rast->clip_plane_enable != 0 && wvr->cs.user_clip_supported &&
              wildcat_user_clip_enabled() &&
              !(rast->clip_plane_enable & ~0x3fu) && !wvr->cs.msaa_active;
+   /*
+    * ABI 1.43: an unfilled polygon mode stays on the geometry engine when the
+    * primitive is a triangle list/strip/fan (every edge of every triangle is
+    * drawn, so the list decomposition below is exact), with no clipping or
+    * multisampling and no point smoothing under a POINT face.  Quads, quad
+    * strips and polygons must not draw their diagonals: they need the
+    * vendor's native begin words / GL_POLYGON routine 0x25, which are not in
+    * this ABI, so they keep the draw module's unfilled stage.  Two-sided
+    * modes beside a 3D/cube target or two units are refused further down
+    * once the texture state is known (wildcat_cs_begin).
+    */
+   poly_hw = (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+              rast->fill_back != PIPE_POLYGON_MODE_FILL) &&
+             wvr->cs.polygon_mode_supported && wildcat_polygon_mode_enabled() &&
+             !rast->clip_plane_enable && !wvr->cs.msaa_active &&
+             (info->mode == MESA_PRIM_TRIANGLES ||
+              info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+              info->mode == MESA_PRIM_TRIANGLE_FAN) &&
+             !(rast->point_smooth &&
+               (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
+                rast->fill_back == PIPE_POLYGON_MODE_POINT));
    if (rast->rasterizer_discard || rast->clip_halfz ||
        (rast->clip_plane_enable && !clip_hw) ||
-       rast->fill_front != PIPE_POLYGON_MODE_FILL ||
-       rast->fill_back != PIPE_POLYGON_MODE_FILL) {
+       ((rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+         rast->fill_back != PIPE_POLYGON_MODE_FILL) && !poly_hw)) {
       wildcat_hwtl_fallback(wvr, "polygon mode, user clip planes "
                             "or rasterizer discard");
       return false;
@@ -7737,9 +7771,52 @@ probed:
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast->poly_stipple_enable,
       wvr->poly_stipple);
-   wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
+   if (poly_hw) {
+      /*
+       * ABI 1.43.  The edges / vertices a LINE / POINT face produces rasterize
+       * with the Cougar line / point registers, so the triangle stream carries
+       * the raster state a lines / points draw would.  The draw module's
+       * stipple stage is not running here, so the Cougar stipple takes the
+       * GL pattern directly (Gallium stores factor - 1).
+       */
+      struct wc3c_primitive_raster_state primitive;
+
+      memset(&primitive, 0, sizeof(primitive));
+      primitive.primitive = WC3C_PRIMITIVE_TRIANGLES;
+      primitive.point_size = rast->point_size;
+      primitive.line_width = rast->line_width;
+      primitive.flatshade = 0;
+      primitive.point_smooth = rast->point_smooth;
+      primitive.line_smooth = rast->line_smooth;
+      primitive.line_stipple = rast->line_stipple_enable;
+      if (primitive.line_stipple) {
+         primitive.line_stipple_factor = rast->line_stipple_factor + 1u;
+         primitive.line_stipple_pattern = rast->line_stipple_pattern;
+      } else {
+         primitive.line_stipple_factor = 1u;
+         primitive.line_stipple_pattern = 0xffffu;
+      }
+      wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
+   } else {
+      wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
+   }
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
+   if (poly_hw) {
+      /*
+       * Gallium's fill_front/fill_back are named by the same front_ccw the
+       * cull state was derived from, so once that is in hardware device space
+       * the hardware's front IS Gallium's front: no swap.  The mode numbering
+       * (FILL 0, LINE 1, POINT 2) is mapped explicitly all the same.
+       */
+      static const uint32_t mode_map[3] = {
+         WC3C_POLYGON_FILL, WC3C_POLYGON_LINE, WC3C_POLYGON_POINT
+      };
+
+      wildcat_cs_set_polygon_mode(&wvr->cs,
+                                  mode_map[rast->fill_front & 3u],
+                                  mode_map[rast->fill_back & 3u]);
+   }
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height, &fragment))
       return true;
