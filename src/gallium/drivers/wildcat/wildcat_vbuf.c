@@ -71,6 +71,9 @@
 #include "softpipe/sp_tile_cache.h"
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_parse.h"
+#include "compiler/nir/nir.h"
+#include "compiler/shader_enums.h"
+#include "mesa/program/prog_statevars.h"
 /* softpipe_resource(): its `timestamp` field is the write counter the resident
  * texture cache keys on.  Softpipe bumps it in transfer_unmap for every
  * PIPE_MAP_WRITE and uses it for the same purpose -- expiring its tile caches. */
@@ -361,10 +364,49 @@ struct wildcat_texenv_program {
    int primary_color_slot;
 };
 
+/*
+ * ABI 1.44: what a fixed-function vertex program's uniforms and inputs MEAN.
+ *
+ * Mesa builds its lit vertex programs with state-tagged uniforms
+ * (nir_variable::state_slots: STATE_LIGHT i STATE_DIFFUSE, STATE_LIGHTPROD,
+ * STATE_MATERIAL k, STATE_LIGHT_POSITION_NORMALIZED i, ...) and inputs named
+ * by VERT_ATTRIB.  That NIR reaches this driver through
+ * pipe_context::create_vs_state, where softpipe turns it into the TGSI the
+ * draw module runs -- and drops the names.  So the wrapper below reads the
+ * tags first and keeps them, keyed on the TGSI tokens the draw module will
+ * hand back, and the lit draw path reads the light vectors and colours out
+ * of the constant buffer by slot instead of recognising instructions.
+ * Slots are vec4 indices (driver_location); -1 = the program has no such
+ * uniform.
+ */
+#define WC_VS_SEM_MAX	32u
+#define WC_VS_SEM_LIGHTS 8u
+
+struct wc_vs_semantics {
+   const void *tokens;
+   bool valid;
+   bool lit;			/* any lighting state uniform */
+   bool unsupported;		/* a lighting form this ABI does not take */
+   bool eye_space;		/* STATE_MODELVIEW_MATRIX_INVTRANS: lit in eye space */
+   int in_normal, in_color;	/* vertex input index, -1 = absent */
+   int cur_normal, cur_color;	/* STATE_CURRENT_ATTRIB slots */
+   int normal_scale;
+   int model_ambient, scenecolor;
+   int light_pos[WC_VS_SEM_LIGHTS], light_half[WC_VS_SEM_LIGHTS];
+   int light_amb[WC_VS_SEM_LIGHTS], light_dif[WC_VS_SEM_LIGHTS];
+   int light_spec[WC_VS_SEM_LIGHTS];
+   int prod_amb[WC_VS_SEM_LIGHTS], prod_dif[WC_VS_SEM_LIGHTS];
+   int prod_spec[WC_VS_SEM_LIGHTS];
+   int mat[10];			/* STATE_MATERIAL k, Mesa's front/back interleave */
+};
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
    struct softpipe_context *softpipe;
+   /* ABI 1.44: the recorded vertex-program semantics; see wc_vs_semantics. */
+   struct wc_vs_semantics vs_sem[WC_VS_SEM_MAX];
+   unsigned vs_sem_next;
    /*
     * Texture units, indexed by HARDWARE unit -- which is also the Cougar index
     * (C3TexSetMasks' allocMask = 1 << unit).  `texture_units` is how many are
@@ -2098,8 +2140,11 @@ wildcat_vbuf_hw_stride(const struct wildcat_vbuf_render *wvr, bool rgba)
 {
    uint32_t stride, iva;
 
-   return wc3c_vertex_layout(wildcat_vbuf_texcoord_count(wvr), rgba,
-                             &stride, &iva) ? stride : 0;
+   return (wvr->cs.normals ?
+           wc3c_vertex_layout_normal(wildcat_vbuf_texcoord_count(wvr), rgba,
+                                     &stride, &iva) :
+           wc3c_vertex_layout(wildcat_vbuf_texcoord_count(wvr), rgba,
+                              &stride, &iva)) ? stride : 0;
 }
 
 /* Pack one indexed vertex as RGB(A), then x,y,z, for the active IVA layout.
@@ -6004,6 +6049,390 @@ struct wc_hwtl_attr {
    unsigned max_index;
 };
 
+static void *(*wildcat_orig_create_vs_state)(struct pipe_context *,
+                                             const struct pipe_shader_state *);
+static void (*wildcat_orig_delete_vs_state)(struct pipe_context *, void *);
+
+static void
+wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
+{
+   unsigned i;
+
+   memset(sem, 0, sizeof(*sem));
+   sem->in_normal = sem->in_color = -1;
+   sem->cur_normal = sem->cur_color = -1;
+   sem->normal_scale = sem->model_ambient = sem->scenecolor = -1;
+   for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+      sem->light_pos[i] = sem->light_half[i] = -1;
+      sem->light_amb[i] = sem->light_dif[i] = sem->light_spec[i] = -1;
+      sem->prod_amb[i] = sem->prod_dif[i] = sem->prod_spec[i] = -1;
+   }
+   for (i = 0; i < 10; i++)
+      sem->mat[i] = -1;
+
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.location == VERT_ATTRIB_NORMAL)
+         sem->in_normal = (int)var->data.driver_location;
+      else if (var->data.location == VERT_ATTRIB_COLOR0)
+         sem->in_color = (int)var->data.driver_location;
+   }
+   nir_foreach_variable_with_modes(var, nir, nir_var_uniform) {
+      const gl_state_index16 *t;
+      int loc = (int)var->data.driver_location;
+      unsigned l;
+
+      if (!var->num_state_slots || !var->state_slots)
+         continue;
+      t = var->state_slots[0].tokens;
+      switch (t[0]) {
+      case STATE_LIGHT:
+         sem->lit = true;
+         l = t[1];
+         if (l >= WC_VS_SEM_LIGHTS) {
+            sem->unsupported = true;
+            break;
+         }
+         if (t[2] == STATE_AMBIENT)
+            sem->light_amb[l] = loc;
+         else if (t[2] == STATE_DIFFUSE)
+            sem->light_dif[l] = loc;
+         else if (t[2] == STATE_SPECULAR)
+            sem->light_spec[l] = loc;
+         else
+            sem->unsupported = true;	/* position, spot, attenuation */
+         break;
+      case STATE_LIGHT_POSITION_NORMALIZED:
+         sem->lit = true;
+         if (t[1] < WC_VS_SEM_LIGHTS)
+            sem->light_pos[t[1]] = loc;
+         else
+            sem->unsupported = true;
+         break;
+      case STATE_LIGHT_HALF_VECTOR:
+         sem->lit = true;
+         if (t[1] < WC_VS_SEM_LIGHTS)
+            sem->light_half[t[1]] = loc;
+         else
+            sem->unsupported = true;
+         break;
+      case STATE_LIGHTPROD:
+         sem->lit = true;
+         l = t[1];
+         if (l >= WC_VS_SEM_LIGHTS) {
+            sem->unsupported = true;
+            break;
+         }
+         if (t[2] == MAT_ATTRIB_FRONT_AMBIENT)
+            sem->prod_amb[l] = loc;
+         else if (t[2] == MAT_ATTRIB_FRONT_DIFFUSE)
+            sem->prod_dif[l] = loc;
+         else if (t[2] == MAT_ATTRIB_FRONT_SPECULAR)
+            sem->prod_spec[l] = loc;
+         else
+            sem->unsupported = true;	/* a back-face product */
+         break;
+      case STATE_MATERIAL:
+         if (t[1] < 10 && !(t[1] & 1))
+            sem->mat[t[1]] = loc;
+         else
+            sem->unsupported = true;	/* back material: two-sided */
+         break;
+      case STATE_LIGHTMODEL_AMBIENT:
+         sem->lit = true;
+         sem->model_ambient = loc;
+         break;
+      case STATE_LIGHTMODEL_SCENECOLOR:
+         sem->lit = true;
+         if (t[1] == 0)
+            sem->scenecolor = loc;
+         else
+            sem->unsupported = true;
+         break;
+      case STATE_LIGHT_POSITION:
+      case STATE_LIGHT_ATTENUATION_ARRAY:
+      case STATE_LIGHT_POSITION_NORMALIZED_ARRAY:
+      case STATE_LIGHTPROD_ARRAY_FRONT:
+      case STATE_LIGHTPROD_ARRAY_BACK:
+      case STATE_LIGHTPROD_ARRAY_TWOSIDE:
+         sem->lit = true;
+         sem->unsupported = true;
+         break;
+      case STATE_MODELVIEW_MATRIX_INVTRANS:
+         sem->eye_space = true;
+         break;
+      case STATE_NORMAL_SCALE:
+         sem->normal_scale = loc;
+         break;
+      case STATE_CURRENT_ATTRIB:
+         if (t[1] == VERT_ATTRIB_NORMAL)
+            sem->cur_normal = loc;
+         else if (t[1] == VERT_ATTRIB_COLOR0)
+            sem->cur_color = loc;
+         break;
+      default:
+         break;
+      }
+   }
+}
+
+static struct wc_vs_semantics *
+wc_vs_semantics_find(struct wildcat_vbuf_render *wvr, const void *tokens)
+{
+   unsigned i;
+
+   if (!tokens)
+      return NULL;
+   for (i = 0; i < WC_VS_SEM_MAX; i++)
+      if (wvr->vs_sem[i].valid && wvr->vs_sem[i].tokens == tokens)
+         return &wvr->vs_sem[i];
+   return NULL;
+}
+
+static void *
+wildcat_create_vs_state(struct pipe_context *pipe,
+                        const struct pipe_shader_state *templ)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   struct wc_vs_semantics sem;
+   bool have = false;
+   void *ret;
+
+   /* Read the tags BEFORE softpipe's create: nir_to_tgsi frees the NIR. */
+   if (wvr && templ->type == PIPE_SHADER_IR_NIR && templ->ir.nir) {
+      wc_vs_semantics_capture(&sem, templ->ir.nir);
+      have = true;
+   }
+   ret = wildcat_orig_create_vs_state(pipe, templ);
+   if (ret && have) {
+      const struct sp_vertex_shader *sp = ret;
+      struct wc_vs_semantics *slot = NULL;
+      unsigned i;
+
+      for (i = 0; i < WC_VS_SEM_MAX && !slot; i++)
+         if (!wvr->vs_sem[i].valid)
+            slot = &wvr->vs_sem[i];
+      if (!slot) {
+         slot = &wvr->vs_sem[wvr->vs_sem_next];
+         wvr->vs_sem_next = (wvr->vs_sem_next + 1u) % WC_VS_SEM_MAX;
+      }
+      *slot = sem;
+      /* The draw module DUPLICATES the tokens (draw_create_vs_exec), and
+       * draw->vs.vertex_shader->state.tokens is that copy: key on it. */
+      slot->tokens = sp->draw_data ? sp->draw_data->state.tokens :
+                                     sp->shader.tokens;
+      slot->valid = true;
+   }
+   return ret;
+}
+
+static void
+wildcat_delete_vs_state(struct pipe_context *pipe, void *vs)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr && vs) {
+      const struct sp_vertex_shader *sp = vs;
+      struct wc_vs_semantics *sem = wc_vs_semantics_find(
+         wvr, sp->draw_data ? sp->draw_data->state.tokens : sp->shader.tokens);
+
+      if (sem)
+         sem->valid = false;
+   }
+   wildcat_orig_delete_vs_state(pipe, vs);
+}
+
+static bool
+wildcat_lighting_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_LIGHTING", true);
+   return cached != 0;
+}
+
+/*
+ * Build the ABI 1.44 lighting state from a lit program's constants.
+ *
+ * What the engine wants is the vendor's: raw light colours, the material as
+ * current attributes, and the products formed on the chip.  Mesa's program
+ * carries a raw light colour only for a colour-tracked attribute
+ * (GL_COLOR_MATERIAL), and the material x light PRODUCT (STATE_LIGHTPROD)
+ * otherwise -- so an untracked attribute is sent as "light = product,
+ * material = 1", which the engine multiplies back to the same value.  The
+ * scene colour (emission + global ambient x material ambient) goes out the
+ * same way: as the emission with the model ambient zero.
+ */
+static bool
+wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
+                           const float *c, unsigned nvec4,
+                           struct wc3c_lighting_state *out,
+                           const char **why)
+{
+   unsigned i, n = 0;
+   bool amb_tracked = false, dif_tracked = false, spec_tracked = false;
+   bool emis_tracked = false;
+#define WC_SLOT(k) (&c[(unsigned)(k) * 4u])
+#define WC_HAVE(k) ((k) >= 0 && (unsigned)(k) < nvec4)
+
+   memset(out, 0, sizeof(*out));
+   if (sem->unsupported) {
+      *why = "a lighting form outside ABI 1.44 (positional, spot, attenuated "
+             "or two-sided lights)";
+      return false;
+   }
+   if (sem->eye_space) {
+      *why = "eye-space lighting (a positional light, local viewer or "
+             "separate specular)";
+      return false;
+   }
+   /*
+    * Per light: ffvertex_prog.c's get_lightprod() loads STATE_LIGHT (the raw
+    * colour) for a component GL_COLOR_MATERIAL tracks from the vertex colour,
+    * STATE_LIGHTPROD (light x material, folded by Mesa) otherwise.  The engine
+    * multiplies the table's colours by the material registers, so a folded
+    * product travels in the light with the material left at 1.
+    */
+   for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+      struct wc3c_light *lt;
+
+      if (sem->light_pos[i] < 0)
+         continue;
+      if (!WC_HAVE(sem->light_pos[i])) {
+         *why = "a lighting constant outside the constant buffer";
+         return false;
+      }
+      lt = &out->lights[n++];
+      memcpy(lt->dir, WC_SLOT(sem->light_pos[i]), sizeof(lt->dir));
+      if (WC_HAVE(sem->light_half[i])) {
+         memcpy(lt->half, WC_SLOT(sem->light_half[i]), sizeof(lt->half));
+      } else {
+         /* Shininess 0: Mesa omits the half vector because (N.H)^0 is 1, and
+          * so does the engine, so the direction itself serves. */
+         memcpy(lt->half, lt->dir, sizeof(lt->half));
+      }
+      if (WC_HAVE(sem->light_amb[i])) {
+         memcpy(lt->ambient, WC_SLOT(sem->light_amb[i]), sizeof(lt->ambient));
+         amb_tracked = true;
+      } else if (WC_HAVE(sem->prod_amb[i])) {
+         memcpy(lt->ambient, WC_SLOT(sem->prod_amb[i]), sizeof(lt->ambient));
+      }
+      if (WC_HAVE(sem->light_dif[i])) {
+         memcpy(lt->diffuse, WC_SLOT(sem->light_dif[i]), sizeof(lt->diffuse));
+         dif_tracked = true;
+      } else if (WC_HAVE(sem->prod_dif[i])) {
+         memcpy(lt->diffuse, WC_SLOT(sem->prod_dif[i]), sizeof(lt->diffuse));
+      }
+      if (WC_HAVE(sem->light_spec[i])) {
+         memcpy(lt->specular, WC_SLOT(sem->light_spec[i]), sizeof(lt->specular));
+         spec_tracked = true;
+      } else if (WC_HAVE(sem->prod_spec[i])) {
+         memcpy(lt->specular, WC_SLOT(sem->prod_spec[i]), sizeof(lt->specular));
+      }
+   }
+   if (!n) {
+      *why = "lighting with no enabled light (the vendor's selector 2 is not "
+             "in ABI 1.44)";
+      return false;
+   }
+   out->enabled = 1;
+   out->count = n;
+
+   /*
+    * The material registers: 1 where the light colour carries the product
+    * or the vertex colour is tracked (the register is then ignored), the
+    * raw STATE_MATERIAL uniform otherwise.
+    */
+   for (i = 0; i < 3; i++) {
+      out->ambient[i] = 1.0f;
+      out->diffuse[i] = 1.0f;
+      out->specular[i] = 1.0f;
+   }
+   out->diffuse[3] = 1.0f;
+   if (!amb_tracked && WC_HAVE(sem->mat[MAT_ATTRIB_FRONT_AMBIENT]))
+      memcpy(out->ambient, WC_SLOT(sem->mat[MAT_ATTRIB_FRONT_AMBIENT]),
+             sizeof(out->ambient));
+   if (!dif_tracked && WC_HAVE(sem->mat[MAT_ATTRIB_FRONT_DIFFUSE]))
+      memcpy(out->diffuse, WC_SLOT(sem->mat[MAT_ATTRIB_FRONT_DIFFUSE]),
+             sizeof(out->diffuse));
+   if (!spec_tracked && WC_HAVE(sem->mat[MAT_ATTRIB_FRONT_SPECULAR]))
+      memcpy(out->specular, WC_SLOT(sem->mat[MAT_ATTRIB_FRONT_SPECULAR]),
+             sizeof(out->specular));
+   /* Omitted by Mesa when it is 0 -- and (N.H)^0 is 1 on the engine as in
+    * Mesa's degenerate LIT, so 0 is the right thing to send then. */
+   if (WC_HAVE(sem->mat[MAT_ATTRIB_FRONT_SHININESS]))
+      out->shininess = WC_SLOT(sem->mat[MAT_ATTRIB_FRONT_SHININESS])[0];
+   /*
+    * The scene colour.  Mesa's get_scenecolor() precomputes emission +
+    * global ambient x material ambient into STATE_LIGHTMODEL_SCENECOLOR when
+    * neither is colour-tracked; that sum is exactly the engine's emission
+    * register (added as it is), with the model ambient left at 0 so the
+    * engine's own scene-ambient term (registers 46..48 x the ambient
+    * register) adds nothing beyond the per-light products.  When ambient or
+    * emission is tracked the shader builds it from STATE_LIGHTMODEL_AMBIENT,
+    * the untracked material uniform and the vertex colour.
+    */
+   if (WC_HAVE(sem->model_ambient)) {
+      memcpy(out->model_ambient, WC_SLOT(sem->model_ambient),
+             sizeof(out->model_ambient));
+      if (WC_HAVE(sem->mat[MAT_ATTRIB_FRONT_EMISSION]))
+         memcpy(out->emission, WC_SLOT(sem->mat[MAT_ATTRIB_FRONT_EMISSION]),
+                sizeof(out->emission));
+      else
+         emis_tracked = true;
+   } else if (WC_HAVE(sem->scenecolor)) {
+      memcpy(out->emission, WC_SLOT(sem->scenecolor), sizeof(out->emission));
+   }
+   if (getenv("WILDCAT_LIGHT_DEBUG")) {
+      static const char *const mat_names[10] = {
+         "front amb", "back amb", "front dif", "back dif", "front spec",
+         "back spec", "front emis", "back emis", "front shin", "back shin" };
+      fprintf(stderr, "wildcat: lighting reader: %u vec4 in the constant buffer, "
+              "%u lights, tracked amb %d dif %d spec %d emis %d\n",
+              nvec4, n, amb_tracked, dif_tracked, spec_tracked, emis_tracked);
+#define WC_SHOW(name, k) do { \
+      if (WC_HAVE(k)) \
+         fprintf(stderr, "  %-22s slot %3d = %g %g %g %g\n", name, (int)(k), \
+                 WC_SLOT(k)[0], WC_SLOT(k)[1], WC_SLOT(k)[2], WC_SLOT(k)[3]); \
+      else \
+         fprintf(stderr, "  %-22s absent (%d)\n", name, (int)(k)); \
+   } while (0)
+      for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+         if (sem->light_pos[i] < 0)
+            continue;
+         WC_SHOW("light pos", sem->light_pos[i]);
+         WC_SHOW("light half", sem->light_half[i]);
+         WC_SHOW("light amb", sem->light_amb[i]);
+         WC_SHOW("light dif", sem->light_dif[i]);
+         WC_SHOW("light spec", sem->light_spec[i]);
+         WC_SHOW("prod amb", sem->prod_amb[i]);
+         WC_SHOW("prod dif", sem->prod_dif[i]);
+         WC_SHOW("prod spec", sem->prod_spec[i]);
+      }
+      for (i = 0; i < 10; i++)
+         WC_SHOW(mat_names[i], sem->mat[i]);
+      WC_SHOW("model ambient", sem->model_ambient);
+      WC_SHOW("scenecolor", sem->scenecolor);
+      WC_SHOW("current normal", sem->cur_normal);
+      WC_SHOW("current colour", sem->cur_color);
+      WC_SHOW("normal scale", sem->normal_scale);
+#undef WC_SHOW
+   }
+   /* __TCColorMaterial's mask: 0x01 ambient, 0x04 diffuse, 0x10 specular
+    * (GL_SPECULAR 0x1202), 0x40 emission (GL_EMISSION 0x1600); both faces. */
+   out->color_material_mask = (amb_tracked ? 0x03u : 0u) |
+                              (dif_tracked ? 0x0cu : 0u) |
+                              (spec_tracked ? 0x30u : 0u) |
+                              (emis_tracked ? 0xc0u : 0u);
+   if (!wc3c_color_material_mask_valid(out->color_material_mask)) {
+      *why = "a colour-material selection the vendor cannot produce";
+      return false;
+   }
+   return true;
+#undef WC_SLOT
+#undef WC_HAVE
+}
+
 static bool
 wildcat_hwtl_enabled(void)
 {
@@ -7195,10 +7624,16 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct draw_context *draw = sp->draw;
    struct wc_hwtl_slot pos = {0}, col = {0}, tex[2] = { {0}, {0} };
    struct wc_hwtl_attr pos_attr, col_attr, tex_attr[2], tex_attr2[2];
+   struct wc_hwtl_attr nrm_attr;
    /* The second-input matrices live in the cache entry (hit or fill); this
     * only points at them, so an ordinary draw carries nothing extra. */
    const float (*tex_a2)[4][4] = NULL;
    bool any_two;
+   /* ABI 1.44 */
+   const struct wc_vs_semantics *sem = NULL;
+   struct wc3c_lighting_state light;
+   bool lit = false, lit_attr = false;
+   float cur_normal[3] = { 0.0f, 0.0f, 1.0f }, normal_scale = 1.0f;
    struct wildcat_vbuf_map map;
    unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
@@ -7505,7 +7940,16 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
                             "vertex attribute");
       return false;
    }
-   if (col_slot >= 0 && (!col.present || col.two)) {
+   /*
+    * ABI 1.44: a lit program's colour output is the engine's to compute, so
+    * it is not held to the affine test; the vertex colour goes out raw (it is
+    * the material under GL_COLOR_MATERIAL) with the normal beside it.
+    */
+   sem = wc_vs_semantics_find(wvr, draw->vs.vertex_shader ?
+                              draw->vs.vertex_shader->state.tokens : NULL);
+   lit = sem && sem->lit && wvr->cs.lighting_supported &&
+         wildcat_lighting_enabled();
+   if (!lit && col_slot >= 0 && (!col.present || col.two)) {
       wildcat_hwtl_fallback(wvr, "the colour output is not affine");
       return false;
    }
@@ -7532,6 +7976,51 @@ probed:
     * pointed here at its own entry above. */
    if (!tex_a2)
       tex_a2 = wvr->hwtl_fill->tex_a2;
+   if (!sem) {
+      sem = wc_vs_semantics_find(wvr, draw->vs.vertex_shader ?
+                                 draw->vs.vertex_shader->state.tokens : NULL);
+      lit = sem && sem->lit && wvr->cs.lighting_supported &&
+            wildcat_lighting_enabled();
+   }
+   if (lit) {
+      const struct draw_buffer_info *cb =
+         &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+      const char *why = "lighting";
+
+      if (!cb->ptr || !cb->size ||
+          !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u, &light,
+                                      &why)) {
+         wildcat_hwtl_fallback(wvr, why);
+         return false;
+      }
+      if (sem->in_normal < 0 && sem->cur_normal < 0) {
+         wildcat_hwtl_fallback(wvr, "a lit program with no normal source");
+         return false;
+      }
+      /*
+       * The states the kernel refuses beside lighting; declined here so the
+       * draw goes to the interpreter instead of being dropped at begin.
+       */
+      if (wvr->fog_ok || clip_hw || wvr->cs.msaa_active || units == 2 ||
+          (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D) ||
+          rast->light_twoside || rast->flatshade ||
+          rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+          rast->fill_back != PIPE_POLYGON_MODE_FILL) {
+         wildcat_hwtl_fallback(wvr, "lighting beside fog, clipping, "
+                               "multisampling, two units, a 3D/cube target, "
+                               "two-sided lighting, flat shading or an "
+                               "unfilled polygon mode");
+         return false;
+      }
+      if (sem->cur_normal >= 0 &&
+          (unsigned)sem->cur_normal * 16u + 12u <= cb->size)
+         memcpy(cur_normal, (const float *)cb->ptr + sem->cur_normal * 4,
+                sizeof(cur_normal));
+      if (sem->normal_scale >= 0 &&
+          (unsigned)sem->normal_scale * 16u + 4u <= cb->size)
+         normal_scale = ((const float *)cb->ptr)[sem->normal_scale * 4];
+      lit_attr = sem->in_normal >= 0;
+   }
    /* Same rule as the draw-module path: no COLOR varying means the colour is
     * a fragment constant, and only a lone vec4 can be claimed as one.  This is
     * NOT cached -- the fragment constant changes independently of the vertex
@@ -7568,26 +8057,29 @@ probed:
    /* Resolve each attribute to a base pointer and a stride. */
    {
       const struct sp_velems_state *ve = sp->velems;
-      const unsigned needed[6] = {
+      const unsigned needed[7] = {
          pos.src,
+         lit ? (sem->in_color >= 0 ? (unsigned)sem->in_color : pos.src) :
          col.present && col.linear ? col.src : pos.src,
          tex[0].present && tex[0].linear ? tex[0].src : pos.src,
          tex[1].present && tex[1].linear ? tex[1].src : pos.src,
          tex[0].present && tex[0].two ? tex[0].src2 : pos.src,
-         tex[1].present && tex[1].two ? tex[1].src2 : pos.src };
-      struct wc_hwtl_attr *dst[6] = { &pos_attr, &col_attr, &tex_attr[0],
+         tex[1].present && tex[1].two ? tex[1].src2 : pos.src,
+         lit_attr ? (unsigned)sem->in_normal : pos.src };
+      struct wc_hwtl_attr *dst[7] = { &pos_attr, &col_attr, &tex_attr[0],
                                       &tex_attr[1], &tex_attr2[0],
-                                      &tex_attr2[1] };
-      /* The second texcoord input exists only for the texgen shape (one test
-       * per draw here; the ordinary draw's loop is the four it always was). */
-      const unsigned nattr = any_two ? 6u : 4u;
+                                      &tex_attr2[1], &nrm_attr };
+      /* The second texcoord input exists only for the texgen shape and the
+       * normal only for a lit draw (one test per draw here; the ordinary
+       * draw's loop is the four it always was). */
+      const unsigned nattr = lit_attr ? 7u : any_two ? 6u : 4u;
 
       for (i = 0; i < nattr; i++) {
          const struct pipe_vertex_element *e;
          const struct pipe_vertex_buffer *vb;
          const uint8_t *base;
 
-         if (i >= 4 && !(tex[i - 4].present && tex[i - 4].two)) {
+         if (i >= 4 && i < 6 && !(tex[i - 4].present && tex[i - 4].two)) {
             dst[i]->max_index = UINT_MAX;
             continue;
          }
@@ -7642,6 +8134,8 @@ probed:
       if (any_two)
          max_index = MIN3(max_index, tex_attr2[0].max_index,
                           tex_attr2[1].max_index);
+      if (lit_attr)
+         max_index = MIN2(max_index, nrm_attr.max_index);
    }
    if (!wc_hwtl_position_format(pos_attr.format)) {
       wildcat_hwtl_fallback(wvr, "the position array is not 2 or 3 floats");
@@ -7880,6 +8374,7 @@ probed:
    }
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
+   wildcat_cs_set_lighting(&wvr->cs, lit ? &light : NULL);
    if (poly_hw) {
       /*
        * Gallium's fill_front/fill_back are named by the same front_ccw the
@@ -7900,7 +8395,21 @@ probed:
       return true;
 
    /* The constant-colour cases can be resolved once for the whole draw. */
-   {
+   if (lit) {
+      /*
+       * The vertex colour is the material (or nothing) under lighting: the
+       * colour input when the program has one, else the current colour.
+       */
+      const struct draw_buffer_info *cb =
+         &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+
+      col_is_constant = sem->in_color < 0;
+      if (col_is_constant && sem->cur_color >= 0 &&
+          (unsigned)sem->cur_color * 16u + 16u <= cb->size)
+         memcpy(flat, (const float *)cb->ptr + sem->cur_color * 4,
+                sizeof(flat));
+      col_is_passthrough = !col_is_constant;
+   } else {
       const float *cc = col_slot < 0 ? wvr->flat_color :
                         (col.linear ? NULL : col.bias);
 
@@ -7911,8 +8420,8 @@ probed:
                flat[i] = SATURATE(flat[i]);
       }
       col_is_constant = cc != NULL;
+      col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
    }
-   col_is_passthrough = !col_is_constant && wc_hwtl_is_identity(&col);
    /*
     * Clamping cannot move a value that is already in [0,1], and a UNORM8 array
     * read straight through is: every arm of wc_hwtl_fetch that decodes one
@@ -7924,7 +8433,7 @@ probed:
     * four FP compare-and-branch pairs a vertex, and the annotation of
     * `bench -c 0` put one `fbule,pn` at 8.9% of wildcat_hwtl_draw.
     */
-   col_needs_clamp = rast->clamp_vertex_color && !col_is_constant &&
+   col_needs_clamp = rast->clamp_vertex_color && !col_is_constant && !lit &&
       !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format));
    for (i = 0; i < 2; i++)
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
@@ -8058,6 +8567,21 @@ probed:
             if (rgba)
                wildcat_pack_float(&o[base + 3],
                                   wvr->bitmap_alpha_carrier ? 1.0f : v[3]);
+            if (lit) {
+               /* ABI 1.44: the normal, between the colour and the position,
+                * scaled as Mesa's object-space path scales it. */
+               const float *nv = cur_normal;
+               uint32_t *on = &o[base + (rgba ? 4u : 3u)];
+
+               if (lit_attr) {
+                  if (!wc_hwtl_fetch(&nrm_attr, vi, in))
+                     goto unsupported_format;
+                  nv = in;
+               }
+               wildcat_pack_float(&on[0], nv[0] * normal_scale);
+               wildcat_pack_float(&on[1], nv[1] * normal_scale);
+               wildcat_pack_float(&on[2], nv[2] * normal_scale);
+            }
 
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
                goto unsupported_format;
@@ -10273,6 +10797,15 @@ wildcat_vbuf_install(struct pipe_context *context)
    wvr->fallback_stage = softpipe->vbuf;
    wvr->native_stage = stage;
    draw_set_rasterize_stage(softpipe->draw, stage);
+
+   /* ABI 1.44: see wc_vs_semantics.  softpipe's entry points are the same
+    * functions for every context, so one saved pair serves them all. */
+   if (!wildcat_orig_create_vs_state) {
+      wildcat_orig_create_vs_state = context->create_vs_state;
+      wildcat_orig_delete_vs_state = context->delete_vs_state;
+   }
+   context->create_vs_state = wildcat_create_vs_state;
+   context->delete_vs_state = wildcat_delete_vs_state;
    draw_set_render(softpipe->draw, &wvr->base);
 
    wvr->fallback_texture_map = context->texture_map;

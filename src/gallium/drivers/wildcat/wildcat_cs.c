@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 
@@ -244,6 +245,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->user_clip_supported = features & DRM_WILDCAT_FEATURE_USER_CLIP;
    cs->polygon_mode_supported = cs->blend_supported && cs->points_lines_supported &&
       (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
+   cs->lighting_supported = cs->blend_supported &&
+      (features & DRM_WILDCAT_FEATURE_LIGHTING);
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -808,6 +811,20 @@ wildcat_cs_set_polygon_mode(struct wildcat_cs *cs, uint32_t front,
 }
 
 void
+wildcat_cs_set_lighting(struct wildcat_cs *cs,
+                        const struct wc3c_lighting_state *light)
+{
+   int prev = cs->lighting.prev_enabled;
+
+   if (light)
+      cs->lighting = *light;
+   else
+      memset(&cs->lighting, 0, sizeof(cs->lighting));
+   /* prev_enabled is the emitter's persistent-register tracker, not state. */
+   cs->lighting.prev_enabled = prev;
+}
+
+void
 wildcat_cs_set_primitive_raster(
    struct wildcat_cs *cs, const struct wc3c_primitive_raster_state *raster)
 {
@@ -909,6 +926,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          return -1;
       execute_function = WC3C_EXEC_FUNCTION_CLIP;
    }
+   /* ABI 1.44: a lit draw's table image is its own routine; batches are cut
+    * on the transition below exactly as for the clip and MSAA routines. */
+   if (cs->lighting.enabled && cs->lighting_supported)
+      execute_function = wc3c_lit_exec_function(&cs->cull, cs->texture.enabled);
    /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
     * triangle lists, no multisampling, no user clipping, no point smoothing
@@ -919,6 +940,24 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * never take a whole batch with it; the layer above keeps such draws on
     * the draw module in the first place.
     */
+   /*
+    * ABI 1.44: lighting is held to the states glwclight measured -- a
+    * triangle list, at most one ordinary 2D unit, no multisampling, no user
+    * clipping, and no fog (the lit light-function code under fog is the same
+    * byte, but that stream was not measured).
+    */
+   cs->normals = false;
+   if (cs->lighting.enabled) {
+      if (!cs->lighting_supported ||
+          cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          cs->clip.enabled || fragment->fog ||
+          cs->texture1.enabled ||
+          (cs->texture.enabled &&
+           cs->texture.target != WC3C_TEX_TARGET_2D))
+         return -1;
+      cs->normals = true;
+   }
    if (cs->cull.polygon_front != WC3C_POLYGON_FILL ||
        cs->cull.polygon_back != WC3C_POLYGON_FILL) {
       if (!cs->polygon_mode_supported ||
@@ -1151,6 +1190,21 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 
 multisample_functions:
    /*
+    * ABI 1.44: the lighting block, after everything that writes registers
+    * 27, 45, 50 and 58 (the texture and fragment blocks) and before the clip
+    * block.  Register 27's wrap nibble is the one the texture block composed.
+    */
+   if (cs->lighting_supported &&
+       (cs->lighting.enabled || cs->lighting.prev_enabled)) {
+      uint32_t wrap = cs->texture.enabled ?
+         (cs->texture.prev_wrap & 0xf0u) : 0u;
+
+      wc3c_emit_lighting_state(&cs->stream, &cs->lighting, wrap,
+                               cs->texture.enabled, 1);
+      if (cs->stream.failed)
+         return -1;
+   }
+   /*
     * ABI 1.42: the clip block goes out with every frame on a kernel that
     * accepts it -- the enabled form loads the planes, mode 0xe4, the count and
     * the per-class ids routine 0x24 displaces; the disabled form is the mode
@@ -1207,8 +1261,11 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
    if (wildcat_cs_units(cs) == 2u)
       return wc3c_triangles_attr_words(n_vertices, cs->rgba_vertices);
 
-   if (!wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
-                           &stride, &iva))
+   if (!(cs->normals ?
+         wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                                   &stride, &iva) :
+         wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                            &stride, &iva)))
       return WILDCAT_CS_MAX_WORDS;
 
    return 3 + n_vertices * stride;
@@ -1324,6 +1381,20 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                                      cs->two_unit_cull_supported ?
                                      WC3C_EXEC_FUNCTION_CULL_STR :
                                      WC3C_EXEC_FUNCTION_STR));
+      return cs->stream.failed ? -1 : 0;
+   }
+
+   /*
+    * ABI 1.44: a lit draw's vertices carry the normal and run the lit rows
+    * of the table -- 0x12 / 0x13, 0x18 / 0x1d under culling.  Fog, clipping
+    * and multisampling were refused at begin, so no other selector applies.
+    */
+   if (cs->lighting.enabled) {
+      wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
+                                        wildcat_cs_texcoords(cs),
+                                        cs->rgba_vertices,
+                                        wc3c_lit_exec_function(
+                                           &cs->cull, cs->texture.enabled));
       return cs->stream.failed ? -1 : 0;
    }
 
