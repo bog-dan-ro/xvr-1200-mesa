@@ -6335,6 +6335,18 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
              "in ABI 1.44)";
       return false;
    }
+   /*
+    * __TC3ValidateFunctions moves `dwActiveLightCount != 1` to the complex
+    * routine class (0x20 / 0x22), which this driver cannot drive yet (A15
+    * section 9).  The single-light routines 0x12 / 0x13 read one light: a
+    * two-light table sent to them lit light 0 only (glwclight twolights
+    * measured 153/25/76 for 153/128/77), so the draw goes to the CPU.
+    */
+   if (n != 1) {
+      *why = "two or more lights (the vendor's complex routine class is not "
+             "in ABI 1.44)";
+      return false;
+   }
    out->enabled = 1;
    out->count = n;
 
