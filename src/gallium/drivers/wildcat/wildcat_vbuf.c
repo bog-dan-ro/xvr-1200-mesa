@@ -419,6 +419,18 @@ struct wildcat_vbuf_render {
    unsigned texture_units;
    unsigned texture_unit[2];
    /*
+    * C5 gate memo: the divert gate's one-unit texenv recognition for THIS
+    * draw, consumed by wildcat_vbuf_sync_texture so the program is parsed
+    * ONCE per draw, not twice -- the doubled parse cost Quake II 23.6 ->
+    * 22.5 fps and Quake III 28.8 -> 27.9 the day the gate landed.  One-shot:
+    * sync_texture clears the variant pointer after reading it, so a stale
+    * memo can never survive into a later draw (variant pointers are
+    * compared, never dereferenced across draws).
+    */
+   const struct sp_fragment_shader_variant *texenv_gate_variant;
+   struct wildcat_texenv_program texenv_gate_prog;
+   bool texenv_gate_ok;
+   /*
     * Semantic INDEX of the varying carrying each hardware unit's coordinate.
     * For one unit it is the logical sampler, the assumption the driver has
     * always made; for two it is read off the recognized program's inputs, so a
@@ -5578,8 +5590,6 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    if (!mask)
       return false;		/* untextured */
    if (mask == 1u || mask == 2u) {
-      struct wildcat_texenv_program texenv;
-
       /*
        * ONE unit used to be unconditionally "expressible", and an
        * unrecognized environment then silently became GL_MODULATE in
@@ -5602,12 +5612,21 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
        */
       if (!wildcat_texenv_enabled())
          return false;
+      /* Recognize FIRST and memoize for sync_texture: the common case (a
+       * read shape) then costs exactly one parse per draw, as before the
+       * gate existed.  The carve-out checks run only for the programs that
+       * fail recognition, which the fog and bitmap shapes always do. */
+      wvr->texenv_gate_variant = sp->fs_variant;
+      wvr->texenv_gate_ok =
+         wildcat_vbuf_texenv_program(sp->fs_variant, mask == 2u,
+                                     &wvr->texenv_gate_prog);
+      if (wvr->texenv_gate_ok)
+         return false;
       if (wildcat_vbuf_fs_uses_fog(sp))
          return false;
       if (wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, mask == 2u))
          return false;
-      return !wildcat_vbuf_texenv_program(sp->fs_variant, mask == 2u,
-                                          &texenv);
+      return true;
    }
    if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
        wvr->cs.two_unit_supported &&
@@ -5736,8 +5755,16 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
     * the WILDCAT_TEXENV=0 reference arm probe/glwctexenv A/Bs against;
     * every other unrecognized environment diverts before getting here.
     */
-   texenv_ok = wildcat_vbuf_texenv_program(sp->fs_variant,
-                                           wvr->texture_unit[0], &texenv);
+   if (wvr->texenv_gate_variant == sp->fs_variant) {
+      /* The divert gate already parsed this very program for this draw. */
+      texenv_ok = wvr->texenv_gate_ok;
+      if (texenv_ok)
+         texenv = wvr->texenv_gate_prog;
+   } else {
+      texenv_ok = wildcat_vbuf_texenv_program(sp->fs_variant,
+                                              wvr->texture_unit[0], &texenv);
+   }
+   wvr->texenv_gate_variant = NULL;
    /*
     * The reference arm keeps only the recognition this driver had before ABI
     * 1.35 -- the plain sample-to-output GL_REPLACE, which is exactly
