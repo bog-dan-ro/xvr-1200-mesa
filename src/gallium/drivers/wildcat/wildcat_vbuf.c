@@ -4134,7 +4134,21 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
     * them.  Its texture path was 693.6 s of 718.8 s wall against 107.4 s of
     * ioctl, i.e. the upload was CPU-bound on work with no effect.
     */
+   /*
+    * Mesa's LATC 8unorm unpack is the raw RGTC delegation -- (L, A, 0, 255)
+    * for LATC2 and (L, 0, 0, 255) for LATC1 -- while its FLOAT unpack (what
+    * softpipe samples, u_format_latc.c) expands to the described
+    * (L, L, L, A).  The sampler view's swizzle is built for the described
+    * form, so decoding through the 8unorm path alone loses the alpha plane:
+    * GL_COMPRESSED_LUMINANCE_ALPHA read A=255 everywhere
+    * (fbo-generatemipmap-formats' one failing format, C2 of the GL 1.3
+    * closure).  Repair the channels to the described semantics before the
+    * swizzle.  RGTC1/RGTC2 proper are honest R/RG formats and stay raw.
+    */
+   const bool latc_repair = view->format == PIPE_FORMAT_LATC1_UNORM ||
+                            view->format == PIPE_FORMAT_LATC2_UNORM;
    const bool walk_texels = mode == WILDCAT_TEX_MODE_BITMAP_MASK ||
+                            latc_repair ||
                             !wildcat_vbuf_swizzle_is_identity(swizzle);
    const unsigned dst_stride = pot_w * 4u;
    const unsigned normal_x = mirror_s ? width : 0;
@@ -4175,6 +4189,10 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
          for (unsigned x = 0; x < width; x++) {
             uint8_t *p = &row[(normal_x + x) * 4u];
 
+            if (latc_repair) {
+               p[3] = view->format == PIPE_FORMAT_LATC2_UNORM ? p[1] : 255u;
+               p[1] = p[2] = p[0];
+            }
             wildcat_vbuf_swizzle_pixel(swizzle, p);
             if (mode == WILDCAT_TEX_MODE_BITMAP_MASK) {
                /* st stores the transparent background as 0xff.  The matched
@@ -4205,6 +4223,15 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
    if (mode == WILDCAT_TEX_MODE_BITMAP_MASK && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap mask %u/%u source texels set\n",
                 mask_set, width * height);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: unpack %s %ux%u swizzle %u%u%u%u first texel "
+                "%02x %02x %02x %02x\n",
+                util_format_name(view->format), width, height,
+                swizzle[0], swizzle[1], swizzle[2], swizzle[3],
+                dst[normal_y * dst_stride + normal_x * 4u],
+                dst[normal_y * dst_stride + normal_x * 4u + 1u],
+                dst[normal_y * dst_stride + normal_x * 4u + 2u],
+                dst[normal_y * dst_stride + normal_x * 4u + 3u]);
    return true;
 }
 
