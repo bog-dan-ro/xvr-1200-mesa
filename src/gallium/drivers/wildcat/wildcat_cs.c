@@ -235,6 +235,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
    cs->copy_supported = (features & DRM_WILDCAT_FEATURE_COPYPIXELS) != 0;
+   cs->async_swap_supported =
+      (features & DRM_WILDCAT_FEATURE_ASYNC_SWAP) != 0;
    cs->depth_readback_supported = cs->readback_supported &&
       info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
@@ -2040,6 +2042,19 @@ wildcat_cs_swap(struct wildcat_cs *cs)
    }
    cs->last_render_seq = submit.out_sequence;
    cs->render_pending = false;
+
+   /*
+    * ABI 1.47: the swap's sequence publishes when the display-select FILL is
+    * issued inside vertical blanking -- waiting it here would block until the
+    * present, handing back the very frame-tail time the asynchronous kernel
+    * path exists to return.  Pacing comes from the kernel (a second swap
+    * waits the previous hold out); the command arena retires its own spans
+    * per submission (wildcat_cs_reserve), so nothing here needs the wait.
+    */
+   if (cs->async_swap_supported) {
+      cs->swap_count++;
+      return 0;
+   }
 
    cs->swap_ioctl_t0 = os_time_get_nano();
    ret = wildcat_cs_wait(cs, submit.out_sequence, true);
