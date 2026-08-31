@@ -79,6 +79,7 @@ struct state_key {
    GLuint nr_enabled_units:4;
    GLuint separate_specular:1;
    GLuint fog_mode:2;          /**< FOG_x */
+   GLuint fog_dist_abs:1;      /**< take |fog coord| per fragment */
    GLuint inputs_available:12;
    GLuint num_draw_buffers:4;
 
@@ -303,6 +304,24 @@ static GLuint make_state_key( struct gl_context *ctx,  struct state_key *key )
 
    /* _NEW_FOG */
    key->fog_mode = ctx->Fog._PackedEnabledMode;
+
+   /* _NEW_FOG | _NEW_PROGRAM
+    *
+    * The default fog coordinate is the eye distance |Ze|
+    * (GL_EYE_PLANE_ABSOLUTE_NV).  The fixed-function vertex program
+    * hands this program the SIGNED eye Z (ffvertex_prog.c) so the
+    * absolute value is taken here per fragment, after interpolation:
+    * per-vertex |Ze| over-fogs a primitive that straddles the eye plane
+    * (mesa issue #15407).  Only with the fixed-function vertex stage --
+    * an ARB/GLSL vertex shader's fog coordinate is used as written.
+    */
+   if (key->fog_mode &&
+       ctx->Fog.FogCoordinateSource == GL_FRAGMENT_DEPTH_EXT &&
+       ctx->Fog.FogDistanceMode != GL_EYE_RADIAL_NV &&
+       ctx->Fog.FogDistanceMode != GL_EYE_PLANE &&
+       !_mesa_arb_vertex_program_enabled(ctx) &&
+       ctx->_Shader->CurrentProgram[MESA_SHADER_VERTEX] == NULL)
+      key->fog_dist_abs = 1;
 
    /* _NEW_BUFFERS */
    key->num_draw_buffers = ctx->DrawBuffer->_NumColorDrawBuffers;
@@ -964,7 +983,8 @@ create_new_program(struct gl_context *ctx, struct state_key *key,
    nir_validate_shader(b.shader, "after generating ff-fragment shader");
 
    if (key->fog_mode) {
-      NIR_PASS(_, b.shader, st_nir_lower_fog, key->fog_mode, p.state_params,
+      NIR_PASS(_, b.shader, st_nir_lower_fog, key->fog_mode,
+               key->fog_dist_abs, p.state_params,
                ctx->Const.PackedDriverUniformStorage);
    }
 

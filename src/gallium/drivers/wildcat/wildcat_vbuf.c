@@ -2445,11 +2445,12 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  * two-unit texture environment.
  *
  * The exact program, dumped with WILDCAT_DUMP_FS=1 from matrix_square_rotating
- * (GL_LINEAR, start 75, end 165):
+ * (GL_LINEAR, start 75, end 165) and re-dumped 2026-08-31 after the mesa
+ * #15407 fix put the |fogc| here:
  *
  *   DCL IN[0].x, FOG, PERSPECTIVE
  *   DCL CONST[0][0..2]
- *   0: MAD_SAT TEMP[0].x, IN[0].xxxx, CONST[0][2].xxxx, CONST[0][2].yxxx
+ *   0: MAD_SAT TEMP[0].x, |IN[0].xxxx|, CONST[0][2].xxxx, CONST[0][2].yxxx
  *   1: LRP OUT[0].xyz, TEMP[0].xxxx, CONST[0][1].xyzx, CONST[0][0].xyzx
  *   2: MOV OUT[0].w, CONST[0][1].xxxw
  *   3: END
@@ -2463,7 +2464,7 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  *
  *   MOV sample, texcoord; TXP sample, sample, SAMP[0], 2D
  *   MUL sample, sample, primary
- *   MAD_SAT factor.x, fogc.x, params.x, params.y
+ *   MAD_SAT factor.x, |fogc.x|, params.x, params.y
  *   LRP OUT.xyz, factor.x, sample.xyz, fog_colour.xyz
  *   MOV OUT.w, sample.w; END
  *
@@ -2488,6 +2489,30 @@ wildcat_fog_src_is(const struct tgsi_full_src_register *src, unsigned file,
    return src->Register.File == file && src->Register.Index == index &&
           !src->Register.Indirect && !src->Register.Negate &&
           !src->Register.Absolute &&
+          (!src->Register.Dimension ||
+           (file == TGSI_FILE_CONSTANT && !src->Dimension.Indirect &&
+            src->Dimension.Index == 0)) &&
+          src->Register.SwizzleX == x && src->Register.SwizzleY == y &&
+          src->Register.SwizzleZ == z && src->Register.SwizzleW == w;
+}
+
+/*
+ * The same, but the operand must carry the absolute-value modifier.  Since
+ * the mesa #15407 fix, fixed-function fog computes its factor from |fogc|:
+ * the vertex side hands over the SIGNED eye z and the abs happens here, per
+ * fragment.  The modifier is required, not merely tolerated -- a factor MAD
+ * on the raw coordinate is a signed-distance (NV GL_EYE_PLANE) or
+ * user-coordinate fog, which is not what the hardware's eye-space fog
+ * implements, so such a program keeps diverting.
+ */
+static bool
+wildcat_fog_src_abs_is(const struct tgsi_full_src_register *src, unsigned file,
+                       int index, unsigned x, unsigned y, unsigned z,
+                       unsigned w)
+{
+   return src->Register.File == file && src->Register.Index == index &&
+          !src->Register.Indirect && !src->Register.Negate &&
+          src->Register.Absolute &&
           (!src->Register.Dimension ||
            (file == TGSI_FILE_CONSTANT && !src->Dimension.Indirect &&
             src->Dimension.Index == 0)) &&
@@ -2686,9 +2711,10 @@ wildcat_vbuf_textured_fog_program(
                  wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
                                     inst->Dst[0].Register.Index,
                                     TGSI_WRITEMASK_X) &&
-                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT, fog_in,
-                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
-                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
+                 wildcat_fog_src_abs_is(&inst->Src[0], TGSI_FILE_INPUT,
+                                        fog_in,
+                                        TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                        TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
                  inst->Src[1].Register.Index >= 0 &&
                  wildcat_fog_src_is(
                     &inst->Src[1], TGSI_FILE_CONSTANT,
@@ -2802,13 +2828,16 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
       op = &inst->Instruction;
       switch (instruction++) {
       case 0:
-         /* f = saturate(fogc * params.x + params.y) */
+         /* f = saturate(|fogc| * params.x + params.y) -- the abs is the
+          * per-fragment |eye z| of the mesa #15407 fix and is REQUIRED
+          * (see wildcat_fog_src_abs_is). */
          match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Dst[0].Register.Index == 0 &&
                  inst->Src[0].Register.File == TGSI_FILE_INPUT &&
                  inst->Src[0].Register.Index == 0 &&
+                 inst->Src[0].Register.Absolute &&
                  inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
                  inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
                  inst->Src[1].Register.SwizzleX == TGSI_SWIZZLE_X &&
@@ -2873,7 +2902,7 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
 /*
  * Read the fog constants and convert them to what the hardware wants.
  *
- * The shader's factor is normalised: f = sat(z*Cs + Cb) with f = 1 unfogged.
+ * The shader's factor is normalised: f = sat(|z|*Cs + Cb) with f = 1 unfogged.
  * The hardware coordinate is 16.16 over the ramp domain and counts the OTHER
  * way -- the LINEAR ramp is 1023 at coordinate 0 falling to 0 at 65536 -- so
  * with GL's f = (end-z)/(end-start):
@@ -6892,7 +6921,7 @@ wc_hwtl_matrix_at(const struct draw_buffer_info *cb, unsigned base)
 }
 
 /* Instructions in the fog chain, below. */
-#define WC_HWTL_FOG_CHAIN 5u
+#define WC_HWTL_FOG_CHAIN 4u
 
 /*
  * One instruction of the chain st/mesa emits for fixed-function fog:
@@ -6900,16 +6929,25 @@ wc_hwtl_matrix_at(const struct draw_buffer_info *cb, unsigned base)
  *   MUL TEMP[t].x, IN[m].xxxx, CONST[0][b].z***
  *   MAD TEMP[t].x, IN[m].yxxx, CONST[0][b+1].z***, TEMP[t].x***
  *   MAD TEMP[t].x, IN[m].zxxx, CONST[0][b+2].z***, TEMP[t].x***
- *   MAD TEMP[t].x, IN[m].wxxx, CONST[0][b+3].z***, TEMP[t].x***
- *   MOV OUT[f].x, |TEMP[t].xxxx|
+ *   MAD OUT[f].x,  IN[m].wxxx, CONST[0][b+3].z***, TEMP[t].x***
  *
- * i.e. `fog = |row 2 of CONST[0][b..b+3] . vertex|` = |eye z|, which is the GL
- * fog coordinate.  That is what NAMES the modelview: the four columns at
+ * i.e. `fog = row 2 of CONST[0][b..b+3] . vertex` = the SIGNED eye z.  Until
+ * the mesa #15407 fix this chain was five instructions ending
+ * `MOV OUT[f].x, |TEMP[t].xxxx|`: st/mesa took |eye z| per VERTEX, which
+ * over-fogs a primitive that straddles the eye plane (|Ze| interpolated is
+ * not |interpolated Ze|).  The absolute value now happens in the FRAGMENT
+ * program -- the |fogc| the fog recognizer requires -- the vertex side hands
+ * over the signed z, and with no modifier left on it the final MAD folds
+ * straight into the output.  The abs'd five-instruction chain is no longer
+ * emitted, and is deliberately no longer accepted.
+ *
+ * The dot product is what NAMES the modelview: the four columns at
  * CONST[0][b], of which the chain reads only the z component because only row 2
  * produces eye z.  The engine needs the whole matrix, and the whole matrix is
  * what sits in the buffer.
  *
- * Read off a real fogged program with WILDCAT_DUMP_VS=1; the transform chain in
+ * Re-dumped 2026-08-31 (SOFTPIPE_DEBUG=vs on gl-1.0-fog-linear-floor) after
+ * the #15407 fix; the transform chain in
  * the same program is at CONST[0][b+4..b+7] and is byte-identical to the MVP an
  * unfogged program carries at CONST[0][0..3], which is the cross-check that
  * b..b+3 is a second, different matrix rather than the same one re-read.
@@ -6923,31 +6961,19 @@ wc_hwtl_fog_step(const struct tgsi_full_instruction *inst, unsigned k,
                  unsigned *mv_base, int *fog_out)
 {
    const struct tgsi_instruction *op = &inst->Instruction;
+   const bool last = k == WC_HWTL_FOG_CHAIN - 1u;
 
-   if (k == WC_HWTL_FOG_CHAIN - 1u) {
-      /*
-       * The absolute value IS the |eye z| of the GL fog coordinate, so it is
-       * required here, not merely tolerated: a chain without it computes a
-       * signed depth and would fog the wrong side of the eye plane.
-       */
-      if (op->Opcode != TGSI_OPCODE_MOV || op->NumDstRegs != 1 ||
-          op->NumSrcRegs != 1 ||
-          !wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_OUTPUT) ||
-          inst->Dst[0].Register.Index >= (int)num_outputs ||
-          inst->Src[0].Register.File != TGSI_FILE_TEMPORARY ||
-          inst->Src[0].Register.Index != *temp ||
-          !inst->Src[0].Register.Absolute ||
-          inst->Src[0].Register.Negate ||
-          inst->Src[0].Register.Indirect ||
-          inst->Src[0].Register.Dimension ||
-          inst->Src[0].Register.SwizzleX != TGSI_SWIZZLE_X)
+   /* The first three instructions write the temporary; the last MAD writes
+    * the fog output directly. */
+   if (last) {
+      if (!wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_OUTPUT) ||
+          inst->Dst[0].Register.Index >= (int)num_outputs)
          return false;
-      *fog_out = inst->Dst[0].Register.Index;
-      return true;
+   } else if (!wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_TEMPORARY)) {
+      return false;
    }
 
-   if (!wc_hwtl_dst_is_x(&inst->Dst[0], TGSI_FILE_TEMPORARY) ||
-       !wc_hwtl_src_x_is(&inst->Src[0], TGSI_FILE_INPUT, (int)mvp_in, k) ||
+   if (!wc_hwtl_src_x_is(&inst->Src[0], TGSI_FILE_INPUT, (int)mvp_in, k) ||
        !wc_hwtl_src_x_is(&inst->Src[1], TGSI_FILE_CONSTANT, -1,
                          TGSI_SWIZZLE_Z))
       return false;
@@ -6963,12 +6989,16 @@ wc_hwtl_fog_step(const struct tgsi_full_instruction *inst, unsigned k,
       return true;
    }
 
-   return op->Opcode == TGSI_OPCODE_MAD && op->NumDstRegs == 1 &&
-          op->NumSrcRegs == 3 &&
-          inst->Dst[0].Register.Index == *temp &&
-          inst->Src[1].Register.Index == (int)(*mv_base + k) &&
-          wc_hwtl_src_x_is(&inst->Src[2], TGSI_FILE_TEMPORARY, *temp,
-                           TGSI_SWIZZLE_X);
+   if (op->Opcode != TGSI_OPCODE_MAD || op->NumDstRegs != 1 ||
+       op->NumSrcRegs != 3 ||
+       inst->Src[1].Register.Index != (int)(*mv_base + k) ||
+       !wc_hwtl_src_x_is(&inst->Src[2], TGSI_FILE_TEMPORARY, *temp,
+                         TGSI_SWIZZLE_X))
+      return false;
+   if (!last)
+      return inst->Dst[0].Register.Index == *temp;
+   *fog_out = inst->Dst[0].Register.Index;
+   return true;
 }
 
 static bool
@@ -7038,8 +7068,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
        * The fog chain starts at the first MUL after the transform chain: a MUL
        * out here can be nothing else, because the two chains are the only
        * constructs in an accepted program that write a temporary.  Claiming the
-       * window is not the same as believing it -- if the five instructions do
-       * not check out the whole program is refused, not partly trusted.
+       * window is not the same as believing it -- if the chain's instructions
+       * do not check out the whole program is refused, not partly trusted.
        */
       if (!fog_len && mvp_len && instruction >= mvp_len &&
           op->Opcode == TGSI_OPCODE_MUL) {

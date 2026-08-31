@@ -1080,7 +1080,10 @@ st_create_fp_variant(struct st_context *st,
 
    if (fp->ati_fs) {
       if (key->fog) {
-         NIR_PASS(_, state.ir.nir, st_nir_lower_fog, key->fog, fp->Parameters,
+         /* false: ATI_fragment_shader keeps the fog coordinate exactly
+          * as the vertex stage wrote it. */
+         NIR_PASS(_, state.ir.nir, st_nir_lower_fog, key->fog, false,
+                  fp->Parameters,
                   st->ctx->Const.PackedDriverUniformStorage);
       }
 
