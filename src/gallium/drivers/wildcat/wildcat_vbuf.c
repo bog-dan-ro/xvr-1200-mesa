@@ -572,6 +572,8 @@ struct wildcat_vbuf_render {
                                  unsigned level, unsigned usage,
                                  const struct pipe_box *box,
                                  struct pipe_transfer **out_transfer);
+   void (*fallback_flush_resource)(struct pipe_context *pipe,
+                                   struct pipe_resource *resource);
    void (*fallback_blit)(struct pipe_context *pipe,
                          const struct pipe_blit_info *info);
    void (*fallback_flush)(struct pipe_context *pipe,
@@ -9805,10 +9807,34 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
 
    if (!wvr->cs.readback_supported || level || !box)
       return false;
-   if (!fb->nr_cbufs || fb->cbufs[0].texture != resource)
+   if (!fb->nr_cbufs || !fb->cbufs[0].texture)
       return false;
-   if (wvr->native_color != resource)
-      return false;
+   if (fb->cbufs[0].texture != resource || wvr->native_color != resource) {
+      /*
+       * Not the bound colour buffer.  ONE sibling is still readable: the
+       * other window-system attachment of the same drawable (a GL_FRONT
+       * read with the back bound, or vice versa) while the device draws
+       * SINGLE-buffered.  In that regime front and back are the same
+       * glass -- whichever attachment was bound rendered to the one
+       * display target -- so the hardware readback is exactly that
+       * attachment's content too.  read-front's clear-front-first arm is
+       * the proof (2026-08-31): its front attachment exists, stays
+       * unbound after the swap, and reading it must see the glass, not
+       * the attachment's zeroed shadow.  A software-owned resource keeps
+       * its own authority, exactly as for the bound case.
+       */
+      /* dri3 dumb-buffer drawables carry SCANOUT|SHARED; drisw fronts
+       * carry DISPLAY_TARGET. */
+      if (!(resource->bind &
+            (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
+          wvr->cs.double_buffered ||
+          !wvr->native_color ||
+          fb->cbufs[0].texture != wvr->native_color ||
+          resource->width0 != fb->width ||
+          resource->height0 != fb->height ||
+          resource == wvr->software_color)
+         return false;
+   }
    if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
       return false;
    if (!map->sub_rect) {
@@ -9873,6 +9899,19 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
     * must not be handed whatever the hardware happens to have left there.
     */
    *fmt_has_alpha = util_format_has_alpha(resource->format);
+   /*
+    * The windowed alpha byte is a real GL alpha plane -- the fbconfigs here
+    * carry alpha 8 and dozens of windowed tests read meaningful destination
+    * alpha back (blend-func, texwrap, draw-pixels...), so it must be
+    * reported raw.  A rule that forced 1.0 for windowed framebuffers was
+    * tried on 2026-08-31 and regressed 72 tests in one profile run.  The
+    * one genuine casualty stays lost for now: a SINGLE-buffered client's
+    * front flush makes X copy the drawable into the window, and X preserves
+    * its shadow's fourth byte (zero) rather than the source's, so glass
+    * alpha dies wherever that copy lands -- gl-1.0-polygon-line-aa reads
+    * alpha after exactly such a flush and fails on it.  Fixing that means
+    * an alpha-preserving DDX upload (RGB plane mask), not a lie here.
+    */
    return true;
 }
 
@@ -10885,6 +10924,138 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    }
 }
 
+/*
+ * Front-buffer flush: freshen the shadow BEFORE the window-system copy.
+ *
+ * A single-buffered GL client's glFlush/glFinish makes st/mesa present the
+ * front buffer: the loader (DRI3 present, DRI2 fake-front and drisw putimage
+ * alike) copies the client's OWN buffer -- softpipe's CPU resource -- into the
+ * window, and the DDX paints that rectangle at the WINDOW'S POSITION on the
+ * very glass this driver renders to.  That resource is only ever as fresh as
+ * the last readback fill, so the copy painted ONE-MATERIALIZATION-OLD pixels
+ * over the just-rendered band whenever the window overlapped it.  Piglit
+ * creates every window at (0,0) -- exactly on the band -- which is why a
+ * windowed single-visual piglit read came back one clear behind while a plain
+ * client at (200,300) read correctly on the same build: the same stale copy
+ * landed where nothing would ever read it.  Position was the ONLY ingredient
+ * (background pixel, expose wait, pointer position and DRI3-vs-DRI2 were all
+ * eliminated by measurement).
+ *
+ * The fix is to fill the resource from the render target first, with the very
+ * readback path glReadPixels uses -- a READ transfer map of the full level;
+ * wildcat_texture_map fills it and honours software ownership.  The copy then
+ * carries the pixels the hardware just drew: at (0,0) it rewrites the band
+ * with its own bytes, and the window shows the real rendering.  A window
+ * partially overlapping the band still stomps it with SHIFTED (now fresh)
+ * pixels -- the pre-existing placement limitation of this stack's windowed
+ * model, unchanged by this hook.
+ *
+ * Cost: one framebuffer-sized readback per front flush, paid only by
+ * single-buffered (or front-drawing) clients; swaps do not come here.
+ */
+static void (*wildcat_orig_flush_frontbuffer)(struct pipe_screen *,
+                                              struct pipe_context *,
+                                              struct pipe_resource *,
+                                              unsigned, unsigned, void *,
+                                              unsigned, struct pipe_box *);
+
+static void
+wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
+                              struct wildcat_vbuf_render *wvr,
+                              struct pipe_resource *resource,
+                              unsigned level, unsigned layer)
+{
+   struct pipe_transfer *t = NULL;
+   struct pipe_box box = {0};
+   void *ptr;
+
+   box.width = (int)u_minify(resource->width0, level);
+   box.height = (int)u_minify(resource->height0, level);
+   box.z = (int)layer;
+   box.depth = 1;
+   /* A READ map of the full level: wildcat_texture_map fills it from the
+    * render target with the very path glReadPixels uses, honouring software
+    * ownership; the unmap is immediate.  A resource the fill declines (not
+    * the bound display colour, stretched, software-owned) is simply mapped
+    * and unmapped, which is free. */
+   ptr = pipe->texture_map(pipe, resource, level, PIPE_MAP_READ, &box, &t);
+   if (ptr && t)
+      pipe->texture_unmap(pipe, t);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: freshened %dx%d level %u res %p (native_color %p) "
+                "before the window-system copy\n", box.width, box.height,
+                level, (void *)resource, (void *)wvr->native_color);
+}
+
+static void
+wildcat_flush_frontbuffer(struct pipe_screen *screen,
+                          struct pipe_context *pipe,
+                          struct pipe_resource *resource,
+                          unsigned level, unsigned layer,
+                          void *context_private, unsigned nboxes,
+                          struct pipe_box *sub_box)
+{
+   struct wildcat_vbuf_render *wvr =
+      pipe ? wildcat_vbuf_from_pipe(pipe) : NULL;
+
+   if (wvr && resource && !wvr->software_render)
+      wildcat_vbuf_freshen_resource(pipe, wvr, resource, level, layer);
+   wildcat_orig_flush_frontbuffer(screen, pipe, resource, level, layer,
+                                  context_private, nboxes, sub_box);
+}
+
+/*
+ * The DRI-loader twin of the hook above, and the one that actually runs for
+ * DRI3/DRI2 clients: their front flush never reaches the winsys
+ * flush_frontbuffer -- the dri frontend calls flush_resource on the front
+ * attachment (dri2.c: dri2_flush_frontbuffer) and then has the LOADER copy
+ * the client's own buffer into the window (DRI3 CopyArea fake front -> real,
+ * DRI2 CopyRegion).  The X server executes that copy through the DDX's
+ * shadow-damage upload, painting the buffer's bytes at the WINDOW'S POSITION
+ * on the very glass this driver renders to.
+ *
+ * Measured 2026-08-31 (findings/phase8_go_wild/GL13_C4_*): the buffer was
+ * only ever as fresh as the last readback fill -- a freshly-created fake
+ * front is ZEROED -- so the copy painted black, then one-materialization-old
+ * pixels, over the just-rendered band whenever the window overlapped it.
+ * Piglit creates every window at (0,0), exactly on the band; the stepped
+ * glass samples showed each arm's colours arriving one copy late while a
+ * window elsewhere left the band untouched.  Position was the only
+ * ingredient; background, expose wait, pointer and DRI3-vs-DRI2 were all
+ * eliminated by measurement.
+ *
+ * Freshening here makes the copy carry the pixels the hardware just drew: at
+ * (0,0) it rewrites the band with its own bytes and the window shows the
+ * real rendering.  Swaps also arrive here (dri_drawable.c flushes the back
+ * attachment), so freshen ONLY a windowed-size framebuffer: a fullscreen
+ * swap must not pay a whole-target readback per frame, and the fullscreen
+ * glass needs no freshening copy in the first place.
+ */
+static void
+wildcat_flush_resource(struct pipe_context *pipe,
+                       struct pipe_resource *resource)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr && resource && !wvr->software_render &&
+       (resource == wvr->native_color ||
+        /* the unbound sibling attachment, single-buffered: same glass --
+         * see the matching arm in wildcat_readback_plan() */
+        ((resource->bind &
+          (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+         !wvr->cs.double_buffered && wvr->native_color &&
+         resource->width0 == wvr->native_color->width0 &&
+         resource->height0 == wvr->native_color->height0 &&
+         resource != wvr->software_color))) {
+      unsigned sw, sh;
+
+      if (wildcat_screen_scanout(wvr->screen, &sw, &sh) &&
+          (resource->width0 != sw || resource->height0 != sh))
+         wildcat_vbuf_freshen_resource(pipe, wvr, resource, 0, 0);
+   }
+   wvr->fallback_flush_resource(pipe, resource);
+}
+
 static void
 wildcat_vbuf_destroy(struct vbuf_render *vbr)
 {
@@ -11014,6 +11185,8 @@ wildcat_vbuf_install(struct pipe_context *context)
    context->texture_map = wildcat_texture_map;
    wvr->fallback_blit = context->blit;
    context->blit = wildcat_blit;
+   wvr->fallback_flush_resource = context->flush_resource;
+   context->flush_resource = wildcat_flush_resource;
    wvr->fallback_flush = context->flush;
    context->flush = wildcat_flush;
    wvr->fallback_clear = context->clear;
@@ -11046,6 +11219,16 @@ wildcat_vbuf_install(struct pipe_context *context)
       wvr->poly_stipple_hw = true;
       draw_enable_poly_stipple(softpipe->draw, false);
    }
+
+   /*
+    * The screen-level hook beside the context hooks above: freshen the front
+    * resource before the window-system copy (wildcat_flush_frontbuffer).  The
+    * screen's entry points are shared by every context, so save the original
+    * once -- the create_vs_state pattern.
+    */
+   if (!wildcat_orig_flush_frontbuffer)
+      wildcat_orig_flush_frontbuffer = context->screen->flush_frontbuffer;
+   context->screen->flush_frontbuffer = wildcat_flush_frontbuffer;
 
 
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
