@@ -365,6 +365,35 @@ struct wildcat_texenv_program {
 };
 
 /*
+ * One memoised fragment-recognizer verdict; see the fs_memo field below.
+ * `kind` says which recognizer (and which unit/arity variant of it) the
+ * verdict belongs to, `ok` is its boolean answer, and the union carries the
+ * recognizer's outputs when ok.
+ */
+enum wc_fs_memo_kind {
+   WC_FS_MEMO_TEXENV0,		/* texenv_program, logical sampler 0 */
+   WC_FS_MEMO_TEXENV1,		/* texenv_program, logical sampler 1 */
+   WC_FS_MEMO_TWO_UNIT,		/* two_unit_modulate_shader */
+   WC_FS_MEMO_BITMAP0,		/* bitmap_mask_shader, logical sampler 0 */
+   WC_FS_MEMO_BITMAP1,		/* bitmap_mask_shader, logical sampler 1 */
+   WC_FS_MEMO_FOG,		/* fog_program */
+};
+#define WC_FS_MEMO_MAX 24u
+struct wc_fs_memo {
+   const struct sp_fragment_shader_variant *variant;	/* key only, never deref */
+   enum wc_fs_memo_kind kind;
+   bool ok;
+   union {
+      struct wildcat_texenv_program texenv;
+      struct {
+         unsigned coord_input[2];
+         bool base_rgb;
+      } two_unit;
+      struct wildcat_fog_program fog;
+   } u;
+};
+
+/*
  * ABI 1.44: what a fixed-function vertex program's uniforms and inputs MEAN.
  *
  * Mesa builds its lit vertex programs with state-tagged uniforms
@@ -419,17 +448,22 @@ struct wildcat_vbuf_render {
    unsigned texture_units;
    unsigned texture_unit[2];
    /*
-    * C5 gate memo: the divert gate's one-unit texenv recognition for THIS
-    * draw, consumed by wildcat_vbuf_sync_texture so the program is parsed
-    * ONCE per draw, not twice -- the doubled parse cost Quake II 23.6 ->
-    * 22.5 fps and Quake III 28.8 -> 27.9 the day the gate landed.  One-shot:
-    * sync_texture clears the variant pointer after reading it, so a stale
-    * memo can never survive into a later draw (variant pointers are
-    * compared, never dereferenced across draws).
+    * Fragment-recognizer memo, per VARIANT (not per draw).  Every fragment
+    * recognizer -- texenv, two-unit modulate, bitmap mask, fog -- is a pure
+    * function of the variant's immutable tokens, yet each used to re-parse
+    * per DRAW: Quake III paid ~2.3% of its cycles parsing the same three
+    * programs 155 times a frame (perf 2026-08-31, tgsi_parse_token 1.05% +
+    * next_token 0.76% + the recognizers).  This supersedes the C5 one-shot
+    * gate memo, which only folded the two parses of a single draw into one.
+    *
+    * Safety: softpipe frees variants ONLY in delete_fs_state
+    * (sp_state_shader.c walks the shader's whole variant list there), which
+    * wildcat_delete_fs_state hooks to flush this cache -- so a freed
+    * variant's recycled address can never false-hit.  The cached verdicts
+    * are never dereferenced through the variant pointer; it is a key only.
     */
-   const struct sp_fragment_shader_variant *texenv_gate_variant;
-   struct wildcat_texenv_program texenv_gate_prog;
-   bool texenv_gate_ok;
+   struct wc_fs_memo fs_memo[WC_FS_MEMO_MAX];
+   unsigned fs_memo_next;
    /*
     * Freshen override: while wildcat_vbuf_freshen_resource maps THIS
     * resource, the readback plan fills it from the glass even though it is
@@ -671,7 +705,6 @@ struct wildcat_vbuf_render {
     * interpreter for; see wc_hwtl_checked_find(). */
    struct wc_hwtl_checked hwtl_checked[WC_HWTL_CHECKED_MAX];
    unsigned hwtl_nchecked;
-   bool warned_hwtl;
    bool warned_hwtl_format;
 
    struct vertex_info vinfo;
@@ -835,6 +868,15 @@ static struct {
    unsigned proj_texcoord_vertices;
 } wildcat_drops;
 
+/* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
+ * string literal, keyed here by pointer and counted, so the atexit report can
+ * say WHY the fallbacks happened instead of only how many. */
+enum { WC_HWTL_REASONS = 16 };
+static const char *wc_hwtl_reason_str[WC_HWTL_REASONS];
+static unsigned wc_hwtl_reason_count[WC_HWTL_REASONS];
+static unsigned wc_hwtl_reason_n;
+static unsigned wc_hwtl_reason_other;
+
 static void wildcat_report_drops(void)
 {
    /*
@@ -933,6 +975,17 @@ static void wildcat_report_drops(void)
              100.0 * wildcat_drops.hwtl_probe_hits /
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
               wildcat_drops.hwtl_reads) : 0.0);
+   if (wildcat_drops.hwtl_fallbacks) {
+      unsigned ri;
+
+      for (ri = 0; ri < wc_hwtl_reason_n; ri++)
+         mesa_logw("wildcat:   fell back %u x: %s\n",
+                   wc_hwtl_reason_count[ri], wc_hwtl_reason_str[ri]);
+      if (wc_hwtl_reason_other)
+         mesa_logw("wildcat:   fell back %u x: (more than %u distinct "
+                   "reasons)\n", wc_hwtl_reason_other,
+                   (unsigned)WC_HWTL_REASONS);
+   }
    mesa_logw("wildcat: vertex-program reader: %u misses served from the "
              "tokens without interpreting, %u programs cross-checked against "
              "the interpreter and agreed, %u disagreed and are interpreted\n",
@@ -5094,6 +5147,112 @@ wildcat_vbuf_texture_base_format(enum pipe_format format,
  * selected first mip level is uploaded, with each axis edge-padded to a POT.
  *
  * `env_mode` comes from the recognized SHADER, never from the resource.  So does
+ * The fs_memo lookup: find the cached verdict for (variant, kind), or hand
+ * back a slot to fill.  Returns NULL only on a NULL variant.  `*hit` says
+ * whether the slot already holds this key's verdict.  Round-robin eviction;
+ * the cache is tiny and flushed whole by wildcat_delete_fs_state.
+ */
+static struct wc_fs_memo *
+wildcat_vbuf_fs_memo(struct wildcat_vbuf_render *wvr,
+                     const struct sp_fragment_shader_variant *fs,
+                     enum wc_fs_memo_kind kind, bool *hit)
+{
+   struct wc_fs_memo *m;
+   unsigned i;
+
+   *hit = false;
+   if (!fs)
+      return NULL;
+   for (i = 0; i < WC_FS_MEMO_MAX; i++)
+      if (wvr->fs_memo[i].variant == fs && wvr->fs_memo[i].kind == kind) {
+         *hit = true;
+         return &wvr->fs_memo[i];
+      }
+   m = &wvr->fs_memo[wvr->fs_memo_next++ % WC_FS_MEMO_MAX];
+   m->variant = fs;
+   m->kind = kind;
+   m->ok = false;
+   return m;
+}
+
+static bool
+wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
+                                 const struct sp_fragment_shader_variant *fs,
+                                 unsigned texture_unit,
+                                 struct wildcat_texenv_program *out)
+{
+   bool hit;
+   struct wc_fs_memo *m = wildcat_vbuf_fs_memo(
+      wvr, fs, texture_unit ? WC_FS_MEMO_TEXENV1 : WC_FS_MEMO_TEXENV0, &hit);
+
+   if (!m)
+      return false;
+   if (!hit)
+      m->ok = wildcat_vbuf_texenv_program(fs, texture_unit, &m->u.texenv);
+   if (m->ok)
+      *out = m->u.texenv;
+   return m->ok;
+}
+
+static bool
+wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
+                                    const struct sp_fragment_shader_variant *fs,
+                                    unsigned coord_input[2], bool *base_rgb)
+{
+   bool hit;
+   struct wc_fs_memo *m = wildcat_vbuf_fs_memo(wvr, fs, WC_FS_MEMO_TWO_UNIT,
+                                               &hit);
+
+   if (!m)
+      return false;
+   if (!hit)
+      m->ok = wildcat_vbuf_two_unit_modulate_shader(fs, m->u.two_unit.coord_input,
+                                                    &m->u.two_unit.base_rgb);
+   if (m->ok) {
+      coord_input[0] = m->u.two_unit.coord_input[0];
+      coord_input[1] = m->u.two_unit.coord_input[1];
+      *base_rgb = m->u.two_unit.base_rgb;
+   }
+   return m->ok;
+}
+
+static bool
+wildcat_vbuf_bitmap_mask_memo(struct wildcat_vbuf_render *wvr,
+                              const struct sp_fragment_shader_variant *fs,
+                              unsigned texture_unit)
+{
+   bool hit;
+   struct wc_fs_memo *m = wildcat_vbuf_fs_memo(
+      wvr, fs, texture_unit ? WC_FS_MEMO_BITMAP1 : WC_FS_MEMO_BITMAP0, &hit);
+
+   if (!m)
+      return false;
+   if (!hit)
+      m->ok = wildcat_vbuf_bitmap_mask_shader(fs, texture_unit);
+   return m->ok;
+}
+
+static bool
+wildcat_vbuf_fog_program_memo(struct wildcat_vbuf_render *wvr,
+                              const struct sp_fragment_shader_variant *fs,
+                              struct wildcat_fog_program *out,
+                              bool textured_fog_supported)
+{
+   /* textured_fog_supported is a kernel capability, constant for the
+    * context's life, so it is not part of the key. */
+   bool hit;
+   struct wc_fs_memo *m = wildcat_vbuf_fs_memo(wvr, fs, WC_FS_MEMO_FOG, &hit);
+
+   if (!m)
+      return false;
+   if (!hit)
+      m->ok = wildcat_vbuf_fog_program(fs, &m->u.fog, textured_fog_supported);
+   if (m->ok)
+      *out = m->u.fog;
+   return m->ok;
+}
+
+/*
  * `base_format_override` when it is non-NULL: it is the program's own answer to
  * "does the texture's alpha participate", which an RGBA8 upload of an RGB texture
  * would otherwise get wrong in the safe direction and a legacy LUMINANCE resource
@@ -5142,7 +5301,7 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    if (sp->num_samplers[MESA_SHADER_FRAGMENT] > texture_unit)
       samp = sp->samplers[MESA_SHADER_FRAGMENT][texture_unit];
    if (view && view->format == PIPE_FORMAT_R8_UNORM &&
-       wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, texture_unit))
+       wildcat_vbuf_bitmap_mask_memo(wvr, sp->fs_variant, texture_unit))
       mode = WILDCAT_TEX_MODE_BITMAP_MASK;
    /* A pure sample-to-output shader consumes the sampler view's already
     * decoded and swizzled RGBA vector, so its hardware equivalent is RGBA
@@ -5636,26 +5795,27 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
        */
       if (!wildcat_texenv_enabled())
          return false;
-      /* Recognize FIRST and memoize for sync_texture: the common case (a
-       * read shape) then costs exactly one parse per draw, as before the
-       * gate existed.  The carve-out checks run only for the programs that
+      /* All three recognitions are per-variant memoised, so the common case
+       * (a read shape, seen before) costs a pointer-keyed lookup and no
+       * parse at all.  The carve-out checks run only for the programs that
        * fail recognition, which the fog and bitmap shapes always do. */
-      wvr->texenv_gate_variant = sp->fs_variant;
-      wvr->texenv_gate_ok =
-         wildcat_vbuf_texenv_program(sp->fs_variant, mask == 2u,
-                                     &wvr->texenv_gate_prog);
-      if (wvr->texenv_gate_ok)
-         return false;
+      {
+         struct wildcat_texenv_program gate_prog;
+
+         if (wildcat_vbuf_texenv_program_memo(wvr, sp->fs_variant, mask == 2u,
+                                              &gate_prog))
+            return false;
+      }
       if (wildcat_vbuf_fs_uses_fog(sp))
          return false;
-      if (wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, mask == 2u))
+      if (wildcat_vbuf_bitmap_mask_memo(wvr, sp->fs_variant, mask == 2u))
          return false;
       return true;
    }
    if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
        wvr->cs.two_unit_supported &&
-       wildcat_vbuf_two_unit_modulate_shader(sp->fs_variant, coord_input,
-                                             &base_format_rgb))
+       wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant, coord_input,
+                                           &base_format_rgb))
       return false;		/* the recognized two-unit GL_MODULATE */
    return true;
 }
@@ -5680,9 +5840,9 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    two_units = mask == 3 &&
                prim == MESA_PRIM_TRIANGLES &&
                wvr->cs.two_unit_supported &&
-               wildcat_vbuf_two_unit_modulate_shader(sp->fs_variant,
-                                                     coord_input,
-                                                     &base_format_rgb);
+               wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant,
+                                                   coord_input,
+                                                   &base_format_rgb);
    if (!sp->fs_variant || (mask != 1 && mask != 2 && !two_units)) {
       /*
        * WILDCAT_DUMP_FS dumps any fragment program this driver cannot express,
@@ -5779,16 +5939,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
     * the WILDCAT_TEXENV=0 reference arm probe/glwctexenv A/Bs against;
     * every other unrecognized environment diverts before getting here.
     */
-   if (wvr->texenv_gate_variant == sp->fs_variant) {
-      /* The divert gate already parsed this very program for this draw. */
-      texenv_ok = wvr->texenv_gate_ok;
-      if (texenv_ok)
-         texenv = wvr->texenv_gate_prog;
-   } else {
-      texenv_ok = wildcat_vbuf_texenv_program(sp->fs_variant,
-                                              wvr->texture_unit[0], &texenv);
-   }
-   wvr->texenv_gate_variant = NULL;
+   texenv_ok = wildcat_vbuf_texenv_program_memo(wvr, sp->fs_variant,
+                                                wvr->texture_unit[0], &texenv);
    /*
     * The reference arm keeps only the recognition this driver had before ABI
     * 1.35 -- the plain sample-to-output GL_REPLACE, which is exactly
@@ -6417,6 +6569,27 @@ wildcat_delete_vs_state(struct pipe_context *pipe, void *vs)
          sem->valid = false;
    }
    wildcat_orig_delete_vs_state(pipe, vs);
+}
+
+static void (*wildcat_orig_delete_fs_state)(struct pipe_context *, void *);
+
+/*
+ * The ONLY place softpipe frees fragment-shader variants is delete_fs_state
+ * (sp_state_shader.c walks the shader's whole variant list).  The fs_memo
+ * cache keys on variant pointers without ever dereferencing them, so this
+ * flush is what makes a recycled allocation unable to false-hit.  Deletions
+ * happen at level-load cadence; flushing the whole cache is fine.
+ */
+static void
+wildcat_delete_fs_state(struct pipe_context *pipe, void *fs)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr) {
+      memset(wvr->fs_memo, 0, sizeof(wvr->fs_memo));
+      wvr->fs_memo_next = 0;
+   }
+   wildcat_orig_delete_fs_state(pipe, fs);
 }
 
 static bool
@@ -7768,29 +7941,38 @@ static void
 wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
 {
    /*
-    * Report each DISTINCT reason once, not just the very first.  One line for
-    * the first fallback is actively misleading on a scene that falls back for
+    * Report each DISTINCT reason once, not just the very first, and COUNT
+    * every occurrence per reason for the atexit census.  One line for the
+    * first fallback is actively misleading on a scene that falls back for
     * several different reasons: it names whichever draw happened to come first
     * -- typically a star field declining as "not a triangle-producing
-    * primitive" -- and hides the reason behind the other ten thousand.
+    * primitive" -- and hides the reason behind the other ten thousand.  (An
+    * earlier version short-circuited on "already warned once" before the
+    * dedupe, so only the FIRST reason ever printed; planet's ~9600 lit
+    * fallbacks hid behind its star field for a whole session.)
     *
     * Every caller passes a string literal, so comparing pointers is enough to
     * tell the reasons apart and costs nothing per draw.
     */
-   enum { WC_HWTL_REASONS = 16 };
-   static const char *seen[WC_HWTL_REASONS];
-   static unsigned n_seen;
    unsigned i;
 
    wildcat_drops.hwtl_fallbacks++;
-   if (!wildcat_trace_enabled() && wvr->warned_hwtl)
-      return;
-   for (i = 0; i < n_seen; i++)
-      if (seen[i] == reason)
+   for (i = 0; i < wc_hwtl_reason_n; i++)
+      if (wc_hwtl_reason_str[i] == reason) {
+         wc_hwtl_reason_count[i]++;
+         if (wildcat_trace_enabled())
+            break;
          return;
-   if (n_seen < WC_HWTL_REASONS)
-      seen[n_seen++] = reason;
-   wvr->warned_hwtl = true;
+      }
+   if (i == wc_hwtl_reason_n) {
+      if (wc_hwtl_reason_n < WC_HWTL_REASONS) {
+         wc_hwtl_reason_str[wc_hwtl_reason_n] = reason;
+         wc_hwtl_reason_count[wc_hwtl_reason_n] = 1;
+         wc_hwtl_reason_n++;
+      } else {
+         wc_hwtl_reason_other++;
+      }
+   }
    /*
     * "the draw module" is the usual destination, but NOT for a fogged draw: fog
     * cannot survive that path (no eye space), so wildcat_draw_vbo turns a
@@ -8209,9 +8391,16 @@ probed:
          return false;
       }
       if (sem->cur_normal >= 0 &&
-          (unsigned)sem->cur_normal * 16u + 12u <= cb->size)
-         memcpy(cur_normal, (const float *)cb->ptr + sem->cur_normal * 4,
-                sizeof(cur_normal));
+          (unsigned)sem->cur_normal * 16u + 12u <= cb->size) {
+         /* Not memcpy: sparc GCC emits the 12-byte copy out of line, and the
+          * neighbouring normal_scale read already loads this buffer as
+          * floats directly. */
+         const float *s = (const float *)cb->ptr + sem->cur_normal * 4;
+
+         cur_normal[0] = s[0];
+         cur_normal[1] = s[1];
+         cur_normal[2] = s[2];
+      }
       if (sem->normal_scale >= 0 &&
           (unsigned)sem->normal_scale * 16u + 4u <= cb->size)
          normal_scale = ((const float *)cb->ptr)[sem->normal_scale * 4];
@@ -8378,6 +8567,11 @@ probed:
     */
    if (rast->flatshade && col_slot >= 0 && col.linear) {
       const unsigned esize = wc_hwtl_format_size(col_attr.format);
+      /* The aligned flag guarantees every element sits on a 4-byte boundary,
+       * so the equality test can run on whole words instead of a memcmp PLT
+       * call per corner -- which perf put at 3% of matrix_square_rotating
+       * (memcmp under wildcat_draw_vbo, 2026-08-31). */
+      const bool words = col_attr.aligned && !(esize & 3u);
       bool uniform = esize != 0;
       unsigned t;
 
@@ -8396,7 +8590,19 @@ probed:
                                draw_one->index_bias, seq[k]),
                max_index) * col_attr.stride;
 
-            if (memcmp(first, other, esize) != 0) {
+            if (words) {
+               const uint32_t *fw = (const uint32_t *)first;
+               const uint32_t *ow = (const uint32_t *)other;
+               unsigned w;
+
+               for (w = 0; w < (esize >> 2); w++)
+                  if (fw[w] != ow[w]) {
+                     uniform = false;
+                     break;
+                  }
+               if (!uniform)
+                  break;
+            } else if (memcmp(first, other, esize) != 0) {
                uniform = false;
                break;
             }
@@ -8601,16 +8807,24 @@ probed:
 
       col_is_constant = sem->in_color < 0;
       if (col_is_constant && sem->cur_color >= 0 &&
-          (unsigned)sem->cur_color * 16u + 16u <= cb->size)
-         memcpy(flat, (const float *)cb->ptr + sem->cur_color * 4,
-                sizeof(flat));
+          (unsigned)sem->cur_color * 16u + 16u <= cb->size) {
+         const float *s = (const float *)cb->ptr + sem->cur_color * 4;
+
+         flat[0] = s[0];
+         flat[1] = s[1];
+         flat[2] = s[2];
+         flat[3] = s[3];
+      }
       col_is_passthrough = !col_is_constant;
    } else {
       const float *cc = col_slot < 0 ? wvr->flat_color :
                         (col.linear ? NULL : col.bias);
 
       if (cc) {
-         memcpy(flat, cc, sizeof(flat));
+         flat[0] = cc[0];
+         flat[1] = cc[1];
+         flat[2] = cc[2];
+         flat[3] = cc[3];
          if (rast->clamp_vertex_color)
             for (i = 0; i < 4; i++)
                flat[i] = SATURATE(flat[i]);
@@ -9294,8 +9508,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       wvr->fog_ok = false;
       if (fog && wvr->cs.fog_supported && wildcat_fog_enabled() &&
-          wildcat_vbuf_fog_program(sp->fs_variant, &wvr->fog_prog,
-                                   wvr->cs.textured_fog_supported) &&
+          wildcat_vbuf_fog_program_memo(wvr, sp->fs_variant, &wvr->fog_prog,
+                                        wvr->cs.textured_fog_supported) &&
           wildcat_vbuf_fog_state(wvr, &wvr->fog_prog, &wvr->fog_scale,
                                  &wvr->fog_bias, &wvr->fog_color) &&
           wildcat_vbuf_fog_modelview(wvr, sp)) {
@@ -11368,6 +11582,10 @@ wildcat_vbuf_install(struct pipe_context *context)
    }
    context->create_vs_state = wildcat_create_vs_state;
    context->delete_vs_state = wildcat_delete_vs_state;
+   /* The fs_memo flush; see wildcat_delete_fs_state. */
+   if (!wildcat_orig_delete_fs_state)
+      wildcat_orig_delete_fs_state = context->delete_fs_state;
+   context->delete_fs_state = wildcat_delete_fs_state;
    draw_set_render(softpipe->draw, &wvr->base);
 
    wvr->fallback_texture_map = context->texture_map;
