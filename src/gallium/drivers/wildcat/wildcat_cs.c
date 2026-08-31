@@ -234,6 +234,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
+   cs->copy_supported = (features & DRM_WILDCAT_FEATURE_COPYPIXELS) != 0;
    cs->depth_readback_supported = cs->readback_supported &&
       info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
@@ -609,6 +610,29 @@ wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
    req.data = (uintptr_t)dst;
    req.data_size = (uint64_t)stride * height;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_READBACK, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_copy_rect(struct wildcat_cs *cs,
+                     uint32_t src_x, uint32_t src_y,
+                     uint32_t dst_x, uint32_t dst_y,
+                     uint32_t width, uint32_t height)
+{
+   struct drm_wildcat_copy req;
+
+   if (!cs->copy_supported || !width || !height)
+      return -1;
+   if (wildcat_cs_flush(cs))
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.src_x = src_x;
+   req.src_y = src_y;
+   req.dst_x = dst_x;
+   req.dst_y = dst_y;
+   req.width = width;
+   req.height = height;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_COPY, &req) ? -1 : 0;
 }
 
 void
