@@ -80,6 +80,7 @@
 #include "softpipe/sp_texture.h"
 #include "util/blend.h"
 #include "util/log.h"
+#include "util/simple_mtx.h"
 #include "util/u_call_once.h"
 #include "util/u_debug.h"
 #include "util/u_inlines.h"
@@ -428,6 +429,21 @@ struct wc_vs_semantics {
    int prod_amb[WC_VS_SEM_LIGHTS], prod_dif[WC_VS_SEM_LIGHTS];
    int prod_spec[WC_VS_SEM_LIGHTS];
    int mat[10];			/* STATE_MATERIAL k, Mesa's front/back interleave */
+   /*
+    * The CPU fixed-function T&L executor's extras (wc_ffl): the slots the
+    * forms the ENGINE refuses still need -- positional/attenuated/spot
+    * lights and the matrix rows.  Recording them does not change any
+    * refusal: `unsupported` keeps the hardware reader's meaning, and the
+    * executor applies its own supported-shape test.
+    */
+   int in_pos;			/* vertex input index of POSITION */
+   int in_tex[8];		/* vertex input index of TEX0..TEX7 */
+   /* Each matrix ROW is its own uniform (ffvertex load_state_mat4 registers
+    * row i with firstrow == lastrow == i), so four slots per matrix. */
+   int mvp_t[4], mv_t[4], mvinv[4];
+   int light_position[WC_VS_SEM_LIGHTS];	/* raw STATE_LIGHT_POSITION */
+   int light_atten[WC_VS_SEM_LIGHTS];	/* STATE_LIGHT ATTENUATION */
+   int light_spot[WC_VS_SEM_LIGHTS];	/* STATE_LIGHT_SPOT_DIR_NORMALIZED */
 };
 
 struct wildcat_vbuf_render {
@@ -877,6 +893,9 @@ static unsigned wc_hwtl_reason_count[WC_HWTL_REASONS];
 static unsigned wc_hwtl_reason_n;
 static unsigned wc_hwtl_reason_other;
 
+/* The CPU fixed-function T&L executor's counters; see wc_ffl below. */
+static unsigned wc_ffl_runs, wc_ffl_verts, wc_ffl_poisoned;
+
 static void wildcat_report_drops(void)
 {
    /*
@@ -991,6 +1010,11 @@ static void wildcat_report_drops(void)
              "the interpreter and agreed, %u disagreed and are interpreted\n",
              wildcat_drops.hwtl_reads, wildcat_drops.hwtl_verified,
              wildcat_drops.hwtl_read_rejected);
+   if (wc_ffl_runs || wc_ffl_poisoned)
+      mesa_logw("wildcat: CPU T&L executor: %u batches (%u vertices) ran "
+                "the C transcription instead of the interpreter; %u "
+                "programs poisoned by the cross-check\n",
+                wc_ffl_runs, wc_ffl_verts, wc_ffl_poisoned);
    if (wildcat_drops.submit_count)
       mesa_logw("wildcat: %u DRAW submissions for %u draws = %.1f draws each "
                 "(largest %u); batch cut by entries=%u words=%u boundary=%u; "
@@ -6371,19 +6395,32 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
    sem->in_normal = sem->in_color = -1;
    sem->cur_normal = sem->cur_color = -1;
    sem->normal_scale = sem->model_ambient = sem->scenecolor = -1;
+   sem->in_pos = -1;
+   for (i = 0; i < 8; i++)
+      sem->in_tex[i] = -1;
+   for (i = 0; i < 4; i++)
+      sem->mvp_t[i] = sem->mv_t[i] = sem->mvinv[i] = -1;
    for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
       sem->light_pos[i] = sem->light_half[i] = -1;
       sem->light_amb[i] = sem->light_dif[i] = sem->light_spec[i] = -1;
       sem->prod_amb[i] = sem->prod_dif[i] = sem->prod_spec[i] = -1;
+      sem->light_position[i] = sem->light_atten[i] = -1;
+      sem->light_spot[i] = -1;
    }
    for (i = 0; i < 10; i++)
       sem->mat[i] = -1;
 
    nir_foreach_shader_in_variable(var, nir) {
-      if (var->data.location == VERT_ATTRIB_NORMAL)
+      if (var->data.location == VERT_ATTRIB_POS)
+         sem->in_pos = (int)var->data.driver_location;
+      else if (var->data.location == VERT_ATTRIB_NORMAL)
          sem->in_normal = (int)var->data.driver_location;
       else if (var->data.location == VERT_ATTRIB_COLOR0)
          sem->in_color = (int)var->data.driver_location;
+      else if (var->data.location >= VERT_ATTRIB_TEX0 &&
+               var->data.location <= VERT_ATTRIB_TEX7)
+         sem->in_tex[var->data.location - VERT_ATTRIB_TEX0] =
+            (int)var->data.driver_location;
    }
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform) {
       const gl_state_index16 *t;
@@ -6407,8 +6444,13 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
             sem->light_dif[l] = loc;
          else if (t[2] == STATE_SPECULAR)
             sem->light_spec[l] = loc;
-         else
-            sem->unsupported = true;	/* position, spot, attenuation */
+         else if (t[2] == STATE_ATTENUATION) {
+            /* Still outside the ENGINE's ABI (hence unsupported), but the
+             * CPU executor reads it. */
+            sem->light_atten[l] = loc;
+            sem->unsupported = true;
+         } else
+            sem->unsupported = true;	/* position, spot */
          break;
       case STATE_LIGHT_POSITION_NORMALIZED:
          sem->lit = true;
@@ -6458,6 +6500,17 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
             sem->unsupported = true;
          break;
       case STATE_LIGHT_POSITION:
+         sem->lit = true;
+         sem->unsupported = true;	/* positional: not the engine's form */
+         if (t[1] < WC_VS_SEM_LIGHTS)
+            sem->light_position[t[1]] = loc;
+         break;
+      case STATE_LIGHT_SPOT_DIR_NORMALIZED:
+         sem->lit = true;
+         sem->unsupported = true;
+         if (t[1] < WC_VS_SEM_LIGHTS)
+            sem->light_spot[t[1]] = loc;
+         break;
       case STATE_LIGHT_ATTENUATION_ARRAY:
       case STATE_LIGHT_POSITION_NORMALIZED_ARRAY:
       case STATE_LIGHTPROD_ARRAY_FRONT:
@@ -6468,6 +6521,16 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          break;
       case STATE_MODELVIEW_MATRIX_INVTRANS:
          sem->eye_space = true;
+         if (t[2] == t[3] && t[2] < 4)
+            sem->mvinv[t[2]] = loc;
+         break;
+      case STATE_MODELVIEW_MATRIX_TRANSPOSE:
+         if (t[2] == t[3] && t[2] < 4)
+            sem->mv_t[t[2]] = loc;
+         break;
+      case STATE_MVP_MATRIX_TRANSPOSE:
+         if (t[2] == t[3] && t[2] < 4)
+            sem->mvp_t[t[2]] = loc;
          break;
       case STATE_NORMAL_SCALE:
          sem->normal_scale = loc;
@@ -6518,6 +6581,453 @@ wc_vs_semantics_find(struct wildcat_vbuf_render *wvr, const void *tokens)
    return NULL;
 }
 
+/*
+ * wc_ffl: the CPU fixed-function T&L executor.
+ *
+ * When a lit draw's form is outside the ENGINE's ABI (positional, attenuated
+ * or spot lights, local viewer, several lights, GL_NORMALIZE beside them),
+ * the draw falls back to the draw module and Mesa interprets the generated
+ * vertex program ONE TGSI INSTRUCTION AT A TIME -- 75% of every
+ * planet_asteroid_belt_bench cycle (perf 2026-08-31: fetch_src_file_channel
+ * 26.6%...).  The program is not arbitrary: it is ffvertex_prog.c's
+ * fixed-function formula over state-tagged uniforms this driver already
+ * captures (wc_vs_semantics).  So execute the FORMULA in plain C instead of
+ * the tokens, by swapping draw_vertex_shader::run_linear.
+ *
+ * The safety design is the token reader's (wc_hwtl_recognise): eligibility
+ * is optimistic, and the first WC_FFL_VERIFY calls run BOTH the interpreter
+ * and this executor over the same vertices and compare every output channel;
+ * only agreement promotes the executor, and any disagreement poisons the
+ * shader for the process's life and restores the interpreter.  Shapes the
+ * slots cannot discriminate (GL_NORMALIZE vs raw eye-space normals, a local
+ * viewer's half vector) are therefore guessed at the common case and
+ * ARBITRATED BY MEASUREMENT, never trusted.
+ *
+ * This accelerates the FALLBACK without reclassifying anything: the
+ * hardware-T&L refusal counters (which the gate's twolights/normalize arms
+ * require) count exactly as before.
+ */
+#define WC_FFL_MAX	16
+#define WC_FFL_VERIFY	4
+struct wc_ffl {
+   struct draw_vertex_shader *dvs;	/* key; wrapped while present */
+   struct wc_vs_semantics sem;
+   int out_pos, out_col0;
+   struct { uint8_t out, in; } pass[8];	/* texcoord passthroughs */
+   unsigned npass;
+   unsigned max_slot;			/* highest constant slot read */
+   int verified;			/* <0 poisoned, >=WC_FFL_VERIFY trusted */
+   void (*orig_run_linear)(struct draw_vertex_shader *,
+                           const float (*)[4], float (*)[4],
+                           const struct draw_buffer_info *,
+                           unsigned, unsigned, unsigned, const unsigned *);
+};
+static struct wc_ffl wc_ffl_tab[WC_FFL_MAX];
+static simple_mtx_t wc_ffl_mtx = SIMPLE_MTX_INITIALIZER;
+
+static struct wc_ffl *
+wc_ffl_find(struct draw_vertex_shader *dvs)
+{
+   unsigned i;
+
+   for (i = 0; i < WC_FFL_MAX; i++)
+      if (wc_ffl_tab[i].dvs == dvs)
+         return &wc_ffl_tab[i];
+   return NULL;
+}
+
+static inline float
+wc_ffl_dot3(const float a[4], const float b[4])
+{
+   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+/*
+ * One vertex of ffvertex_prog.c's formula, transcribed arm for arm --
+ * position-invariant MVP transform, eye position, INVTRANS normal with
+ * normalize/rescale, per-light VPpli/attenuation/half/LIT, the LIGHTPROD
+ * accumulation, and the pre-lighting alpha store.  `C` indexes vec4 constant
+ * slots exactly as the captured driver_locations do.
+ */
+static void
+wc_ffl_vertex(const struct wc_ffl *f, const float (*C)[4],
+              const float (*in)[4], float (*out)[4], bool clamp_color)
+{
+   const struct wc_vs_semantics *sem = &f->sem;
+   const float *pos = in[sem->in_pos];
+   float eye[4] = { 0, 0, 0, 0 };
+   float n[3];
+   float rgb[3], alpha;
+   bool have_eye = false;
+   unsigned i, li;
+
+   /* clip position = sum over components of MVP^T rows (the columns) */
+   {
+      float *o = out[f->out_pos];
+
+      for (i = 0; i < 4; i++)
+         o[i] = C[sem->mvp_t[0]][i] * pos[0] +
+                C[sem->mvp_t[1]][i] * pos[1] +
+                C[sem->mvp_t[2]][i] * pos[2] +
+                C[sem->mvp_t[3]][i] * pos[3];
+   }
+
+   /* the normal, in the lighting space */
+   if (sem->in_normal >= 0) {
+      const float *nin = in[sem->in_normal];
+
+      if (sem->mvinv[0] >= 0) {
+         n[0] = wc_ffl_dot3(nin, C[sem->mvinv[0]]);
+         n[1] = wc_ffl_dot3(nin, C[sem->mvinv[1]]);
+         n[2] = wc_ffl_dot3(nin, C[sem->mvinv[2]]);
+      } else {
+         n[0] = nin[0]; n[1] = nin[1]; n[2] = nin[2];
+      }
+      if (sem->normal_scale >= 0) {
+         float s = C[sem->normal_scale][0];
+
+         n[0] *= s; n[1] *= s; n[2] *= s;
+      } else if (sem->normalize) {
+         float d = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
+         float r = 1.0f / sqrtf(d);
+
+         n[0] *= r; n[1] *= r; n[2] *= r;
+      }
+   } else {
+      n[0] = n[1] = 0.0f; n[2] = 1.0f;
+   }
+
+   /* scene colour base; alpha is stored pre-lighting (ffvertex
+    * store_output_pre_lighting) and the lights touch RGB only */
+   rgb[0] = C[sem->scenecolor][0];
+   rgb[1] = C[sem->scenecolor][1];
+   rgb[2] = C[sem->scenecolor][2];
+   alpha = C[sem->scenecolor][3];
+
+   for (li = 0; li < WC_VS_SEM_LIGHTS; li++) {
+      const bool directional = sem->light_pos[li] >= 0;
+      const bool positional = sem->light_position[li] >= 0;
+      float VP[3], att = -1.0f /* <0: no attenuation factor at all */;
+      float lit_y, lit_z;
+      float dist_rsq = 0.0f;
+      const float *amb, *dif, *spec;
+      bool shininess_zero = sem->mat[8] < 0;
+
+      if (!directional && !positional)
+         continue;
+
+      if (directional) {
+         VP[0] = C[sem->light_pos[li]][0];
+         VP[1] = C[sem->light_pos[li]][1];
+         VP[2] = C[sem->light_pos[li]][2];
+      } else {
+         const float *P = C[sem->light_position[li]];
+
+         if (!have_eye) {
+            for (i = 0; i < 4; i++)
+               eye[i] = C[sem->mv_t[0]][i] * pos[0] +
+                        C[sem->mv_t[1]][i] * pos[1] +
+                        C[sem->mv_t[2]][i] * pos[2] +
+                        C[sem->mv_t[3]][i] * pos[3];
+            have_eye = true;
+         }
+         VP[0] = P[0] - eye[0];
+         VP[1] = P[1] - eye[1];
+         VP[2] = P[2] - eye[2];
+         dist_rsq = 1.0f / sqrtf(VP[0] * VP[0] + VP[1] * VP[1] +
+                                 VP[2] * VP[2]);
+         VP[0] *= dist_rsq; VP[1] *= dist_rsq; VP[2] *= dist_rsq;
+         if (sem->light_atten[li] >= 0) {
+            const float *A = C[sem->light_atten[li]];
+            float d = 1.0f / dist_rsq;
+
+            att = 1.0f / (A[0] + A[1] * d + A[2] * d * d);
+         }
+      }
+
+      {
+         float dotNL = n[0] * VP[0] + n[1] * VP[1] + n[2] * VP[2];
+
+         if (!shininess_zero) {
+            float half[3], dotNH, w;
+
+            if (directional && sem->light_half[li] >= 0) {
+               half[0] = C[sem->light_half[li]][0];
+               half[1] = C[sem->light_half[li]][1];
+               half[2] = C[sem->light_half[li]][2];
+            } else {
+               float h0 = VP[0], h1 = VP[1], h2 = VP[2] + 1.0f;
+               float r = 1.0f / sqrtf(h0 * h0 + h1 * h1 + h2 * h2);
+
+               half[0] = h0 * r; half[1] = h1 * r; half[2] = h2 * r;
+            }
+            dotNH = n[0] * half[0] + n[1] * half[1] + n[2] * half[2];
+            lit_y = dotNL > 0.0f ? dotNL : 0.0f;
+            w = C[sem->mat[8]][0];
+            w = w > 128.0f ? 128.0f : (w < -128.0f ? -128.0f : w);
+            lit_z = dotNL <= 0.0f ? 0.0f :
+                    powf(dotNH > 0.0f ? dotNH : 0.0f, w);
+         } else {
+            /* emit_degenerate_lit */
+            lit_y = dotNL > 0.0f ? dotNL : 0.0f;
+            lit_z = dotNL > 0.0f ? 1.0f : 0.0f;
+         }
+      }
+
+      amb = C[sem->prod_amb[li]];
+      dif = C[sem->prod_dif[li]];
+      spec = C[sem->prod_spec[li]];
+      if (att >= 0.0f) {
+         rgb[0] += att * (amb[0] + lit_y * dif[0] + lit_z * spec[0]);
+         rgb[1] += att * (amb[1] + lit_y * dif[1] + lit_z * spec[1]);
+         rgb[2] += att * (amb[2] + lit_y * dif[2] + lit_z * spec[2]);
+      } else {
+         rgb[0] += amb[0] + lit_y * dif[0] + lit_z * spec[0];
+         rgb[1] += amb[1] + lit_y * dif[1] + lit_z * spec[1];
+         rgb[2] += amb[2] + lit_y * dif[2] + lit_z * spec[2];
+      }
+   }
+
+   {
+      float *o = out[f->out_col0];
+
+      if (clamp_color) {
+         o[0] = SATURATE(rgb[0]);
+         o[1] = SATURATE(rgb[1]);
+         o[2] = SATURATE(rgb[2]);
+         o[3] = SATURATE(alpha);
+      } else {
+         o[0] = rgb[0]; o[1] = rgb[1]; o[2] = rgb[2]; o[3] = alpha;
+      }
+   }
+
+   for (i = 0; i < f->npass; i++) {
+      const float *s = in[f->pass[i].in];
+      float *o = out[f->pass[i].out];
+
+      o[0] = s[0]; o[1] = s[1]; o[2] = s[2]; o[3] = s[3];
+   }
+}
+
+static void
+wc_ffl_run_batch(const struct wc_ffl *f, const float (*C)[4],
+                 const float (*input)[4], float (*output)[4],
+                 unsigned count, unsigned input_stride,
+                 unsigned output_stride, bool clamp_color)
+{
+   unsigned v;
+
+   for (v = 0; v < count; v++) {
+      wc_ffl_vertex(f, C, input, output, clamp_color);
+      input = (const float (*)[4])((const char *)input + input_stride);
+      output = (float (*)[4])((char *)output + output_stride);
+   }
+}
+
+static void
+wc_ffl_run_linear(struct draw_vertex_shader *shader,
+                  const float (*input)[4], float (*output)[4],
+                  const struct draw_buffer_info *constants,
+                  unsigned count, unsigned input_stride,
+                  unsigned output_stride, const unsigned *fetch_elts)
+{
+   struct wc_ffl *f;
+   const float (*C)[4];
+   bool clamp_color = shader->draw->rasterizer->clamp_vertex_color;
+
+   simple_mtx_lock(&wc_ffl_mtx);
+   f = wc_ffl_find(shader);
+   simple_mtx_unlock(&wc_ffl_mtx);
+   /* Installed and removed on the shader's own context thread, so a missing
+    * entry cannot happen while this function is the hook. */
+   if (!f)
+      return;
+   if (f->verified < 0 || !constants[0].ptr ||
+       (size_t)(f->max_slot + 1) * 16 > constants[0].size) {
+      f->orig_run_linear(shader, input, output, constants, count,
+                         input_stride, output_stride, fetch_elts);
+      return;
+   }
+   C = (const float (*)[4])constants[0].ptr;
+
+   if (f->verified < WC_FFL_VERIFY) {
+      /* Verification lap: both engines over the same vertices, every output
+       * channel compared.  The interpreter's result is what is HANDED ON, so
+       * a disagreement never shows a wrong pixel -- it only poisons. */
+      unsigned nout = shader->info.num_outputs;
+      size_t bytes = (size_t)count * output_stride;
+      float (*mine)[4] = malloc(bytes);
+      bool ok = true;
+
+      f->orig_run_linear(shader, input, output, constants, count,
+                         input_stride, output_stride, fetch_elts);
+      if (!mine)
+         return;
+      wc_ffl_run_batch(f, C, input, mine, count, input_stride,
+                       output_stride, clamp_color);
+      for (unsigned v = 0; ok && v < count; v++) {
+         const float *a = (const float *)((const char *)output +
+                                          (size_t)v * output_stride);
+         const float *b = (const float *)((const char *)mine +
+                                          (size_t)v * output_stride);
+
+         for (unsigned c = 0; c < nout * 4; c++) {
+            float d = a[c] - b[c];
+
+            if (!(fabsf(d) <= 1e-4f + 1e-3f * fabsf(a[c]))) {
+               ok = false;
+               break;
+            }
+         }
+      }
+      free(mine);
+      simple_mtx_lock(&wc_ffl_mtx);
+      if (!ok) {
+         f->verified = -1;
+         wc_ffl_poisoned++;
+      } else if (f->verified >= 0 && count) {
+         f->verified++;
+      }
+      simple_mtx_unlock(&wc_ffl_mtx);
+      if (!ok)
+         mesa_logw("wildcat: CPU T&L executor DISAGREED with the "
+                   "interpreter for this vertex program -- poisoned, "
+                   "the interpreter keeps it\n");
+      return;
+   }
+
+   wc_ffl_run_batch(f, C, input, output, count, input_stride,
+                    output_stride, clamp_color);
+   wc_ffl_runs++;
+   wc_ffl_verts += count;
+}
+
+/*
+ * Eligibility, from the captured semantics plus the TGSI output map.
+ * Optimistic where the slots cannot discriminate; the verification lap
+ * arbitrates.  Returns false and leaves the shader alone for any output or
+ * light form outside the transcription above.
+ */
+/* Say why a lit program was left to the interpreter; trace-gated. */
+#define WC_FFL_NO(why) do { \
+      if (wildcat_trace_enabled()) \
+         mesa_logw("wildcat: CPU T&L not eligible: %s\n", (why)); \
+      return false; \
+   } while (0)
+
+static bool
+wc_ffl_eligible(const struct wc_vs_semantics *sem,
+                struct draw_vertex_shader *dvs, struct wc_ffl *out)
+{
+   const struct tgsi_shader_info *info = &dvs->info;
+   unsigned i, li;
+   bool any_light = false;
+
+   if (!sem->lit || sem->in_pos < 0 || sem->scenecolor < 0)
+      WC_FFL_NO("unlit, no position input, or no scenecolor slot");
+   if (info->uses_vertexid || info->uses_instanceid || info->uses_basevertex)
+      WC_FFL_NO("uses a system value");
+   for (i = 0; i < 4; i++)
+      if (sem->mvp_t[i] < 0)
+         WC_FFL_NO("MVP transpose rows not captured");
+   /* An eye-space normal transform needs all three INVTRANS rows. */
+   if (sem->eye_space &&
+       (sem->mvinv[0] < 0 || sem->mvinv[1] < 0 || sem->mvinv[2] < 0))
+      WC_FFL_NO("eye space without full INVTRANS rows");
+   /* Colour-material (products computed from the vertex colour) is not
+    * transcribed; its signature is a STATE_LIGHT colour term. */
+   for (li = 0; li < WC_VS_SEM_LIGHTS; li++)
+      if (sem->light_amb[li] >= 0 || sem->light_dif[li] >= 0 ||
+          sem->light_spec[li] >= 0)
+         WC_FFL_NO("colour material (STATE_LIGHT colour term)");
+   /* The normal itself: a lit vertex without a normal ATTRIBUTE reads the
+    * current-normal constant, which the draw module has already folded into
+    * the input array -- in_normal >= 0 covers both.  A missing input means a
+    * shape this transcription does not know. */
+   if (sem->in_normal < 0)
+      WC_FFL_NO("no normal input");
+
+   out->max_slot = 0;
+   for (li = 0; li < WC_VS_SEM_LIGHTS; li++) {
+      const bool directional = sem->light_pos[li] >= 0;
+      const bool positional = sem->light_position[li] >= 0;
+
+      if (!directional && !positional)
+         continue;
+      if (directional && positional)
+         WC_FFL_NO("a light both directional and positional");
+      if (sem->light_spot[li] >= 0)
+         WC_FFL_NO("a spot light (not transcribed)");
+      if (positional &&
+          (sem->mv_t[0] < 0 || sem->mv_t[1] < 0 ||
+           sem->mv_t[2] < 0 || sem->mv_t[3] < 0))
+         WC_FFL_NO("positional light without MV transpose rows");
+      if (directional && sem->mat[8] >= 0 && sem->light_half[li] < 0)
+         WC_FFL_NO("shiny directional light without a half vector");
+      if (sem->prod_amb[li] < 0 || sem->prod_dif[li] < 0 ||
+          sem->prod_spec[li] < 0)
+         WC_FFL_NO("a light without full LIGHTPROD slots");
+      any_light = true;
+   }
+   if (!any_light)
+      WC_FFL_NO("no usable light");
+
+   /* The outputs: position, one front colour, texcoord passthroughs. */
+   out->out_pos = out->out_col0 = -1;
+   out->npass = 0;
+   for (i = 0; i < info->num_outputs; i++) {
+      switch (info->output_semantic_name[i]) {
+      case TGSI_SEMANTIC_POSITION:
+         out->out_pos = (int)i;
+         break;
+      case TGSI_SEMANTIC_COLOR:
+         if (info->output_semantic_index[i] != 0)
+            WC_FFL_NO("a second colour output");
+         out->out_col0 = (int)i;
+         break;
+      case TGSI_SEMANTIC_TEXCOORD: {
+         unsigned u = info->output_semantic_index[i];
+
+         if (u >= 8 || sem->in_tex[u] < 0 || out->npass >= 8)
+            WC_FFL_NO("a texcoord output without its input");
+         out->pass[out->npass].out = (uint8_t)i;
+         out->pass[out->npass].in = (uint8_t)sem->in_tex[u];
+         out->npass++;
+         break;
+      }
+      default:
+         WC_FFL_NO("an output outside pos/colour0/texcoord");
+      }
+   }
+   if (out->out_pos < 0 || out->out_col0 < 0)
+      WC_FFL_NO("missing position or colour output");
+
+   /* The highest constant slot the executor will read. */
+   {
+      int slots[] = {
+         sem->mvp_t[0], sem->mvp_t[1], sem->mvp_t[2], sem->mvp_t[3],
+         sem->mv_t[0], sem->mv_t[1], sem->mv_t[2], sem->mv_t[3],
+         sem->mvinv[0], sem->mvinv[1], sem->mvinv[2],
+         sem->normal_scale, sem->scenecolor, sem->mat[8],
+      };
+
+      for (i = 0; i < ARRAY_SIZE(slots); i++)
+         if (slots[i] > (int)out->max_slot)
+            out->max_slot = (unsigned)slots[i];
+      for (li = 0; li < WC_VS_SEM_LIGHTS; li++) {
+         int ls[] = { sem->light_pos[li], sem->light_half[li],
+                      sem->light_position[li], sem->light_atten[li],
+                      sem->prod_amb[li], sem->prod_dif[li],
+                      sem->prod_spec[li] };
+
+         for (i = 0; i < ARRAY_SIZE(ls); i++)
+            if (ls[i] > (int)out->max_slot)
+               out->max_slot = (unsigned)ls[i];
+      }
+   }
+   return true;
+}
+
 static void *
 wildcat_create_vs_state(struct pipe_context *pipe,
                         const struct pipe_shader_state *templ)
@@ -6551,6 +7061,44 @@ wildcat_create_vs_state(struct pipe_context *pipe,
       slot->tokens = sp->draw_data ? sp->draw_data->state.tokens :
                                      sp->shader.tokens;
       slot->valid = true;
+
+      /*
+       * The CPU fixed-function T&L executor: when the captured form
+       * qualifies, swap the draw shader's run_linear for the C transcription
+       * (verification-gated; see wc_ffl_run_linear).  WILDCAT_FFL=0 keeps
+       * the interpreter as the reference arm.
+       */
+      if (sp->draw_data && sem.lit) {
+         static int ffl_enabled = -1;
+         struct wc_ffl cand = {0};
+
+         if (ffl_enabled < 0)
+            ffl_enabled = debug_get_bool_option("WILDCAT_FFL", true);
+         if (ffl_enabled && wc_ffl_eligible(&sem, sp->draw_data, &cand)) {
+            struct wc_ffl *fslot = NULL;
+
+            cand.dvs = sp->draw_data;
+            cand.sem = sem;
+            cand.verified = 0;
+            cand.orig_run_linear = sp->draw_data->run_linear;
+            simple_mtx_lock(&wc_ffl_mtx);
+            /* A context torn down without per-shader deletes can leave a
+             * stale entry whose dvs address a fresh allocation now reuses;
+             * purge it or wc_ffl_find would serve the OLD semantics. */
+            fslot = wc_ffl_find(sp->draw_data);
+            if (fslot)
+               memset(fslot, 0, sizeof(*fslot));
+            fslot = wc_ffl_find(NULL);	/* a free entry */
+            if (fslot) {
+               *fslot = cand;
+               sp->draw_data->run_linear = wc_ffl_run_linear;
+            }
+            simple_mtx_unlock(&wc_ffl_mtx);
+            if (fslot && wildcat_trace_enabled())
+               mesa_logw("wildcat: CPU T&L executor armed for a lit "
+                         "vertex program (verification pending)\n");
+         }
+      }
    }
    return ret;
 }
@@ -6567,6 +7115,17 @@ wildcat_delete_vs_state(struct pipe_context *pipe, void *vs)
 
       if (sem)
          sem->valid = false;
+      if (sp->draw_data) {
+         struct wc_ffl *f;
+
+         simple_mtx_lock(&wc_ffl_mtx);
+         f = wc_ffl_find(sp->draw_data);
+         if (f) {
+            sp->draw_data->run_linear = f->orig_run_linear;
+            memset(f, 0, sizeof(*f));
+         }
+         simple_mtx_unlock(&wc_ffl_mtx);
+      }
    }
    wildcat_orig_delete_vs_state(pipe, vs);
 }
@@ -8023,7 +8582,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    unsigned units;
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
    bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
-   bool tex_is_passthrough[2];
+   bool tex_is_passthrough[2], tex_fast2f[2];
    bool clip_hw;
    bool poly_hw;
 
@@ -8845,9 +9404,18 @@ probed:
     */
    col_needs_clamp = rast->clamp_vertex_color && !col_is_constant && !lit &&
       !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format));
-   for (i = 0; i < 2; i++)
+   for (i = 0; i < 2; i++) {
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
          (tex[i].linear && !tex[i].two && wc_hwtl_is_identity(&tex[i]));
+      /* See the pack loop: passthrough two-float texcoords with identity POT
+       * scale/bias skip the per-vertex q test and scale/bias math.  The
+       * two-float format is what pins q == 1 (wc_hwtl_fetch fills it). */
+      tex_fast2f[i] = tex_slot[i] >= 0 && tex_is_passthrough[i] &&
+         texcoords == 2 &&
+         tex_attr[i].format == PIPE_FORMAT_R32G32_FLOAT &&
+         wvr->tex_s_scale[i] == 1.0f && wvr->tex_s_bias[i] == 0.0f &&
+         wvr->tex_t_scale[i] == 1.0f && wvr->tex_t_bias[i] == 0.0f;
+   }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
                 "RGBA=%u alpha-test=%u func=%u ref=%u\n",
@@ -8912,6 +9480,16 @@ probed:
                   }
                   if (!wc_hwtl_fetch(&tex_attr[u], vi, in))
                      goto unsupported_format;
+                  if (tex_fast2f[u]) {
+                     /* A passthrough (s,t) pair from a two-float array with
+                      * identity POT scale/bias: fetch guarantees q == 1 and
+                      * r == 0, so the rq test and the two scale/bias
+                      * multiply-adds below are per-vertex no-ops.  Quake III's
+                      * whole texcoord stream is this shape. */
+                     wildcat_pack_float(&ot[0], in[0]);
+                     wildcat_pack_float(&ot[1], in[1]);
+                     continue;
+                  }
                   if (tex_is_passthrough[u]) {
                      src_v = in;
                   } else {
@@ -8966,10 +9544,23 @@ probed:
                /* The draw module clamps colour outputs under this flag, so
                 * the hardware path has to produce the same values -- except
                 * where the values provably cannot leave [0,1]; see
-                * col_needs_clamp. */
+                * col_needs_clamp.
+                *
+                * Written as two single-sided ternaries per channel so sparc
+                * GCC emits fcmps+fmovs (conditional moves) instead of the
+                * fcmp+branch SATURATE compiled to: perf put 14.5% of this
+                * function on that one `fbule` (glwcscene, 2026-08-31) -- an
+                * fcc-to-branch bubble four times per vertex, paid by every
+                * float-colour app (Quake III's unorm8 colours skip the clamp
+                * entirely). */
                if (col_needs_clamp)
-                  for (i = 0; i < 4; i++)
-                     v[i] = SATURATE(v[i]);
+                  for (i = 0; i < 4; i++) {
+                     float cv = v[i];
+
+                     cv = cv < 0.0f ? 0.0f : cv;
+                     cv = cv > 1.0f ? 1.0f : cv;
+                     v[i] = cv;
+                  }
             }
             wildcat_pack_float(&o[base + 0], v[0]);
             wildcat_pack_float(&o[base + 1], v[1]);
