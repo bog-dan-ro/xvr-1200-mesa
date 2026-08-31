@@ -148,6 +148,8 @@ struct wildcat_cs {
    bool lighting_supported;
    bool normals;
    bool readback_supported;
+   /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
+   bool copy_supported;
    bool depth_readback_supported;
    bool scissor_supported;
    /* ABI 1.31: hardware fog, untextured. */
@@ -491,6 +493,17 @@ int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
                         uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, void *dst,
                         uint32_t stride);
+
+/*
+ * ABI 1.45: copy a rectangle of the render target onto itself through the
+ * vendor's native engine copy.  Coordinates are top-origin device rows, the
+ * readback ioctl's convention; the kernel orders the copy behind every queued
+ * draw and picks an overlap-safe walk.  Returns 0 on success.
+ */
+int wildcat_cs_copy_rect(struct wildcat_cs *cs,
+                         uint32_t src_x, uint32_t src_y,
+                         uint32_t dst_x, uint32_t dst_y,
+                         uint32_t width, uint32_t height);
 
 /* True when the next draw will use an ST/STR vertex layout. */
 bool wildcat_cs_textured(const struct wildcat_cs *cs);
