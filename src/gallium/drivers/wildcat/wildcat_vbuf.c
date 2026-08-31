@@ -734,6 +734,12 @@ static struct {
     * for 0.2,0,0.
     */
    unsigned soft_texture_program;
+   /* C3: a cube sampler under a mipmapped min-filter.  No vendor hardware
+    * path exists -- cubes are single-level on this silicon (Solaris forces
+    * the cube's max-level field to 0 and allocates one level per face) --
+    * so the draw renders on softpipe instead of sampling level 0 under a
+    * filter GL says must minify. */
+   unsigned soft_cube_mipmap;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_stencil_depth_equal;
@@ -931,13 +937,14 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_texture_program ||
+       wildcat_drops.soft_cube_mipmap ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_stencil_depth_equal ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth ||
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
-                "texture-program=%u "
+                "texture-program=%u cube-mipmap=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
                 "sw-owned-color=%u "
                 "sw-owned-depth=%u; fog dropped on the draw module=%u\n",
@@ -947,6 +954,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_fog,
                 wildcat_drops.soft_blend_equation,
                 wildcat_drops.soft_texture_program,
+                wildcat_drops.soft_cube_mipmap,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_stencil_depth_equal,
@@ -9126,6 +9134,32 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       stencil_depth_equal = uses_stencil && uses_depth && dsa &&
                             dsa->depth_func == PIPE_FUNC_EQUAL;
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
+      /*
+       * C3 (GL 1.3 closure): a cube sampler asking for mipmapped
+       * minification.  There is no vendor mipmapped-cube hardware path --
+       * Solaris's bind forces the cube's max-level field to 0 and its
+       * allocator sizes texel*W*H*6, one level per face; RHEL3's cube arm
+       * likewise pins slots 0..5 as faces (GL13_C3_cubemap_2026-08-31.md) --
+       * and this driver's own mip chain spends the very map slots the six
+       * faces occupy.  Sampling level 0 under a mipmap filter is silently
+       * wrong (arb_texture_cube_map@cubemap: 216 wrong probes), so such
+       * draws render on softpipe.  Bound state is the witness rather than
+       * the fragment tokens: a bound-but-unsampled mipmapped cube merely
+       * costs an unneeded divert, never a wrong pixel.
+       */
+      bool cube_mipmap = false;
+      for (unsigned ci = 0;
+           ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
+         const struct pipe_sampler_view *cv =
+            sp->sampler_views[MESA_SHADER_FRAGMENT][ci];
+         const struct pipe_sampler_state *cs =
+            ci < sp->num_samplers[MESA_SHADER_FRAGMENT] ?
+               sp->samplers[MESA_SHADER_FRAGMENT][ci] : NULL;
+
+         if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
+             cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
+            cube_mipmap = true;
+      }
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
        * Hardware fog, ABI 1.31/1.32, plus ABI 1.37 for a textured program.
@@ -9169,7 +9203,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * draw.
        */
       other_divert = logicop || stencil || poly_stipple || second_color ||
-                     blend_equation_split || texture_program ||
+                     blend_equation_split || texture_program || cube_mipmap ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
 
@@ -9222,6 +9256,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * before them is the one that moved this client to the CPU. */
          if (texture_program)
             wildcat_drops.soft_texture_program++;
+         if (cube_mipmap)
+            wildcat_drops.soft_cube_mipmap++;
          if (logicop)
             wildcat_drops.soft_logicop++;
          if (stencil)
