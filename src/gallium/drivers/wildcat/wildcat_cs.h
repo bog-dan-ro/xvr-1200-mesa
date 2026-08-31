@@ -150,6 +150,9 @@ struct wildcat_cs {
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
+   /* ABI 1.47: SUBMIT_SWAP queues the flip; its sequence publishes at the
+    * present, so the client must not wait it for pacing. */
+   bool async_swap_supported;
    bool depth_readback_supported;
    bool scissor_supported;
    /* ABI 1.31: hardware fog, untextured. */
