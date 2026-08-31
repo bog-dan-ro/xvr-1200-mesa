@@ -5575,8 +5575,40 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    if (!sp->fs_variant)
       return false;
    mask = sp->fs_variant->info.samplers_declared;
-   if (!mask || mask == 1u || mask == 2u)
-      return false;		/* untextured, or one unit: expressible */
+   if (!mask)
+      return false;		/* untextured */
+   if (mask == 1u || mask == 2u) {
+      struct wildcat_texenv_program texenv;
+
+      /*
+       * ONE unit used to be unconditionally "expressible", and an
+       * unrecognized environment then silently became GL_MODULATE in
+       * wildcat_vbuf_sync_texture() -- which is exactly how GL_ADD,
+       * GL_DECAL and every GL_COMBINE rendered wrong without a single
+       * divert being counted: gl-1.3-texture-env's ADD/DECAL subtests and
+       * all of texture-env-combine failed natively with `texture-program=0`
+       * (2026-08-31, GL13_C5_texenv_divert_2026-08-31.md).  An environment
+       * the recognizer has not read now DIVERTS -- correct-and-slow, the
+       * same discipline as every other unexpressible program -- and is
+       * counted by the texture-program counter at the call site.
+       *
+       * Carve-outs, each owned elsewhere: a fog-tailed program belongs to
+       * the fog gate (fog_ok runs the recognized shapes natively and
+       * soft_fog diverts the rest -- deciding it here would divert fogged
+       * GL_MODULATE draws the fog matcher serves); the glBitmap mask shape
+       * has its own recognizer and texture mode; WILDCAT_TEXENV=0 keeps
+       * the pre-ABI-1.35 fall-through as the A/B reference arm it always
+       * was.
+       */
+      if (!wildcat_texenv_enabled())
+         return false;
+      if (wildcat_vbuf_fs_uses_fog(sp))
+         return false;
+      if (wildcat_vbuf_bitmap_mask_shader(sp->fs_variant, mask == 2u))
+         return false;
+      return !wildcat_vbuf_texenv_program(sp->fs_variant, mask == 2u,
+                                          &texenv);
+   }
    if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
        wvr->cs.two_unit_supported &&
        wildcat_vbuf_two_unit_modulate_shader(sp->fs_variant, coord_input,
@@ -5697,8 +5729,12 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
     *
     * An unrecognized program keeps exactly what this driver did before the
     * recognizer existed: GL_MODULATE with the base format derived from the
-    * sampler view.  WILDCAT_TEXENV=0 forces that arm on the whole path and is
-    * the reference arm probe/glwctexenv A/Bs against.
+    * sampler view.  Since the C5 divert gate
+    * (wildcat_vbuf_fs_texture_unexpressible), the only programs that still
+    * reach that fall-through are the carve-outs -- fog-tailed programs
+    * (whose GL_MODULATE the fog matcher enforced), the glBitmap mask, and
+    * the WILDCAT_TEXENV=0 reference arm probe/glwctexenv A/Bs against;
+    * every other unrecognized environment diverts before getting here.
     */
    texenv_ok = wildcat_vbuf_texenv_program(sp->fs_variant,
                                            wvr->texture_unit[0], &texenv);
