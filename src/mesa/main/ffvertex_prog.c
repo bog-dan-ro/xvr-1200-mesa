@@ -69,6 +69,7 @@ struct state_key {
    unsigned rescale_normals:1;
 
    unsigned fog_distance_mode:2;
+   unsigned fog_signed_distance:1;
    unsigned separate_specular:1;
    unsigned point_attenuated:1;
 
@@ -237,10 +238,24 @@ static void make_state_key( struct gl_context *ctx, struct state_key *key )
       key->rescale_normals = 1;
 
    /* Only distinguish fog parameters if we actually need */
-   if (key->fragprog_inputs_read & VARYING_BIT_FOGC)
+   if (key->fragprog_inputs_read & VARYING_BIT_FOGC) {
       key->fog_distance_mode =
          translate_fog_distance_mode(ctx->Fog.FogCoordinateSource,
                                      ctx->Fog.FogDistanceMode);
+
+      /* The EYE_PLANE_ABS fog distance |Ze| must not be computed per
+       * vertex: interpolating |Ze| over-estimates the distance on a
+       * primitive that straddles the eye plane and over-fogs it (mesa
+       * issue #15407).  When the paired fragment program is the
+       * fixed-function one it takes the absolute value per fragment
+       * (ff_fragment_shader.c) and wants the SIGNED eye Z here.  Any
+       * other fragment stage (ARB fp, ATI fs, GLSL) keeps receiving
+       * |Ze| exactly as before.
+       */
+      if (key->fog_distance_mode == FDM_EYE_PLANE_ABS &&
+          fp == ctx->FragmentProgram._TexEnvProgram)
+         key->fog_signed_distance = 1;
+   }
 
    if (ctx->Point._Attenuated)
       key->point_attenuated = 1;
@@ -1057,7 +1072,13 @@ static void build_fog( struct tnl_program *p )
       fog = get_eye_position_z(p);
       break;
    case FDM_EYE_PLANE_ABS: /* Z = abs(Ze) */
-      fog = nir_fabs(p->b, get_eye_position_z(p));
+      /* The abs of a straddling primitive must happen after
+       * interpolation; the fixed-function fragment program applies it
+       * per fragment when fog_signed_distance says it will (mesa issue
+       * #15407). */
+      fog = get_eye_position_z(p);
+      if (!p->state->fog_signed_distance)
+         fog = nir_fabs(p->b, fog);
       break;
    case FDM_FROM_ARRAY:
       fog = load_input(p, VERT_ATTRIB_FOG, 1);
