@@ -700,6 +700,8 @@ static struct {
    unsigned drops_depth;
    unsigned drops_fragment;
    unsigned drops_scissor;
+   /* ABI 1.45: rectangles copied by the native engine copy. */
+   unsigned hw_copies;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
     * softpipe for one of six reasons.  It is counted per reason because the
@@ -913,12 +915,13 @@ static void wildcat_report_drops(void)
                 100.0 * wildcat_drops.bo_stalls / wildcat_drops.submit_count);
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
-             "format=%u OVERSIZE=%u\n",
+             "format=%u OVERSIZE=%u; hw-copies=%u\n",
              wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
              wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
              wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
              wildcat_drops.untextured_draws,
-             wildcat_drops.untextured_oversize);
+             wildcat_drops.untextured_oversize,
+             wildcat_drops.hw_copies);
    if (wildcat_drops.proj_texcoord_vertices)
       mesa_logw("wildcat: projective texture coordinates: %u vertices with "
                 "q != 1, divided at the vertex (exact while q is constant "
@@ -10555,6 +10558,60 @@ wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
  * untouched.  A blit whose destination is already the current framebuffer is
  * still an on-screen operation and retains the native path.
  */
+/*
+ * The ABI 1.45 native copy: same resource, same size, no flip, colour only.
+ * Coordinates go to the kernel as top-origin device rows using the same
+ * orientation rule as the readback fill (last_flip_y); the kernel validates
+ * against the live target and refuses anything it cannot express, in which
+ * case the caller falls back.
+ */
+static bool
+wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
+                         const struct pipe_blit_info *info)
+{
+   const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
+   int fbh, src_top, dst_top;
+
+   if (!wvr->cs.copy_supported)
+      return false;
+   if (info->src.resource != info->dst.resource ||
+       wvr->native_color != info->src.resource)
+      return false;
+   if (info->mask != PIPE_MASK_RGBA)
+      return false;
+   if (info->scissor_enable || info->alpha_blend ||
+       info->render_condition_enable || info->window_rectangle_include ||
+       info->num_window_rectangles)
+      return false;
+   if (info->src.level || info->dst.level ||
+       info->src.format != info->dst.format ||
+       info->src.format != info->src.resource->format)
+      return false;
+   if (s->width <= 0 || s->height <= 0 ||
+       s->width != d->width || s->height != d->height ||
+       s->depth != 1 || d->depth != 1 || s->z || d->z)
+      return false;
+   fbh = (int)wvr->softpipe->framebuffer.height;
+   src_top = wvr->last_flip_y ? s->y : fbh - s->y - s->height;
+   dst_top = wvr->last_flip_y ? d->y : fbh - d->y - d->height;
+   if (src_top < 0 || dst_top < 0 || s->x < 0 || d->x < 0)
+      return false;
+   if (wildcat_cs_copy_rect(&wvr->cs, s->x, src_top, d->x, dst_top,
+                            s->width, s->height))
+      return false;
+   wildcat_drops.hw_copies++;
+   /* The destination changed under any resident sampled view of this
+    * resource; the shadow is refreshed on demand by the ownership machinery,
+    * exactly as after a native draw. */
+   wildcat_vbuf_tex_invalidate_resource(wvr, info->dst.resource);
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: hardware copy %dx%d (%d,%d)->(%d,%d) top-origin "
+                "(%d,%d)->(%d,%d)\n",
+                s->width, s->height, s->x, s->y, d->x, d->y,
+                s->x, src_top, d->x, dst_top);
+   return true;
+}
+
 static void
 wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
@@ -10596,6 +10653,19 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       else if (info->mask & PIPE_MASK_Z)
          wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
    }
+
+   /*
+    * ABI 1.45: an unscaled, unflipped colour copy within the bound native
+    * colour target takes the vendor's in-framebuffer engine copy.  This is
+    * exactly the shape Mesa's blit_copy_pixels() hands over for the unzoomed
+    * untransferred glCopyPixels, and exactly the shape the dst_bound arm
+    * below gets wrong: softpipe's CPU blit copies a software shadow the
+    * hardware never wrote (gl-1.0-scissor-copypixels,
+    * GL13_C1_copypixels_triage_2026-08-30.md).
+    */
+   if (dst_bound && !(info->mask & PIPE_MASK_ZS) &&
+       wildcat_native_copy_rect(wvr, info))
+      return;
 
    if (dst_bound) {
       wvr->fallback_blit(pipe, info);
