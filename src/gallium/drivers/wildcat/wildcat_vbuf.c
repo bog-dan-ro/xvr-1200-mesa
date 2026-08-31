@@ -431,6 +431,30 @@ struct wildcat_vbuf_render {
    struct wildcat_texenv_program texenv_gate_prog;
    bool texenv_gate_ok;
    /*
+    * Freshen override: while wildcat_vbuf_freshen_resource maps THIS
+    * resource, the readback plan fills it from the glass even though it is
+    * not the bound colour buffer -- that is the whole point of a sibling
+    * freshen (checkpoint-on-switch, the swap-time present copy).  Scoped
+    * strictly to the freshen call; an ordinary READ of an unbound buffer
+    * still takes the shadow, which is what keeps front and back distinct.
+    */
+   struct pipe_resource *freshen_target;
+   /*
+    * The windowed display attachments flushed since the last flush, most
+    * recent first.  At swap the dri frontend flushes every attachment and
+    * the BACK -- the presented one -- LAST, before the end-of-frame flush;
+    * wildcat_flush(END_OF_FRAME) then copies the presented attachment's
+    * shadow into the other one, which is what the post-swap front
+    * logically contains.  Glass fills belong to native_color ONLY: at swap
+    * time the pipe framebuffer can still point at a buffer that merely was
+    * bound (state is lazy), so no bound-vs-holder test can decide a
+    * sibling's source -- swapbuffers-behavior's green checkpoint was
+    * overwritten with the red glass by exactly such a test.  Weak
+    * pointers, recorded and consumed inside one GL call.
+    */
+   struct pipe_resource *disp_flushed[2];	/* REFERENCED registry */
+   struct pipe_resource *disp_last;		/* weak: last flushed */
+   /*
     * Semantic INDEX of the varying carrying each hardware unit's coordinate.
     * For one unit it is the logical sampler, the assumption the driver has
     * always made; for two it is read off the recognized program's inputs, so a
@@ -9874,27 +9898,21 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
       return false;
    if (fb->cbufs[0].texture != resource || wvr->native_color != resource) {
       /*
-       * Not the bound colour buffer.  ONE sibling is still readable: the
-       * other window-system attachment of the same drawable (a GL_FRONT
-       * read with the back bound, or vice versa) while the device draws
-       * SINGLE-buffered.  In that regime front and back are the same
-       * glass -- whichever attachment was bound rendered to the one
-       * display target -- so the hardware readback is exactly that
-       * attachment's content too.  read-front's clear-front-first arm is
-       * the proof (2026-08-31): its front attachment exists, stays
-       * unbound after the swap, and reading it must see the glass, not
-       * the attachment's zeroed shadow.  A software-owned resource keeps
-       * its own authority, exactly as for the bound case.
+       * ONLY the bound colour buffer reads the glass; an UNBOUND sibling
+       * attachment reads its own shadow, which checkpoint-on-switch
+       * (wildcat_set_framebuffer_state) and the swap-time sibling freshen
+       * (wildcat_flush_resource) keep equal to that buffer's LOGICAL
+       * content.  A first version handed every same-size sibling the glass
+       * and made glDrawBuffer(GL_FRONT) "modify" the back buffer --
+       * drawbuffer-modes, front-invalidate-back and swapbuffers-behavior
+       * all failed on it.  The ONE exception is the freshen override: the
+       * freshen exists to load a sibling FROM the glass, so its own map is
+       * served, under the sibling safety conditions.
        */
-      /* dri3 dumb-buffer drawables carry SCANOUT|SHARED; drisw fronts
-       * carry DISPLAY_TARGET. */
-      if (!(resource->bind &
+      if (resource != wvr->freshen_target ||
+          !(resource->bind &
             (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
           wvr->cs.double_buffered ||
-          !wvr->native_color ||
-          fb->cbufs[0].texture != wvr->native_color ||
-          resource->width0 != fb->width ||
-          resource->height0 != fb->height ||
           resource == wvr->software_color)
          return false;
    }
@@ -10459,6 +10477,11 @@ wildcat_vbuf_stage_offscreen_color(struct pipe_context *pipe,
    return true;
 }
 
+static void wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
+                                          struct wildcat_vbuf_render *wvr,
+                                          struct pipe_resource *resource,
+                                          unsigned level, unsigned layer);
+
 static void
 wildcat_set_framebuffer_state(struct pipe_context *pipe,
                               const struct pipe_framebuffer_state *fb)
@@ -10484,6 +10507,32 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    old_fb = &wvr->softpipe->framebuffer;
+   /*
+    * CHECKPOINT-ON-SWITCH (the C4/C5 final form).  One physical glass
+    * serves both window-system attachments of a windowed drawable, so the
+    * moment the bound draw buffer changes, the outgoing buffer's logical
+    * content exists ONLY on the glass -- and the incoming buffer is about
+    * to draw over it.  Freshen the outgoing resource first: its shadow
+    * then holds exactly what GL says that buffer contains, and reads of an
+    * UNBOUND buffer -- which take the shadow, never the glass -- stay
+    * correct.  gl-1.0-drawbuffer-modes is the witness: draw FRONT, then
+    * read BACK; the back must show its own earlier content, not the
+    * front's drawing (a read plan that handed every sibling the glass
+    * regressed exactly that, 2026-08-31).  Cost: one small readback per
+    * draw-buffer switch, which real workloads do rarely.
+    */
+   if (wvr->native_color && fb && fb->nr_cbufs &&
+       fb->cbufs[0].texture != wvr->native_color &&
+       !wvr->software_render &&
+       (wvr->native_color->bind &
+        (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))) {
+      unsigned ck_w, ck_h;
+
+      if (wildcat_screen_scanout(wvr->screen, &ck_w, &ck_h) &&
+          (wvr->native_color->width0 != ck_w ||
+           wvr->native_color->height0 != ck_h))
+         wildcat_vbuf_freshen_resource(pipe, wvr, wvr->native_color, 0, 0);
+   }
    /* Native-MS eligibility compares against the live scanout, so invalidate a
     * mismatched cached mode before that comparison rather than afterwards. */
    if (fb && (fb->width != wvr->screen->scanout_width ||
@@ -10925,6 +10974,56 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                 flags & PIPE_FLUSH_END_OF_FRAME ? " end-of-frame" : "",
                 wvr->cs.render_pending ? "pending" : "already drained");
 
+   /*
+    * The presented-copy (see disp_flushed): the swap's flush sequence ends
+    * with the PRESENTED attachment, so disp_flushed[0] is the buffer the
+    * window now shows and disp_flushed[1] -- the other attachment -- is the
+    * post-swap front, whose logical content is exactly the presented
+    * shadow.  [0]'s shadow is fresh whichever way: as native_color its own
+    * flush freshened it from the glass; otherwise its checkpoint was the
+    * truth all along.  Raw shadow-to-shadow -- both maps are refused by
+    * the readback plan, so neither touches the glass.  Consumed only by an
+    * end-of-frame flush; any other flush drops the pair.
+    */
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
+       wvr->disp_flushed[0] && wvr->disp_flushed[1] && wvr->disp_last &&
+       wvr->disp_flushed[0] != wvr->disp_flushed[1] &&
+       wvr->disp_flushed[0]->width0 == wvr->disp_flushed[1]->width0 &&
+       wvr->disp_flushed[0]->height0 == wvr->disp_flushed[1]->height0) {
+      struct pipe_resource *src = wvr->disp_last;
+      struct pipe_resource *dst = src == wvr->disp_flushed[0] ?
+         wvr->disp_flushed[1] : wvr->disp_flushed[0];
+      struct pipe_transfer *ts = NULL, *td = NULL;
+      struct pipe_box box = {0};
+      void *ps, *pd;
+
+      box.width = (int)src->width0;
+      box.height = (int)src->height0;
+      box.depth = 1;
+      ps = pipe->texture_map(pipe, src, 0, PIPE_MAP_READ, &box, &ts);
+      pd = pipe->texture_map(pipe, dst, 0, PIPE_MAP_WRITE, &box, &td);
+      if (ps && pd && ts && td) {
+         unsigned row_bytes = (unsigned)box.width * 4u;
+
+         for (int y = 0; y < box.height; y++)
+            memcpy((char *)pd + (size_t)y * td->stride,
+                   (const char *)ps + (size_t)y * ts->stride,
+                   MIN2(row_bytes, (unsigned)MIN2(ts->stride, td->stride)));
+         if (wildcat_trace_enabled())
+            mesa_logw("wildcat: swap fix-up %dx%d shadow copy\n",
+                      box.width, box.height);
+      }
+      if (pd && td)
+         pipe->texture_unmap(pipe, td);
+      if (ps && ts)
+         pipe->texture_unmap(pipe, ts);
+   } else if ((flags & PIPE_FLUSH_END_OF_FRAME) && wildcat_trace_enabled()) {
+      mesa_logw("wildcat: no swap fix-up: reg %p/%p last %p\n",
+                (void *)wvr->disp_flushed[0], (void *)wvr->disp_flushed[1],
+                (void *)wvr->disp_last);
+   }
+   wvr->disp_last = NULL;
+
    wvr->fallback_flush(pipe, fence, flags);
    if (flags & PIPE_FLUSH_END_OF_FRAME) {
       if (wildcat_drops.last_frame_end)
@@ -11022,12 +11121,39 @@ static void (*wildcat_orig_flush_frontbuffer)(struct pipe_screen *,
                                               unsigned, unsigned, void *,
                                               unsigned, struct pipe_box *);
 
+/* Register a windowed display attachment sighting for the end-of-frame
+ * presented-copy; see the disp_flushed field.  Called from every path a
+ * display attachment's flush can take (flush_resource, the drisw screen
+ * hook, and the freshen itself -- the dri3 front flush reaches only the
+ * latter two). */
+static void
+wildcat_vbuf_disp_note(struct wildcat_vbuf_render *wvr,
+                       struct pipe_resource *resource)
+{
+   unsigned dw, dh;
+
+   if (!resource ||
+       !(resource->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
+       wvr->cs.double_buffered || resource == wvr->software_color)
+      return;
+   if (!wildcat_screen_scanout(wvr->screen, &dw, &dh) ||
+       (resource->width0 == dw && resource->height0 == dh))
+      return;
+   if (wvr->disp_flushed[0] != resource) {
+      pipe_resource_reference(&wvr->disp_flushed[1], wvr->disp_flushed[0]);
+      pipe_resource_reference(&wvr->disp_flushed[0], resource);
+   }
+   wvr->disp_last = resource;
+}
+
 static void
 wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
                               struct wildcat_vbuf_render *wvr,
                               struct pipe_resource *resource,
                               unsigned level, unsigned layer)
 {
+   wildcat_vbuf_disp_note(wvr, resource);
+   {
    struct pipe_transfer *t = NULL;
    struct pipe_box box = {0};
    void *ptr;
@@ -11038,16 +11164,20 @@ wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
    box.depth = 1;
    /* A READ map of the full level: wildcat_texture_map fills it from the
     * render target with the very path glReadPixels uses, honouring software
-    * ownership; the unmap is immediate.  A resource the fill declines (not
-    * the bound display colour, stretched, software-owned) is simply mapped
-    * and unmapped, which is free. */
+    * ownership; the unmap is immediate.  The override lets the plan fill an
+    * UNBOUND sibling here and only here (see the field's comment); without
+    * it the swap-time sibling freshen silently became a no-op and the
+    * present copy painted the front buffer's stale bytes. */
+   wvr->freshen_target = resource;
    ptr = pipe->texture_map(pipe, resource, level, PIPE_MAP_READ, &box, &t);
    if (ptr && t)
       pipe->texture_unmap(pipe, t);
+   wvr->freshen_target = NULL;
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: freshened %dx%d level %u res %p (native_color %p) "
                 "before the window-system copy\n", box.width, box.height,
                 level, (void *)resource, (void *)wvr->native_color);
+   }
 }
 
 static void
@@ -11101,21 +11231,15 @@ wildcat_flush_resource(struct pipe_context *pipe,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
    if (wvr && resource && !wvr->software_render &&
-       (resource == wvr->native_color ||
-        /* the unbound sibling attachment, single-buffered: same glass --
-         * see the matching arm in wildcat_readback_plan() */
-        ((resource->bind &
-          (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
-         !wvr->cs.double_buffered && wvr->native_color &&
-         resource->width0 == wvr->native_color->width0 &&
-         resource->height0 == wvr->native_color->height0 &&
-         resource != wvr->software_color))) {
+       resource == wvr->native_color) {
       unsigned sw, sh;
 
       if (wildcat_screen_scanout(wvr->screen, &sw, &sh) &&
           (resource->width0 != sw || resource->height0 != sh))
          wildcat_vbuf_freshen_resource(pipe, wvr, resource, 0, 0);
    }
+   if (wvr)
+      wildcat_vbuf_disp_note(wvr, resource);
    wvr->fallback_flush_resource(pipe, resource);
 }
 
@@ -11130,6 +11254,8 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
 
    pipe_resource_reference(&wvr->native_color, NULL);
    pipe_resource_reference(&wvr->software_color, NULL);
+   pipe_resource_reference(&wvr->disp_flushed[0], NULL);
+   pipe_resource_reference(&wvr->disp_flushed[1], NULL);
    pipe_resource_reference(&wvr->native_depth, NULL);
    pipe_resource_reference(&wvr->software_depth, NULL);
    pipe_resource_reference(&wvr->native_stencil, NULL);
