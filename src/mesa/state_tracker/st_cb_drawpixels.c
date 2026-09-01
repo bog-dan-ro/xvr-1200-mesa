@@ -1499,6 +1499,44 @@ st_get_color_read_renderbuffer(struct gl_context *ctx)
  * eventually) with no pixel zoom, no pixel transfer ops, no
  * per-fragment ops, and the src/dest regions don't overlap.
  */
+/**
+ * The strict shape a POSITIVE pixel zoom may take as a scaled blit: GL's
+ * zoom replicates each source pixel over a zx x zy screen rectangle, which
+ * is exactly a nearest-filtered scaled blit -- but only while nothing needs
+ * clipping (the general path's clip helpers are unit-zoom arithmetic) and
+ * the zoomed extents are integral, so the destination box is exact.
+ */
+static GLboolean
+zoomed_blit_shape_ok(struct gl_context *ctx, GLint srcx, GLint srcy,
+                     GLsizei width, GLsizei height,
+                     GLint dstx, GLint dsty, GLenum type,
+                     GLint *drawW, GLint *drawH)
+{
+   GLfloat zx = ctx->Pixel.ZoomX, zy = ctx->Pixel.ZoomY;
+   GLfloat fw, fh;
+
+   if (type != GL_COLOR || zx <= 0.0F || zy <= 0.0F ||
+       (zx == 1.0F && zy == 1.0F))
+      return GL_FALSE;
+   if (ctx->Scissor.EnableFlags)
+      return GL_FALSE;
+   fw = (GLfloat)width * zx;
+   fh = (GLfloat)height * zy;
+   if (fw != floorf(fw) || fh != floorf(fh) || fw < 1.0F || fh < 1.0F)
+      return GL_FALSE;
+   *drawW = (GLint)fw;
+   *drawH = (GLint)fh;
+   if (srcx < 0 || srcy < 0 ||
+       srcx + width > (GLint)ctx->ReadBuffer->Width ||
+       srcy + height > (GLint)ctx->ReadBuffer->Height)
+      return GL_FALSE;
+   if (dstx < 0 || dsty < 0 ||
+       dstx + *drawW > (GLint)ctx->DrawBuffer->Width ||
+       dsty + *drawH > (GLint)ctx->DrawBuffer->Height)
+      return GL_FALSE;
+   return GL_TRUE;
+}
+
 static GLboolean
 blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
                  GLsizei width, GLsizei height,
@@ -1509,12 +1547,15 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    struct pipe_screen *screen = st->screen;
    struct gl_pixelstore_attrib pack, unpack;
    GLint readX, readY, readW, readH, drawX, drawY, drawW, drawH;
+   GLint zoomW = 0, zoomH = 0;
+   GLboolean zoomed = zoomed_blit_shape_ok(ctx, srcx, srcy, width, height,
+                                           dstx, dsty, type, &zoomW, &zoomH);
 
    if (type == GL_DEPTH_STENCIL_TO_RGBA_NV || type == GL_DEPTH_STENCIL_TO_BGRA_NV)
       return GL_FALSE;
 
-   if (ctx->Pixel.ZoomX == 1.0 &&
-       ctx->Pixel.ZoomY == 1.0 &&
+   if (((ctx->Pixel.ZoomX == 1.0 &&
+         ctx->Pixel.ZoomY == 1.0) || zoomed) &&
        (type != GL_COLOR ||
         (ctx->_ImageTransferState == 0x0 &&
          !ctx->Color.BlendEnabled &&
@@ -1545,22 +1586,30 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
       readY = srcy;
       readW = width;
       readH = height;
-      pack = ctx->DefaultPacking;
-      if (!_mesa_clip_readpixels(ctx, &readX, &readY, &readW, &readH, &pack))
-         return GL_TRUE; /* all done */
+      if (zoomed) {
+         /* zoomed_blit_shape_ok proved both rectangles unclipped. */
+         drawX = dstx;
+         drawY = dsty;
+         drawW = zoomW;
+         drawH = zoomH;
+      } else {
+         pack = ctx->DefaultPacking;
+         if (!_mesa_clip_readpixels(ctx, &readX, &readY, &readW, &readH, &pack))
+            return GL_TRUE; /* all done */
 
-      /* clip against dest buffer bounds and scissor box */
-      drawX = dstx + pack.SkipPixels;
-      drawY = dsty + pack.SkipRows;
-      unpack = pack;
-      if (!_mesa_clip_drawpixels(ctx, &drawX, &drawY, &readW, &readH, &unpack))
-         return GL_TRUE; /* all done */
+         /* clip against dest buffer bounds and scissor box */
+         drawX = dstx + pack.SkipPixels;
+         drawY = dsty + pack.SkipRows;
+         unpack = pack;
+         if (!_mesa_clip_drawpixels(ctx, &drawX, &drawY, &readW, &readH, &unpack))
+            return GL_TRUE; /* all done */
 
-      readX = readX - pack.SkipPixels + unpack.SkipPixels;
-      readY = readY - pack.SkipRows + unpack.SkipRows;
+         readX = readX - pack.SkipPixels + unpack.SkipPixels;
+         readY = readY - pack.SkipRows + unpack.SkipRows;
 
-      drawW = readW;
-      drawH = readH;
+         drawW = readW;
+         drawH = readH;
+      }
 
       if (type == GL_COLOR) {
          rbRead = st_get_color_read_renderbuffer(ctx);
