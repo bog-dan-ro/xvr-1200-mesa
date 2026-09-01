@@ -422,6 +422,8 @@ struct wc_vs_semantics {
    bool positional;		/* STATE_LIGHT_POSITION: a positional light */
    bool attenuated;		/* STATE_LIGHT ATTENUATION: live attenuation */
    bool spot;			/* STATE_LIGHT_SPOT_DIR_NORMALIZED: a spot */
+   bool two_sided;		/* back products / back material present */
+   int scenecolor_b;
    bool eye_space;		/* STATE_MODELVIEW_MATRIX_INVTRANS: lit in eye space */
    bool normalize;		/* a frsq: GL_NORMALIZE's normalize of the normal */
    int in_normal, in_color;	/* vertex input index, -1 = absent */
@@ -433,6 +435,9 @@ struct wc_vs_semantics {
    int light_spec[WC_VS_SEM_LIGHTS];
    int prod_amb[WC_VS_SEM_LIGHTS], prod_dif[WC_VS_SEM_LIGHTS];
    int prod_spec[WC_VS_SEM_LIGHTS];
+   /* the BACK-face products (STATE_LIGHTPROD, MAT_ATTRIB_BACK_*) */
+   int prod_amb_b[WC_VS_SEM_LIGHTS], prod_dif_b[WC_VS_SEM_LIGHTS];
+   int prod_spec_b[WC_VS_SEM_LIGHTS];
    int mat[10];			/* STATE_MATERIAL k, Mesa's front/back interleave */
    /*
     * The CPU fixed-function T&L executor's extras (wc_ffl): the slots the
@@ -6701,6 +6706,8 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
       sem->light_pos[i] = sem->light_half[i] = -1;
       sem->light_amb[i] = sem->light_dif[i] = sem->light_spec[i] = -1;
       sem->prod_amb[i] = sem->prod_dif[i] = sem->prod_spec[i] = -1;
+      sem->prod_amb_b[i] = sem->prod_dif_b[i] = sem->prod_spec_b[i] = -1;
+      sem->scenecolor_b = -1;
       sem->light_position[i] = sem->light_atten[i] = -1;
       sem->light_spot[i] = -1;
    }
@@ -6775,14 +6782,25 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
             sem->prod_dif[l] = loc;
          else if (t[2] == MAT_ATTRIB_FRONT_SPECULAR)
             sem->prod_spec[l] = loc;
-         else
-            sem->unsupported = true;	/* a back-face product */
+         else if (t[2] == MAT_ATTRIB_BACK_AMBIENT) {
+            sem->prod_amb_b[l] = loc;
+            sem->two_sided = true;
+         } else if (t[2] == MAT_ATTRIB_BACK_DIFFUSE) {
+            sem->prod_dif_b[l] = loc;
+            sem->two_sided = true;
+         } else if (t[2] == MAT_ATTRIB_BACK_SPECULAR) {
+            sem->prod_spec_b[l] = loc;
+            sem->two_sided = true;
+         } else
+            sem->unsupported = true;
          break;
       case STATE_MATERIAL:
-         if (t[1] < 10 && !(t[1] & 1))
+         if (t[1] < 10) {
             sem->mat[t[1]] = loc;
-         else
-            sem->unsupported = true;	/* back material: two-sided */
+            if (t[1] & 1)
+               sem->two_sided = true;	/* the BACK material */
+         } else
+            sem->unsupported = true;
          break;
       case STATE_LIGHTMODEL_AMBIENT:
          sem->lit = true;
@@ -6792,7 +6810,10 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          sem->lit = true;
          if (t[1] == 0)
             sem->scenecolor = loc;
-         else
+         else if (t[1] == 1) {
+            sem->scenecolor_b = loc;	/* the BACK face's scene colour */
+            sem->two_sided = true;
+         } else
             sem->unsupported = true;
          break;
       case STATE_LIGHT_POSITION:
@@ -7237,6 +7258,8 @@ wc_ffl_eligible(const struct wc_vs_semantics *sem,
    if (sem->eye_space &&
        (sem->mvinv[0] < 0 || sem->mvinv[1] < 0 || sem->mvinv[2] < 0))
       WC_FFL_NO("eye space without full INVTRANS rows");
+   if (sem->two_sided)
+      WC_FFL_NO("two-sided lighting (one colour is transcribed)");
    /* Colour-material (products computed from the vertex colour) is not
     * transcribed; its signature is a STATE_LIGHT colour term. */
    for (li = 0; li < WC_VS_SEM_LIGHTS; li++)
@@ -7602,6 +7625,36 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
              "(ABI 1.48)";
       return false;
    }
+   if (sem->two_sided) {
+      /* ABI 1.48: only the single-light folded-product directional shape is
+       * factorized (the white-light trick below); the rest stays exact on
+       * the CPU. */
+      unsigned nl = 0;
+
+      if (!complex_ok) {
+         *why = "two-sided lighting without the kernel's complex routine "
+                "class (ABI 1.48)";
+         return false;
+      }
+      for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+         if (sem->light_pos[i] >= 0 || sem->light_position[i] >= 0)
+            nl++;
+         if (sem->light_amb[i] >= 0 || sem->light_dif[i] >= 0 ||
+             sem->light_spec[i] >= 0) {
+            *why = "two-sided lighting with colour material (not factorized)";
+            return false;
+         }
+      }
+      if (nl != 1) {
+         *why = "two-sided lighting with several lights (not factorized)";
+         return false;
+      }
+      if (sem->positional || sem->attenuated || sem->spot) {
+         *why = "two-sided lighting beside a positional, attenuated or spot "
+                "light (not measured)";
+         return false;
+      }
+   }
    /*
     * The frsq detector cannot tell GL_NORMALIZE from a positional or
     * attenuated shader's per-vertex |VP| normalization, so it means
@@ -7822,6 +7875,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
        out->local_viewer)
       out->normalize = 1;
 
+
    /*
     * The material registers: 1 where the light colour carries the product
     * or the vertex colour is tracked (the register is then ignored), the
@@ -7867,6 +7921,48 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    } else if (WC_HAVE(sem->scenecolor)) {
       memcpy(out->emission, WC_SLOT(sem->scenecolor), sizeof(out->emission));
    }
+   /*
+    * ABI 1.48: the two-sided WHITE-LIGHT factorization.  The per-face
+    * folded products cannot ride the shared light table, so the light
+    * colours become 1 and the products move into the per-face material
+    * registers: front = LIGHTPROD front, back = LIGHTPROD back, the
+    * per-face scenecolors in the emission registers, the scene-ambient
+    * register pinned to 1 (model ambient 0, one light ambient 1).
+    */
+   if (sem->two_sided) {
+      struct wc3c_light *lt0 = &out->lights[0];
+
+      for (i = 0; i < 3; i++) {
+         lt0->ambient[i] = 1.0f;
+         lt0->diffuse[i] = 1.0f;
+         lt0->specular[i] = 1.0f;
+         out->model_ambient[i] = 0.0f;
+         out->ambient[i] = WC_HAVE(sem->prod_amb[0]) ?
+            WC_SLOT(sem->prod_amb[0])[i] : 0.0f;
+         out->diffuse[i] = WC_HAVE(sem->prod_dif[0]) ?
+            WC_SLOT(sem->prod_dif[0])[i] : 0.0f;
+         out->specular[i] = WC_HAVE(sem->prod_spec[0]) ?
+            WC_SLOT(sem->prod_spec[0])[i] : 0.0f;
+         out->emission[i] = WC_HAVE(sem->scenecolor) ?
+            WC_SLOT(sem->scenecolor)[i] : 0.0f;
+         out->back_ambient[i] = WC_HAVE(sem->prod_amb_b[0]) ?
+            WC_SLOT(sem->prod_amb_b[0])[i] : 0.0f;
+         out->back_diffuse[i] = WC_HAVE(sem->prod_dif_b[0]) ?
+            WC_SLOT(sem->prod_dif_b[0])[i] : 0.0f;
+         out->back_specular[i] = WC_HAVE(sem->prod_spec_b[0]) ?
+            WC_SLOT(sem->prod_spec_b[0])[i] : 0.0f;
+         out->back_emission[i] = WC_HAVE(sem->scenecolor_b) ?
+            WC_SLOT(sem->scenecolor_b)[i] : 0.0f;
+      }
+      out->diffuse[3] = 1.0f;
+      out->back_diffuse[3] = 1.0f;
+      out->shininess = (sem->mat[8] >= 0 && WC_HAVE(sem->mat[8])) ?
+         WC_SLOT(sem->mat[8])[0] : 0.0f;
+      out->back_shininess = (sem->mat[9] >= 0 && WC_HAVE(sem->mat[9])) ?
+         WC_SLOT(sem->mat[9])[0] : 0.0f;
+      out->color_material_mask = 0;
+      out->two_sided = 1;
+   }
    if (getenv("WILDCAT_LIGHT_DEBUG")) {
       static const char *const mat_names[10] = {
          "front amb", "back amb", "front dif", "back dif", "front spec",
@@ -7892,6 +7988,9 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          WC_SHOW("prod amb", sem->prod_amb[i]);
          WC_SHOW("prod dif", sem->prod_dif[i]);
          WC_SHOW("prod spec", sem->prod_spec[i]);
+         WC_SHOW("prod amb BACK", sem->prod_amb_b[i]);
+         WC_SHOW("prod dif BACK", sem->prod_dif_b[i]);
+         WC_SHOW("prod spec BACK", sem->prod_spec_b[i]);
       }
       for (i = 0; i < 10; i++)
          WC_SHOW(mat_names[i], sem->mat[i]);
@@ -9499,7 +9598,7 @@ probed:
        */
       if (wvr->fog_ok || clip_hw || wvr->cs.msaa_active || units == 2 ||
           (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D) ||
-          rast->light_twoside || rast->flatshade ||
+          rast->flatshade ||
           rast->fill_front != PIPE_POLYGON_MODE_FILL ||
           rast->fill_back != PIPE_POLYGON_MODE_FILL) {
          wildcat_hwtl_fallback(wvr, "lighting beside fog, clipping, "
