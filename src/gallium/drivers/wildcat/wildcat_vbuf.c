@@ -6526,6 +6526,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    /* And no texgen, for the same reason: the draw module has already
     * generated these coordinates (ABI 1.50). */
    wildcat_cs_set_texgen(&wvr->cs, 0, NULL, NULL);
+   /* And no n-gon class: this path emits decomposed triangles (ABI 1.51). */
+   wildcat_cs_set_ngon(&wvr->cs, 0);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
@@ -8161,6 +8163,17 @@ wildcat_texgen_enabled(void)
 
    if (cached < 0)
       cached = debug_get_bool_option("WILDCAT_TEXGEN", true);
+   return cached != 0;
+}
+
+/* ABI 1.51: WILDCAT_NGON=0 is the same-build A/B for the native n-gons. */
+static bool
+wildcat_ngon_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NGON", true);
    return cached != 0;
 }
 
@@ -10104,6 +10117,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool tex_is_passthrough[2], tex_fast2f[2];
    bool clip_hw;
    bool poly_hw;
+   bool ngon_hw;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -10159,6 +10173,36 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
              !(rast->point_smooth &&
                (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
                 rast->fill_back == PIPE_POLYGON_MODE_POINT));
+   /*
+    * ABI 1.51: unfilled quads, quad strips and polygons go NATIVE with the
+    * vendor's begin headers (and routine 0x25 for the polygon), so their
+    * edges come out without diagonals -- the reason they used to need the
+    * draw module's unfilled stage.  Held to the wc3dngon-measured contract:
+    * same-face LINE or POINT, untextured (checked below once the texture is
+    * synced), unlit, unfogged, smooth, and the whole primitive in ONE
+    * packet (a batch split would need the vendor's edge flags).
+    */
+   ngon_hw = (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+              rast->fill_back != PIPE_POLYGON_MODE_FILL) &&
+             rast->fill_front == rast->fill_back &&
+             wvr->cs.ngon_supported && wildcat_ngon_enabled() &&
+             wvr->cs.polygon_mode_supported && wildcat_polygon_mode_enabled() &&
+             !rast->clip_plane_enable && !wvr->cs.msaa_active &&
+             !wvr->fog_ok &&
+             /* GL_FLAT rides the same per-primitive colour-uniformity check
+              * the triangle path uses (wc_hwtl_triangle knows these modes,
+              * so the check below covers every corner of every quad). */
+             !(rast->point_smooth &&
+               rast->fill_front == PIPE_POLYGON_MODE_POINT) &&
+             (info->mode == MESA_PRIM_QUADS ?
+              (draw_one->count >= 4u && draw_one->count % 4u == 0 &&
+               draw_one->count <= 508u) :
+              info->mode == MESA_PRIM_QUAD_STRIP ?
+              (draw_one->count >= 4u && draw_one->count % 2u == 0 &&
+               draw_one->count <= 510u) :
+              info->mode == MESA_PRIM_POLYGON ?
+              (draw_one->count >= 3u && draw_one->count <= 511u) : false);
+   poly_hw = poly_hw || ngon_hw;
    if (rast->rasterizer_discard || rast->clip_halfz ||
        (rast->clip_plane_enable && !clip_hw) ||
        ((rast->fill_front != PIPE_POLYGON_MODE_FILL ||
@@ -10191,6 +10235,13 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    textured = wildcat_cs_textured(&wvr->cs);
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
+   /* ABI 1.51: the n-gon contract is untextured (the wc3dngon-measured
+    * class); with a texture bound the draw keeps the unfilled stage. */
+   if (ngon_hw && textured) {
+      wildcat_hwtl_fallback(wvr, "a textured unfilled n-gon (native n-gons "
+                            "are untextured; the draw module decomposes)");
+      return false;
+   }
    /*
     * Pass R1 closed one textured-fog selector state: pre-lit colour, one
     * ordinary 2D unit, output function 0xbf.  ABI 1.41 adds one 3D or cube
@@ -10960,6 +11011,12 @@ probed:
    wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
                          wvr->hwtl_fill->texgen_it,
                          wvr->hwtl_fill->texgen_mv);
+   /* ABI 1.51: the native n-gon class for this draw (0 for everything
+    * else, so no stale class survives into a later triangle draw). */
+   wildcat_cs_set_ngon(&wvr->cs, !ngon_hw ? 0u :
+                       info->mode == MESA_PRIM_QUADS ? WC3C_CMD_PRIM_QUADS :
+                       info->mode == MESA_PRIM_QUAD_STRIP ?
+                       WC3C_CMD_PRIM_QUAD_STRIP : WC3C_CMD_PRIM_POLYGON);
    if (poly_hw) {
       /*
        * Gallium's fill_front/fill_back are named by the same front_ccw the
@@ -11046,6 +11103,87 @@ probed:
                 flat[0], flat[1], flat[2], flat[3],
                 wvr->cs.rgba_vertices, fragment.alpha_test,
                 fragment.alpha_func, fragment.alpha_ref);
+
+   /*
+    * ABI 1.51: a native n-gon is ONE primitive packet with the vertices in
+    * draw order -- no triangle decomposition, no chunking (a split would
+    * need the vendor's edge flags; the size cap was enforced upfront).  The
+    * accepted class is untextured and smooth, so a vertex is just the
+    * colour and the position.
+    */
+   if (ngon_hw) {
+      unsigned nv = draw_one->count;
+      int64_t pack_t0;
+      unsigned c;
+
+      if (!wildcat_cs_room_for(&wvr->cs, nv)) {
+         if (wildcat_cs_submit(&wvr->cs))
+            return true;
+         wildcat_vbuf_mark_native_outputs(wvr);
+         if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                              &fragment))
+            return true;
+      }
+      rgba = wvr->cs.rgba_vertices;
+      stride = wildcat_vbuf_hw_stride(wvr, rgba);
+      {
+         uint32_t *packed = wildcat_cs_triangle_payload(&wvr->cs, nv);
+
+         if (!packed)
+            return true;
+         pack_t0 = os_time_get_nano();
+         for (c = 0; c < nv; c++) {
+            uint32_t *o = &packed[c * stride];
+            unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
+                                               draw_one->index_bias, c),
+                               max_index);
+            float in[4], v[4];
+
+            if (col_is_constant) {
+               v[0] = flat[0]; v[1] = flat[1];
+               v[2] = flat[2]; v[3] = flat[3];
+            } else {
+               if (!wc_hwtl_fetch(&col_attr, vi, in))
+                  goto unsupported_format;
+               if (col_is_passthrough) {
+                  v[0] = in[0]; v[1] = in[1];
+                  v[2] = in[2]; v[3] = in[3];
+               } else {
+                  wc_hwtl_apply(&col, in, v);
+               }
+               if (col_needs_clamp)
+                  for (i = 0; i < 4; i++) {
+                     float cv = v[i];
+
+                     cv = cv < 0.0f ? 0.0f : cv;
+                     cv = cv > 1.0f ? 1.0f : cv;
+                     v[i] = cv;
+                  }
+            }
+            wildcat_pack_float(&o[0], v[0]);
+            wildcat_pack_float(&o[1], v[1]);
+            wildcat_pack_float(&o[2], v[2]);
+            if (rgba)
+               wildcat_pack_float(&o[3], v[3]);
+            if (!wc_hwtl_fetch(&pos_attr, vi, in))
+               goto unsupported_format;
+            wildcat_pack_float(&o[stride - 3], in[0]);
+            wildcat_pack_float(&o[stride - 2], in[1]);
+            wildcat_pack_float(&o[stride - 1], pos_is_2d ? 0.0f : in[2]);
+         }
+         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+      }
+      if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv))
+         return true;
+      wildcat_drops.draws_submitted++;
+      wildcat_drops.hwtl_triangles += ntris;
+      if (wvr->cs.batching)
+         wildcat_vbuf_mark_native_outputs(wvr);
+      else if (!wildcat_cs_submit(&wvr->cs))
+         wildcat_vbuf_mark_native_outputs(wvr);
+      wildcat_drops.hwtl_draws++;
+      return true;
+   }
 
    while (emitted < ntris) {
       unsigned chunk = MIN2(ntris - emitted, WC3C_MAX_PRIM_TRI_VERTICES / 3u);

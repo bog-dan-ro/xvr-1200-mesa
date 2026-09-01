@@ -166,6 +166,16 @@ struct wildcat_cs {
       float normal_matrix[9];
       float modelview[16];
    } texgen;
+   /*
+    * ABI 1.51: the native n-gon draw for the next begin -- 0 for none, else
+    * WC3C_CMD_PRIM_QUADS / _QUAD_STRIP / _POLYGON.  Held to the
+    * wc3dngon-measured contract at begin: non-FILL same-face polygon modes,
+    * untextured, unlit, unfogged; the whole primitive is emitted as ONE
+    * packet with the class's vendor begin header, and the non-FILL polygon
+    * runs routine 0x25 as the whole-submission table image.
+    */
+   bool ngon_supported;
+   uint32_t ngon;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
@@ -515,6 +525,10 @@ void wildcat_cs_set_lighting(struct wildcat_cs *cs,
  */
 void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
                            const float *normal_matrix, const float *modelview);
+/* ABI 1.51: the native n-gon class for the next begin (a WC3C_CMD_PRIM_*
+ * value, 0 disables).  The committed triangle payload is then emitted as one
+ * primitive of that class instead of a triangle list. */
+void wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim);
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,
