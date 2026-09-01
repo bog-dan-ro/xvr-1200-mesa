@@ -6845,12 +6845,17 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          break;
       case STATE_MODELVIEW_MATRIX_INVTRANS:
          sem->eye_space = true;
-         if (t[2] == t[3] && t[2] < 4)
-            sem->mvinv[t[2]] = loc;
+         /* ffvertex usually registers each row alone, but a RANGED
+          * declaration (first..last rows in one uniform) also appears; the
+          * rows then occupy consecutive slots. */
+         if (t[2] <= t[3] && t[3] < 4)
+            for (l = t[2]; l <= (unsigned)t[3]; l++)
+               sem->mvinv[l] = loc + (int)(l - t[2]);
          break;
       case STATE_MODELVIEW_MATRIX_TRANSPOSE:
-         if (t[2] == t[3] && t[2] < 4)
-            sem->mv_t[t[2]] = loc;
+         if (t[2] <= t[3] && t[3] < 4)
+            for (l = t[2]; l <= (unsigned)t[3]; l++)
+               sem->mv_t[l] = loc + (int)(l - t[2]);
          break;
       case STATE_MVP_MATRIX_TRANSPOSE:
          if (t[2] == t[3] && t[2] < 4)
@@ -7539,6 +7544,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       for (r = 0; r < 4; r++)
          if (sem->mv_t[r] < 0 || !WC_HAVE(sem->mv_t[r]))
             have_mv = false;
+
       if (!have_mv) {
          /*
           * No full MVT: a directional identity-modelview shader still
@@ -7999,6 +8005,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       WC_SHOW("current normal", sem->cur_normal);
       WC_SHOW("current colour", sem->cur_color);
       WC_SHOW("normal scale", sem->normal_scale);
+      for (i = 0; i < 4; i++) {
+         WC_SHOW("mv_t row", sem->mv_t[i]);
+         WC_SHOW("mvinv row", sem->mvinv[i]);
+      }
+      fprintf(stderr, "  eye_space %d\n", sem->eye_space);
 #undef WC_SHOW
    }
    /* __TCColorMaterial's mask: 0x01 ambient, 0x04 diffuse, 0x10 specular
