@@ -997,7 +997,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    /* ABI 1.48: the complex lit form's own routine and table image. */
    if (cs->lighting.enabled && cs->lighting_supported &&
        wildcat_cs_complex_form(cs))
-      execute_function = 0x20;
+      execute_function = cs->cull.enabled ? 0x22 : 0x20;
    /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
     * triangle lists, no multisampling, no user clipping, no point smoothing
@@ -1025,11 +1025,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
            cs->texture.target != WC3C_TEX_TARGET_2D))
          return -1;
       /* ABI 1.48: a complex form (two or more lights, positional or
-       * attenuated) needs routine 0x20; its culled twin 0x22 was never
-       * run, and an old kernel has no complex class at all.  Both go to
-       * the draw module (the layer above keeps them there already). */
-      if (wildcat_cs_lit_complex(cs) &&
-          (!cs->lighting_complex_supported || cs->cull.enabled))
+       * attenuated) needs routine 0x20 / 0x22, which an old kernel does
+       * not have; such draws go to the draw module (the layer above
+       * keeps them there already). */
+      if (wildcat_cs_lit_complex(cs) && !cs->lighting_complex_supported)
          return -1;
       cs->normals = true;
    }
@@ -1278,6 +1277,15 @@ multisample_functions:
                                cs->texture.enabled, 1);
       if (cs->stream.failed)
          return -1;
+      /*
+       * ABI 1.48: routine 0x22, like the two-unit 0x22, does not cull by
+       * itself -- it consults register 122 (0xc6 = discard this face,
+       * measured by glwclight's culled arm both ways).  Emit the live
+       * pair LAST, after everything that writes it.
+       */
+      if (cs->cull.enabled && wildcat_cs_complex_form(cs))
+         wc3c_emit_cull_functions(&cs->stream, &cs->cull,
+                                  cs->texture.enabled);
    }
    /*
     * ABI 1.42: the clip block goes out with every frame on a kernel that
@@ -1468,7 +1476,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
-                                        wildcat_cs_complex_form(cs) ? 0x20u :
+                                        wildcat_cs_complex_form(cs) ?
+                                        (cs->cull.enabled ? 0x22u : 0x20u) :
                                         wc3c_lit_exec_function(
                                            &cs->cull, cs->texture.enabled));
       return cs->stream.failed ? -1 : 0;
