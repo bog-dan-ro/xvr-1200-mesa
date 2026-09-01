@@ -250,6 +250,15 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->user_clip_supported = features & DRM_WILDCAT_FEATURE_USER_CLIP;
    cs->polygon_mode_supported = cs->blend_supported && cs->points_lines_supported &&
       (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
+   cs->texgen_supported =
+      (features & DRM_WILDCAT_FEATURE_TEXGEN) != 0;
+   /* ABI 1.50: registers 110..113 have no enable bit of their own (register
+    * 51's 0xa0 makes them inert, but the persistent-register rule stands:
+    * arm the tracker so the first textured block of every context restores
+    * the no-texgen codes whatever a previous process left there).  Only on a
+    * texgen kernel -- an older one refuses the 22-word restore form. */
+   if (cs->texgen_supported)
+      cs->texture.prev_texgen_codes = ~0u;
    cs->lighting_supported = cs->blend_supported &&
       (features & DRM_WILDCAT_FEATURE_LIGHTING);
    cs->lighting_complex_supported = cs->lighting_supported &&
@@ -623,6 +632,10 @@ wildcat_cs_texcoords(const struct wildcat_cs *cs)
     * dummies untextured, real (s,t) plus a dummy r for one 2D unit. */
    if (cs->normals && wildcat_cs_complex_form(cs))
       return 3u;
+   /* ABI 1.50: a texgen draw rides the same STR3 layout whatever the
+    * target -- generated coordinates are dummies, pass-through ones real. */
+   if (cs->normals && cs->texgen.enabled)
+      return 3u;
    return cs->texture.enabled ?
       wc3c_tex_coord_components(cs->texture.target) : 0;
 }
@@ -867,6 +880,22 @@ wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m)
 }
 
 void
+wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
+                      const float *normal_matrix, const float *modelview)
+{
+   if (!codes || !normal_matrix || !modelview || !cs->texgen_supported) {
+      cs->texgen.enabled = false;
+      cs->texgen.codes = 0;
+      return;
+   }
+   cs->texgen.enabled = true;
+   cs->texgen.codes = codes;
+   memcpy(cs->texgen.normal_matrix, normal_matrix,
+          sizeof(cs->texgen.normal_matrix));
+   memcpy(cs->texgen.modelview, modelview, sizeof(cs->texgen.modelview));
+}
+
+void
 wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                     bool front_ccw)
 {
@@ -1019,6 +1048,30 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       execute_function = (cs->cull.enabled || cs->lighting.two_sided) ?
          0x22 : 0x20;
    /*
+    * ABI 1.50: a texgen draw takes the complex routine class -- one unit
+    * with any texgen sets vertex-state mask bit 0x80, so 0x20, or 0x22
+    * under culling (which culls only through the register-122 discard pair
+    * the state block emits).  Held to what glwctexgen measures: triangles,
+    * one 2D or cube unit, unlit, unfogged, no multisampling, clipping or
+    * non-FILL polygon mode.  Refused here so a kernel -EINVAL can never
+    * take a whole batch with it; the layer above keeps such draws on the
+    * draw module in the first place.
+    */
+   if (cs->texgen.enabled) {
+      if (!cs->texgen_supported ||
+          cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          cs->clip.enabled || fragment->fog ||
+          (cs->lighting.enabled && cs->lighting_supported) ||
+          cs->texture1.enabled || !cs->texture.enabled ||
+          (cs->texture.target != WC3C_TEX_TARGET_2D &&
+           cs->texture.target != WC3C_TEX_TARGET_CUBE) ||
+          cs->cull.polygon_front != WC3C_POLYGON_FILL ||
+          cs->cull.polygon_back != WC3C_POLYGON_FILL)
+         return -1;
+      execute_function = cs->cull.enabled ? 0x22 : 0x20;
+   }
+   /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
     * triangle lists, no multisampling, no user clipping, no point smoothing
     * under a POINT face (the vendor moves the raster output to 0xb5 there),
@@ -1052,6 +1105,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          return -1;
       cs->normals = true;
    }
+   /* ABI 1.50: a texgen draw's vertices carry the normal too, and the
+    * texture emitter reads the codes from the texture state. */
+   if (cs->texgen.enabled)
+      cs->normals = true;
+   cs->texture.texgen_codes = cs->texgen.enabled ? cs->texgen.codes : 0;
    /* ABI 1.48: the facing computation for two-sided lighting rides the cull
     * control (0x200) whether or not culling is on. */
    cs->cull.two_sided_light = cs->normals && cs->lighting.two_sided;
@@ -1109,10 +1167,15 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       cs->stream_execute_function = execute_function;
    }
 
+   /* ABI 1.50: a texgen frame carries the real modelview in the fog slot --
+    * same packet, same position after the MVP; the engine's eye vector comes
+    * from it.  Fog and texgen are mutually refused, so at most one applies. */
    if (wc3c_append_state_block_hw_primitive_live_mv(
           &cs->stream, width, height,
           cs->transform_valid ? cs->transform : NULL,
-          cs->modelview_valid ? cs->modelview : NULL, &cs->cull,
+          cs->modelview_valid ? cs->modelview :
+          (cs->texgen.enabled && cs->texgen_supported) ?
+          cs->texgen.modelview : NULL, &cs->cull,
           &cs->primitive_raster, cs->stream_tex_bits))
       return -1;
    alpha_effective = fragment->alpha_test && fragment->alpha_func != 7;
@@ -1171,6 +1234,12 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
             (wc3c_tex_repeat_mask(WC3C_TEX_TARGET_2D, cs->texture1.wrap_s,
                                   cs->texture1.wrap_t,
                                   cs->texture1.wrap_r) << 4);
+      /* ABI 1.50: what the texgen off-transition restore keys on.  Cleared
+       * only when the emitter ran with the texture enabled (the restore form
+       * is texture-gated in the kernel, so an off-texture block must keep the
+       * flag armed for the next textured one). */
+      if (cs->texture.enabled)
+         cs->texture.prev_texgen_codes = cs->texture.texgen_codes;
       if (cs->stream.failed)
          return -1;
    }
@@ -1309,6 +1378,20 @@ multisample_functions:
       if (cs->cull.enabled && wildcat_cs_complex_form(cs))
          wc3c_emit_cull_functions(&cs->stream, &cs->cull,
                                   cs->texture.enabled);
+   }
+   /*
+    * ABI 1.50: the texgen normal matrix, real values in the vendors' word
+    * order (the real modelview already rode the MVP pair above through
+    * wildcat_cs_set_modelview).  Culled texgen runs routine 0x22, which
+    * culls only through the register-122 discard pair -- same rule and same
+    * last position as the lit 0x22 above.
+    */
+   if (cs->texgen.enabled && cs->texgen_supported) {
+      wc3c_emit_normal_matrix(&cs->stream, cs->texgen.normal_matrix);
+      if (cs->stream.failed)
+         return -1;
+      if (cs->cull.enabled)
+         wc3c_emit_cull_functions(&cs->stream, &cs->cull, 1);
    }
    /*
     * ABI 1.42: the clip block goes out with every frame on a kernel that
@@ -1508,6 +1591,19 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                                          0x22u : 0x20u) :
                                         wc3c_lit_exec_function(
                                            &ec, cs->texture.enabled));
+      return cs->stream.failed ? -1 : 0;
+   }
+
+   /*
+    * ABI 1.50: a texgen draw's vertices carry the normal in the STR3 layout
+    * and run the complex routine -- 0x20, or 0x22 under culling (begin
+    * emitted the register-122 discard pair; 0x22 culls only through it).
+    */
+   if (cs->texgen.enabled) {
+      wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
+                                        wildcat_cs_texcoords(cs),
+                                        cs->rgba_vertices,
+                                        cs->cull.enabled ? 0x22u : 0x20u);
       return cs->stream.failed ? -1 : 0;
    }
 
