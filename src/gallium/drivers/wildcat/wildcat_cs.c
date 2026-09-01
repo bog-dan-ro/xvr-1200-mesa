@@ -1070,6 +1070,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
           cs->clip.enabled || fragment->fog ||
+          /* Lighting stays out: measured black on this firmware (A19 s4). */
           (cs->lighting.enabled && cs->lighting_supported) ||
           cs->texture1.enabled || !cs->texture.enabled ||
           (cs->texture.target != WC3C_TEX_TARGET_2D &&
