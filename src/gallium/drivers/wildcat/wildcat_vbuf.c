@@ -255,6 +255,16 @@ struct wc_hwtl_cache {
    struct wc_hwtl_slot pos, col, tex[2];
    /* The second input's matrix of a two-input texcoord (tex[i].two). */
    float tex_a2[2][4][4];
+   /*
+    * ABI 1.50: the texgen decision, verified against the interpreter on this
+    * entry's constant buffer (the key hashes it, so a hit serves the same
+    * matrices).  `texgen_codes` zero = the probe ran and texgen was not
+    * taken (unrecognized, refused, or the verify disagreed).
+    */
+   uint32_t texgen_codes;
+   float texgen_it[9];		/* row-major inverse-transpose, rescale folded */
+   float texgen_mv[16];		/* stream order, wc3c_emit_transform's */
+   float texgen_cur[4];		/* the current-texcoord constant */
 };
 
 /*
@@ -448,6 +458,25 @@ struct wc_vs_semantics {
     */
    int in_pos;			/* vertex input index of POSITION */
    int in_tex[8];		/* vertex input index of TEX0..TEX7 */
+   int cur_tex[8];		/* STATE_CURRENT_ATTRIB slots of TEX0..7 */
+   /*
+    * ABI 1.50: sphere/normal/reflection texgen, read from the NIR shape by
+    * wc_vs_texgen_capture.  `texgen_out` is the GL texcoord index whose
+    * TEXi output the shape generates (-1: none recognized); `texgen_codes`
+    * is the packed register-110..113 word (WC3C_TEXGEN_* per coordinate,
+    * S lowest byte), zero when nothing was recognized.  Pass-through
+    * components (0xa8) are sourced from the current-texcoord constant
+    * cur_tex[texgen_out] -- shapes with a texcoord ARRAY input beside
+    * generation are not recognized.  `texgen_normalize` marks the
+    * GL_NORMALIZE wrap of the transformed normal (refused: the engine's
+    * table rsqrt is the lighting campaign's closed negative), and
+    * `texgen_rescale` the STATE_NORMAL_SCALE multiply (folded into the
+    * normal matrix instead).
+    */
+   int texgen_out;
+   uint32_t texgen_codes;
+   bool texgen_normalize;
+   bool texgen_rescale;
    /* Each matrix ROW is its own uniform (ffvertex load_state_mat4 registers
     * row i with firstrow == lastrow == i), so four slots per matrix. */
    int mvp_t[4], mv_t[4], mvinv[4];
@@ -721,6 +750,16 @@ struct wildcat_vbuf_render {
     */
    float hwtl_in[WC_HWTL_NPROBE][WC_HWTL_MAX_IN][4];
    float hwtl_out[WC_HWTL_NPROBE][WC_HWTL_MAX_OUT][4];
+   /*
+    * ABI 1.50: the recognized-texgen output slot, exempted from the probe's
+    * finite check for the CURRENT probe only (-1 otherwise).  The sphere /
+    * reflection shapes divide by |eye position|, which is 0 on the all-zero
+    * bias-probe vertex, so their tex output is NaN there by construction --
+    * that is why those shaders read "cannot be probed" before this ABI.  The
+    * position and colour outputs stay checked, and the texgen output is
+    * verified numerically on the check vertices instead.
+    */
+   int hwtl_nan_ok_slot;
    /* Each way holds a key and the maps recovered under it; see
     * WC_HWTL_CACHE_WAYS.  `hwtl_victim` is the round-robin replacement index and
     * `hwtl_fill` the entry the probe in flight will fill. */
@@ -6484,6 +6523,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * joined glwclight's default run.
     */
    wildcat_cs_set_lighting(&wvr->cs, NULL);
+   /* And no texgen, for the same reason: the draw module has already
+    * generated these coordinates (ABI 1.50). */
+   wildcat_cs_set_texgen(&wvr->cs, 0, NULL, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
@@ -6688,6 +6730,613 @@ static void *(*wildcat_orig_create_vs_state)(struct pipe_context *,
                                              const struct pipe_shader_state *);
 static void (*wildcat_orig_delete_vs_state)(struct pipe_context *, void *);
 
+/*
+ * ABI 1.50: the texgen NIR shape reader.
+ *
+ * ffvertex_prog.c builds the sphere / normal-map / reflection texgen
+ * arithmetic with no state slot of its own (build_sphere_texgen /
+ * build_reflect_texgen / get_transformed_normal), so unlike the lighting
+ * reader this one has to recognize INSTRUCTIONS: the exact DAG st hands the
+ * driver ("NIR before handing off to driver", captured on host softpipe
+ * 2026-09-01 -- the shape is driver-independent).  The pieces, with %names
+ * from that dump:
+ *
+ *   n'    = vec3(fdot3(n, IT_row0), fdot3(n, IT_row1), fdot3(n, IT_row2))
+ *           [rows = STATE_MODELVIEW_MATRIX_INVTRANS slots; n = the NORMAL
+ *           input's .xyz or the current-normal constant; optionally wrapped
+ *           in normalize (fmul by frsq(fdot3(n',n')).xxx, GL_NORMALIZE) or a
+ *           STATE_NORMAL_SCALE multiply (GL_RESCALE_NORMAL); a shape using
+ *           only some rows reads the bare fdot3s with no vec3]
+ *   eye   = fold of fadd over fmul(MVT_rowk, pos.kkkk), k = 0..3
+ *   u     = fmul(eye, frsq(fdot3(eye.xyz, eye.xyz)).xxxx)
+ *   r     = fadd(fneg(fmul((2 n'.u).xxx, n')).xyzz, u)
+ *   sphere= fadd(fmul(r, (frsq(fdot3(m,m)) * 0.5).xxxx), 0.5.xxxx),
+ *           m = fadd(r, (0,0,1,0))
+ *
+ * and the TEXi output store is vec4 whose component j is channel j of one of
+ * those (sphere j<2, r or n' j<3) or channel j of the current-texcoord
+ * constant (a pass-through coordinate with no texcoord array; shapes that
+ * read a texcoord INPUT beside generation are left unrecognized).  Matching
+ * is strict -- an unmatched shape means the draw stays on the draw module,
+ * never a wrong answer -- and the draw path re-verifies the decision
+ * numerically against the interpreter on the probe's check vertices before
+ * the first native draw of each constant buffer.
+ */
+struct wc_tg_scalar {
+   nir_def *def;
+   unsigned chan;
+};
+
+/* Chase through movs and vecN so (def, chan) names the producing scalar. */
+static struct wc_tg_scalar
+wc_tg_chase(nir_def *def, unsigned chan)
+{
+   struct wc_tg_scalar s = { def, chan };
+   unsigned guard = 0;
+
+   while (s.def && nir_def_instr(s.def)->type == nir_instr_type_alu &&
+          guard++ < 16) {
+      nir_alu_instr *alu = nir_instr_as_alu(nir_def_instr(s.def));
+
+      if (alu->op == nir_op_mov) {
+         s.chan = alu->src[0].swizzle[s.chan];
+         s.def = alu->src[0].src.ssa;
+      } else if (alu->op == nir_op_vec2 || alu->op == nir_op_vec3 ||
+                 alu->op == nir_op_vec4) {
+         if (s.chan >= nir_op_infos[alu->op].num_inputs)
+            break;
+         s.def = alu->src[s.chan].src.ssa;
+         s.chan = alu->src[s.chan].swizzle[0];
+      } else {
+         break;
+      }
+   }
+   return s;
+}
+
+static nir_alu_instr *
+wc_tg_as_alu(nir_def *def, nir_op op)
+{
+   if (!def || nir_def_instr(def)->type != nir_instr_type_alu)
+      return NULL;
+   if (nir_instr_as_alu(nir_def_instr(def))->op != op)
+      return NULL;
+   return nir_instr_as_alu(nir_def_instr(def));
+}
+
+/* A whole-def source: swizzle identity over `n` components. */
+static nir_def *
+wc_tg_src_vec(const nir_alu_instr *alu, unsigned k, unsigned n)
+{
+   unsigned c;
+
+   for (c = 0; c < n; c++)
+      if (alu->src[k].swizzle[c] != c)
+         return NULL;
+   return alu->src[k].src.ssa;
+}
+
+/* A splat source: every read channel is the same component; returns it. */
+static int
+wc_tg_src_splat(const nir_alu_instr *alu, unsigned k, unsigned n)
+{
+   unsigned c;
+
+   for (c = 1; c < n; c++)
+      if (alu->src[k].swizzle[c] != alu->src[k].swizzle[0])
+         return -1;
+   return alu->src[k].swizzle[0];
+}
+
+/* The uniform vec4 at `slot`: softpipe-bound st NIR loads the default UBO
+ * with two constant sources, block 0 and the byte offset. */
+static bool
+wc_tg_is_ubo_slot(nir_def *def, int slot)
+{
+   nir_intrinsic_instr *itr;
+
+   if (slot < 0 || !def ||
+       nir_def_instr(def)->type != nir_instr_type_intrinsic)
+      return false;
+   itr = nir_instr_as_intrinsic(nir_def_instr(def));
+   if (itr->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+   if (!nir_src_is_const(itr->src[0]) || nir_src_as_uint(itr->src[0]) != 0)
+      return false;
+   return nir_src_is_const(itr->src[1]) &&
+          nir_src_as_uint(itr->src[1]) == (uint64_t)slot * 16u;
+}
+
+static bool
+wc_tg_is_input(nir_def *def, int driver_location)
+{
+   nir_intrinsic_instr *itr;
+   nir_deref_instr *deref;
+
+   if (driver_location < 0 || !def ||
+       nir_def_instr(def)->type != nir_instr_type_intrinsic)
+      return false;
+   itr = nir_instr_as_intrinsic(nir_def_instr(def));
+   if (itr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   deref = nir_src_as_deref(itr->src[0]);
+   if (!deref || deref->deref_type != nir_deref_type_var || !deref->var)
+      return false;
+   return deref->var->data.mode == nir_var_shader_in &&
+          (int)deref->var->data.driver_location == driver_location;
+}
+
+static bool
+wc_tg_scalar_is_const(struct wc_tg_scalar s, float value)
+{
+   nir_load_const_instr *lc;
+
+   if (!s.def || nir_def_instr(s.def)->type != nir_instr_type_load_const)
+      return false;
+   lc = nir_instr_as_load_const(nir_def_instr(s.def));
+   if (lc->def.bit_size != 32 || s.chan >= lc->def.num_components)
+      return false;
+   return uif(lc->value[s.chan].u32) == value;
+}
+
+/* fdot3(normal source, IT row j): returns j, or -1.  The normal source is
+ * the NORMAL input's .xyz or the current-normal constant (a 3- or 4-wide
+ * uniform load read .xyz). */
+static int
+wc_tg_nrm_dot_row(const struct wc_vs_semantics *sem, nir_def *def)
+{
+   nir_alu_instr *alu = wc_tg_as_alu(def, nir_op_fdot3);
+   unsigned k;
+   int row;
+
+   if (!alu)
+      return -1;
+   for (k = 0; k < 2; k++) {
+      nir_def *n = wc_tg_src_vec(alu, k, 3);
+      nir_def *m = wc_tg_src_vec(alu, 1 - k, 3);
+
+      if (!n || !m)
+         continue;
+      if (!wc_tg_is_input(n, sem->in_normal) &&
+          !wc_tg_is_ubo_slot(n, sem->cur_normal))
+         continue;
+      for (row = 0; row < 3; row++)
+         if (wc_tg_is_ubo_slot(m, sem->mvinv[row]))
+            return row;
+   }
+   return -1;
+}
+
+/* The bare transformed-normal vec3: vec3(dot row 0, dot row 1, dot row 2). */
+static bool
+wc_tg_is_n3_core(const struct wc_vs_semantics *sem, nir_def *def)
+{
+   nir_alu_instr *v = wc_tg_as_alu(def, nir_op_vec3);
+   unsigned c;
+
+   if (!v)
+      return false;
+   for (c = 0; c < 3; c++)
+      if (v->src[c].src.ssa->num_components != 1 ||
+          v->src[c].swizzle[0] != 0 ||
+          wc_tg_nrm_dot_row(sem, v->src[c].src.ssa) != (int)c)
+         return false;
+   return true;
+}
+
+/*
+ * The FINAL transformed normal n' as one 3-wide def: the bare core, or the
+ * core wrapped in normalize (GL_NORMALIZE) or a STATE_NORMAL_SCALE multiply
+ * (GL_RESCALE_NORMAL).  Fills the wrap flags.
+ */
+static bool
+wc_tg_is_n3_final(const struct wc_vs_semantics *sem, nir_def *def,
+                  bool *normalize, bool *rescale)
+{
+   nir_alu_instr *alu;
+   unsigned k;
+
+   if (wc_tg_is_n3_core(sem, def)) {
+      *normalize = false;
+      *rescale = false;
+      return true;
+   }
+   alu = wc_tg_as_alu(def, nir_op_fmul);
+   if (!alu)
+      return false;
+   for (k = 0; k < 2; k++) {
+      nir_def *core = wc_tg_src_vec(alu, k, 3);
+      int splat = wc_tg_src_splat(alu, 1 - k, 3);
+      struct wc_tg_scalar w;
+
+      if (!core || splat < 0 || !wc_tg_is_n3_core(sem, core))
+         continue;
+      w = wc_tg_chase(alu->src[1 - k].src.ssa, (unsigned)splat);
+      {
+         nir_alu_instr *rs = wc_tg_as_alu(w.def, nir_op_frsq);
+
+         if (rs && w.chan == 0) {
+            nir_alu_instr *d3 =
+               wc_tg_as_alu(rs->src[0].src.ssa, nir_op_fdot3);
+
+            if (d3 && wc_tg_src_vec(d3, 0, 3) == core &&
+                wc_tg_src_vec(d3, 1, 3) == core) {
+               *normalize = true;
+               *rescale = false;
+               return true;
+            }
+         }
+      }
+      if (wc_tg_is_ubo_slot(w.def, sem->normal_scale) && w.chan == 0) {
+         *normalize = false;
+         *rescale = true;
+         return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * Channel `want` of n': either channel `want` of a final 3-wide n', or the
+ * bare scalar row dot of row `want` (the shapes that generate fewer than
+ * three coordinates skip the vec3 entirely).
+ */
+static bool
+wc_tg_is_normal_chan(const struct wc_vs_semantics *sem, struct wc_tg_scalar s,
+                     unsigned want, bool *normalize, bool *rescale)
+{
+   if (!s.def || want >= 3)
+      return false;
+   if (s.def->num_components == 1) {
+      if (wc_tg_nrm_dot_row(sem, s.def) != (int)want)
+         return false;
+      *normalize = false;
+      *rescale = false;
+      return true;
+   }
+   return s.chan == want && wc_tg_is_n3_final(sem, s.def, normalize, rescale);
+}
+
+/*
+ * The eye position: a left-leaning fadd fold over fmul(MVT_rowk, pos.kkkk),
+ * all four rows exactly once, operand order free (the dump shows both).
+ */
+static bool
+wc_tg_is_eye(const struct wc_vs_semantics *sem, nir_def *def)
+{
+   nir_def *terms[4];
+   unsigned nterms = 0, t, k;
+   bool row_seen[4] = { false, false, false, false };
+
+   /* Flatten the fadd tree into at most four leaves. */
+   terms[nterms++] = def;
+   for (t = 0; t < nterms; ) {
+      nir_alu_instr *alu = wc_tg_as_alu(terms[t], nir_op_fadd);
+      nir_def *a, *b;
+
+      if (!alu) {
+         t++;
+         continue;
+      }
+      a = wc_tg_src_vec(alu, 0, 4);
+      b = wc_tg_src_vec(alu, 1, 4);
+      if (!a || !b || nterms >= 4)
+         return false;
+      terms[t] = a;
+      terms[nterms++] = b;
+   }
+   if (nterms != 4)
+      return false;
+   for (t = 0; t < 4; t++) {
+      nir_alu_instr *mul = wc_tg_as_alu(terms[t], nir_op_fmul);
+      bool ok = false;
+
+      if (!mul)
+         return false;
+      for (k = 0; k < 2 && !ok; k++) {
+         nir_def *m = wc_tg_src_vec(mul, k, 4);
+         int splat = wc_tg_src_splat(mul, 1 - k, 4);
+         unsigned row;
+
+         if (!m || splat < 0 ||
+             !wc_tg_is_input(mul->src[1 - k].src.ssa, sem->in_pos))
+            continue;
+         for (row = 0; row < 4; row++)
+            if ((int)splat == (int)row &&
+                wc_tg_is_ubo_slot(m, sem->mv_t[row]) && !row_seen[row]) {
+               row_seen[row] = true;
+               ok = true;
+               break;
+            }
+      }
+      if (!ok)
+         return false;
+   }
+   return row_seen[0] && row_seen[1] && row_seen[2] && row_seen[3];
+}
+
+/* u = fmul(eye, frsq(fdot3(eye.xyz, eye.xyz)).xxxx). */
+static bool
+wc_tg_is_eyehat(const struct wc_vs_semantics *sem, nir_def *def)
+{
+   nir_alu_instr *alu = wc_tg_as_alu(def, nir_op_fmul);
+   unsigned k;
+
+   if (!alu)
+      return false;
+   for (k = 0; k < 2; k++) {
+      nir_def *eye = wc_tg_src_vec(alu, k, 4);
+      int splat = wc_tg_src_splat(alu, 1 - k, 4);
+      nir_alu_instr *rs, *d3;
+
+      if (!eye || splat != 0 || !wc_tg_is_eye(sem, eye))
+         continue;
+      rs = wc_tg_as_alu(alu->src[1 - k].src.ssa, nir_op_frsq);
+      if (!rs)
+         continue;
+      d3 = wc_tg_as_alu(rs->src[0].src.ssa, nir_op_fdot3);
+      if (d3 && wc_tg_src_vec(d3, 0, 3) == eye &&
+          wc_tg_src_vec(d3, 1, 3) == eye)
+         return true;
+   }
+   return false;
+}
+
+/* 2(n'.u): fmul(dot, 2.0) or fadd(dot, dot), dot = fdot3(n', u.xyz).
+ * The n' here is always the 3-wide final form -- reflect and sphere consume
+ * all three channels, so the vec3 is never DCE'd away. */
+static bool
+wc_tg_is_twice_ndotu(const struct wc_vs_semantics *sem, nir_def *def,
+                     nir_def *n3)
+{
+   nir_alu_instr *alu = wc_tg_as_alu(def, nir_op_fmul);
+   nir_def *dot = NULL;
+   nir_alu_instr *d3;
+   unsigned k;
+
+   if (alu) {
+      for (k = 0; k < 2; k++)
+         if (wc_tg_scalar_is_const(wc_tg_chase(alu->src[1 - k].src.ssa,
+                                               alu->src[1 - k].swizzle[0]),
+                                   2.0f))
+            dot = alu->src[k].src.ssa;
+   } else {
+      alu = wc_tg_as_alu(def, nir_op_fadd);
+      if (alu && alu->src[0].src.ssa == alu->src[1].src.ssa &&
+          alu->src[0].swizzle[0] == alu->src[1].swizzle[0])
+         dot = alu->src[0].src.ssa;
+   }
+   if (!dot || dot->num_components != 1)
+      return false;
+   d3 = wc_tg_as_alu(dot, nir_op_fdot3);
+   if (!d3)
+      return false;
+   for (k = 0; k < 2; k++) {
+      nir_def *a = wc_tg_src_vec(d3, k, 3);
+      nir_def *b = wc_tg_src_vec(d3, 1 - k, 3);
+
+      if (a && b && a == n3 && wc_tg_is_eyehat(sem, b))
+         return true;
+   }
+   return false;
+}
+
+/*
+ * r = fadd(fneg(fmul((2 n'.u) splat, n')) read .xyz(z), u).  Returns the
+ * n' def it used so the caller can pin one shape per shader.
+ */
+static bool
+wc_tg_is_reflect(const struct wc_vs_semantics *sem, nir_def *def,
+                 bool *normalize, bool *rescale)
+{
+   nir_alu_instr *alu = wc_tg_as_alu(def, nir_op_fadd);
+   unsigned k;
+
+   if (!alu || def->num_components != 4)
+      return false;
+   for (k = 0; k < 2; k++) {
+      nir_def *u = wc_tg_src_vec(alu, k, 4);
+      nir_alu_instr *neg, *mul;
+      nir_def *scaled;
+      unsigned j;
+
+      if (!u || !wc_tg_is_eyehat(sem, u))
+         continue;
+      /* The other side: fneg(...) with swizzle .xyzz (w is junk). */
+      neg = wc_tg_as_alu(alu->src[1 - k].src.ssa, nir_op_fneg);
+      if (!neg)
+         continue;
+      for (j = 0; j < 3; j++)
+         if (alu->src[1 - k].swizzle[j] != j)
+            break;
+      if (j != 3)
+         continue;
+      scaled = wc_tg_src_vec(neg, 0, 3);
+      mul = scaled ? wc_tg_as_alu(scaled, nir_op_fmul) : NULL;
+      if (!mul)
+         continue;
+      for (j = 0; j < 2; j++) {
+         nir_def *n3 = wc_tg_src_vec(mul, j, 3);
+         int splat = wc_tg_src_splat(mul, 1 - j, 3);
+
+         if (!n3 || splat < 0)
+            continue;
+         if (!wc_tg_is_n3_final(sem, n3, normalize, rescale))
+            continue;
+         if (wc_tg_is_twice_ndotu(sem, mul->src[1 - j].src.ssa, n3))
+            return true;
+      }
+   }
+   return false;
+}
+
+/*
+ * sphere = fadd(fmul(r, half.xxxx), 0.5.xxxx) with
+ * half = fmul(frsq(fdot3(m.xyz, m.xyz)), 0.5), m = fadd(r, (0,0,1,0)).
+ */
+static bool
+wc_tg_is_sphere(const struct wc_vs_semantics *sem, nir_def *def,
+                bool *normalize, bool *rescale)
+{
+   nir_alu_instr *alu = wc_tg_as_alu(def, nir_op_fadd);
+   unsigned k;
+
+   if (!alu || def->num_components != 4)
+      return false;
+   for (k = 0; k < 2; k++) {
+      nir_alu_instr *mul;
+      nir_def *r = NULL;
+      unsigned j;
+
+      /* One side is the 0.5 splat constant... */
+      {
+         struct wc_tg_scalar h = wc_tg_chase(alu->src[1 - k].src.ssa,
+                                             alu->src[1 - k].swizzle[0]);
+
+         if (wc_tg_src_splat(alu, 1 - k, 4) < 0 ||
+             !wc_tg_scalar_is_const(h, 0.5f))
+            continue;
+      }
+      /* ...the other fmul(r, half splat). */
+      mul = wc_tg_as_alu(alu->src[k].src.ssa, nir_op_fmul);
+      if (!mul || wc_tg_src_vec(alu, k, 4) == NULL)
+         continue;
+      for (j = 0; j < 2 && !r; j++) {
+         nir_def *cand = wc_tg_src_vec(mul, j, 4);
+         int splat = wc_tg_src_splat(mul, 1 - j, 4);
+         nir_alu_instr *half, *rs, *d3, *m;
+         nir_def *msum, *halfdot = NULL;
+         unsigned h;
+
+         if (!cand || splat != 0 ||
+             !wc_tg_is_reflect(sem, cand, normalize, rescale))
+            continue;
+         /* half = fmul(frsq(|m|^2), 0.5) in either operand order. */
+         half = wc_tg_as_alu(mul->src[1 - j].src.ssa, nir_op_fmul);
+         if (!half)
+            continue;
+         for (h = 0; h < 2 && !halfdot; h++)
+            if (wc_tg_scalar_is_const(wc_tg_chase(half->src[1 - h].src.ssa,
+                                                  half->src[1 - h].swizzle[0]),
+                                      0.5f))
+               halfdot = half->src[h].src.ssa;
+         rs = halfdot ? wc_tg_as_alu(halfdot, nir_op_frsq) : NULL;
+         d3 = rs ? wc_tg_as_alu(rs->src[0].src.ssa, nir_op_fdot3) : NULL;
+         if (!d3)
+            continue;
+         msum = wc_tg_src_vec(d3, 0, 3);
+         if (!msum || msum != wc_tg_src_vec(d3, 1, 3))
+            continue;
+         /* m = fadd(r, (0,0,1,0)) */
+         m = wc_tg_as_alu(msum, nir_op_fadd);
+         if (!m)
+            continue;
+         for (h = 0; h < 2; h++) {
+            if (wc_tg_src_vec(m, h, 4) != cand)
+               continue;
+            if (wc_tg_scalar_is_const(wc_tg_chase(m->src[1 - h].src.ssa,
+                                                  m->src[1 - h].swizzle[0]),
+                                      0.0f) &&
+                wc_tg_scalar_is_const(wc_tg_chase(m->src[1 - h].src.ssa,
+                                                  m->src[1 - h].swizzle[1]),
+                                      0.0f) &&
+                wc_tg_scalar_is_const(wc_tg_chase(m->src[1 - h].src.ssa,
+                                                  m->src[1 - h].swizzle[2]),
+                                      1.0f))
+               r = cand;
+         }
+      }
+      if (r)
+         return true;
+   }
+   return false;
+}
+
+/*
+ * The whole texgen read: find the TEXi output store, classify each component,
+ * and fill sem->texgen_*.  Strictness over coverage: any component that is
+ * not sphere/reflect/normal channel j or the current-texcoord constant's
+ * channel j leaves the shader unrecognized (texgen_codes 0), and the draw
+ * stays on the draw module.
+ */
+static void
+wc_vs_texgen_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, (nir_shader *)nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_intrinsic_instr *itr;
+            nir_deref_instr *deref;
+            nir_alu_instr *v4;
+            int unit;
+            uint32_t codes = 0;
+            bool normalize = false, rescale = false;
+            bool wrap_known = false;
+            unsigned j;
+
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            itr = nir_instr_as_intrinsic(instr);
+            if (itr->intrinsic != nir_intrinsic_store_deref)
+               continue;
+            deref = nir_src_as_deref(itr->src[0]);
+            if (!deref || deref->deref_type != nir_deref_type_var ||
+                !deref->var || deref->var->data.mode != nir_var_shader_out)
+               continue;
+            if (deref->var->data.location < VARYING_SLOT_TEX0 ||
+                deref->var->data.location > VARYING_SLOT_TEX7)
+               continue;
+            unit = deref->var->data.location - VARYING_SLOT_TEX0;
+            v4 = wc_tg_as_alu(itr->src[1].ssa, nir_op_vec4);
+            if (!v4)
+               continue;
+            for (j = 0; j < 4; j++) {
+               struct wc_tg_scalar s =
+                  wc_tg_chase(v4->src[j].src.ssa, v4->src[j].swizzle[0]);
+               bool nrm = false, rsc = false;
+               uint32_t code = 0;
+
+               if (j < 2 && s.chan == j &&
+                   wc_tg_is_sphere(sem, s.def, &nrm, &rsc))
+                  code = 0xab;		/* WC3C_TEXGEN_SPHERE */
+               else if (j < 3 && s.chan == j &&
+                        wc_tg_is_reflect(sem, s.def, &nrm, &rsc))
+                  code = 0xad;		/* WC3C_TEXGEN_REFLECT */
+               else if (wc_tg_is_normal_chan(sem, s, j, &nrm, &rsc))
+                  code = 0xac;		/* WC3C_TEXGEN_NORMAL */
+               else if (s.chan == j &&
+                        wc_tg_is_ubo_slot(s.def,
+                                          unit < 8 ? sem->cur_tex[unit] : -1))
+                  code = 0xa8;		/* WC3C_TEXGEN_OFF: pass-through */
+               else
+                  break;
+               if (code != 0xa8) {
+                  if (wrap_known && (nrm != normalize || rsc != rescale))
+                     break;
+                  normalize = nrm;
+                  rescale = rsc;
+                  wrap_known = true;
+               }
+               codes |= code << (8u * j);
+            }
+            if (j != 4 || !wrap_known)
+               continue;	/* not a recognized texgen store */
+            /* Q must be a pass-through (GL refuses generating it with these
+             * modes), and only ONE texgen output per shader is taken. */
+            if (((codes >> 24) & 0xffu) != 0xa8u || sem->texgen_out >= 0) {
+               sem->texgen_out = -1;
+               sem->texgen_codes = 0;
+               return;
+            }
+            sem->texgen_out = unit;
+            sem->texgen_codes = codes;
+            sem->texgen_normalize = normalize;
+            sem->texgen_rescale = rescale;
+         }
+      }
+   }
+}
+
 static void
 wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
 {
@@ -6700,6 +7349,9 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
    sem->in_pos = -1;
    for (i = 0; i < 8; i++)
       sem->in_tex[i] = -1;
+   for (i = 0; i < 8; i++)
+      sem->cur_tex[i] = -1;
+   sem->texgen_out = -1;
    for (i = 0; i < 4; i++)
       sem->mvp_t[i] = sem->mv_t[i] = sem->mvinv[i] = -1;
    for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
@@ -6869,6 +7521,8 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
             sem->cur_normal = loc;
          else if (t[1] == VERT_ATTRIB_COLOR0)
             sem->cur_color = loc;
+         else if (t[1] >= VERT_ATTRIB_TEX0 && t[1] <= VERT_ATTRIB_TEX7)
+            sem->cur_tex[t[1] - VERT_ATTRIB_TEX0] = loc;
          break;
       default:
          break;
@@ -6895,6 +7549,13 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          }
       }
    }
+
+   /* ABI 1.50: the texgen shape, an instruction read (no state slot names
+    * sphere/normal/reflection generation).  Unlit shaders only -- a lit
+    * texgen draw is refused at draw time anyway, and the lit DAG wraps the
+    * normal in lighting arithmetic this reader does not follow. */
+   if (!sem->lit)
+      wc_vs_texgen_capture(sem, nir);
 }
 
 static struct wc_vs_semantics *
@@ -7489,6 +8150,17 @@ wildcat_lighting_enabled(void)
 
    if (cached < 0)
       cached = debug_get_bool_option("WILDCAT_LIGHTING", true);
+   return cached != 0;
+}
+
+/* ABI 1.50: WILDCAT_TEXGEN=0 is the same-build A/B for the texgen forms. */
+static bool
+wildcat_texgen_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TEXGEN", true);
    return cached != 0;
 }
 
@@ -8206,13 +8878,191 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
                    sizeof(wvr->hwtl_in[0]), sizeof(wvr->hwtl_out[0]), NULL);
 
    /* A shader that produced a NaN or an infinity on the all-zero vertex would
-    * make every comparison below succeed vacuously. */
+    * make every comparison below succeed vacuously.  The one recognized-texgen
+    * output is exempt: its NaN on the zero vertex is structural (a divide by
+    * |eye| = 0), the affine machinery never believes that slot anyway, and
+    * the texgen verify runs its own finite-aware comparison. */
    for (v = 0; v < np; v++)
-      for (k = 0; k < nout; k++)
+      for (k = 0; k < nout; k++) {
+         if ((int)k == wvr->hwtl_nan_ok_slot)
+            continue;
          for (j = 0; j < 4; j++)
             if (!isfinite(wvr->hwtl_out[v][k][j]))
                return 0;
+      }
    return nin;
+}
+
+/*
+ * ABI 1.50: extract the texgen matrices from the constant buffer and verify
+ * the whole decision against the interpreter's own answers on the probe's
+ * check vertices.  Returns the packed function codes (sem->texgen_codes) on
+ * success and 0 on any failure; fills the row-major inverse-transpose (the
+ * GL_RESCALE_NORMAL factor folded in), the modelview in stream order, and
+ * the current-texcoord constant.
+ *
+ * The verification is the same contract the affine extractor applies one
+ * paragraph up: the recovered state must reproduce the interpreter, or the
+ * draw stays interpreted.  The model is GL's own arithmetic (ffvertex's):
+ *
+ *   eye = MV * pos          u = eye.xyz / |eye.xyz|
+ *   n'  = IT * n            (times the rescale factor when the shape has it)
+ *   r   = u - 2 (n'.u) n'
+ *   sphere.st = r.st / (2 |r + (0,0,1)|) + 1/2
+ *
+ * A check vertex whose |eye| or sphere denominator is degenerate is skipped
+ * (the interpreter's own value would be garbage there too); at least two of
+ * the three check vertices must survive and agree.
+ */
+static uint32_t
+wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
+                      const struct wc_vs_semantics *sem,
+                      const float *cbf, unsigned cbslots, unsigned nin,
+                      int slot, float it_out[9], float mv_out[16],
+                      float cur_out[4])
+{
+   uint32_t codes = sem->texgen_codes;
+   bool need_eye = false;
+   bool have_mv = sem->mv_t[0] >= 0 && sem->mv_t[1] >= 0 &&
+                  sem->mv_t[2] >= 0 && sem->mv_t[3] >= 0;
+   float it[9], cur[4];
+   unsigned j, k, v, compared = 0;
+
+   if (!codes || slot < 0 || (unsigned)slot >= WC_HWTL_MAX_OUT)
+      return 0;
+   if (sem->texgen_normalize)
+      return 0;			/* GL_NORMALIZE: the CPU is exact, stay there */
+   for (j = 0; j < 3; j++) {
+      uint32_t c = (codes >> (8u * j)) & 0xffu;
+
+      if (c == 0xab || c == 0xad)
+         need_eye = true;
+   }
+   /* Slots and bounds.  All three IT rows are declared whenever the normal
+    * transform exists at all (load_state_mat4 registers rows 0..3). */
+   for (j = 0; j < 3; j++)
+      if (sem->mvinv[j] < 0 || (unsigned)sem->mvinv[j] >= cbslots)
+         return 0;
+   if (need_eye && !have_mv)
+      return 0;
+   if (have_mv)
+      for (j = 0; j < 4; j++)
+         if ((unsigned)sem->mv_t[j] >= cbslots)
+            return 0;
+   if (sem->in_pos < 0 || (unsigned)sem->in_pos >= nin)
+      return 0;
+   if (sem->in_normal >= 0) {
+      if ((unsigned)sem->in_normal >= nin)
+         return 0;
+   } else if (sem->cur_normal < 0 ||
+              (unsigned)sem->cur_normal >= cbslots) {
+      return 0;
+   }
+   if (sem->texgen_out < 0 || sem->cur_tex[sem->texgen_out] < 0 ||
+       (unsigned)sem->cur_tex[sem->texgen_out] >= cbslots)
+      return 0;
+   if (sem->texgen_rescale &&
+       (sem->normal_scale < 0 || (unsigned)sem->normal_scale >= cbslots))
+      return 0;
+
+   for (j = 0; j < 3; j++)
+      for (k = 0; k < 3; k++)
+         it[3 * j + k] = cbf[sem->mvinv[j] * 4u + k];
+   if (sem->texgen_rescale) {
+      float s = cbf[sem->normal_scale * 4u];
+
+      for (j = 0; j < 9; j++)
+         it[j] *= s;
+   }
+   for (j = 0; j < 4; j++)
+      cur[j] = cbf[sem->cur_tex[sem->texgen_out] * 4u + j];
+   /* The packed layout carries no q: the engine samples at q = 1, so the
+    * pass-through w must BE 1 (it is GL's current-texcoord default; an app
+    * that set a projective current q stays on the CPU). */
+   if (cur[3] != 1.0f)
+      return 0;
+   /* mv_out is stream order (row-major for a column vector); the CB rows are
+    * the TRANSPOSE's rows, i.e. the columns. */
+   for (j = 0; j < 4; j++)
+      for (k = 0; k < 4; k++)
+         mv_out[j * 4 + k] = have_mv ? cbf[sem->mv_t[k] * 4u + j] :
+                             (j == k ? 1.0f : 0.0f);
+
+   for (v = 0; v < WC_HWTL_CHECKS; v++) {
+      const unsigned pv = 1u + 4u * nin + v;	/* check set 0 */
+      const float *pos = wvr->hwtl_in[pv][sem->in_pos];
+      const float *o = wvr->hwtl_out[pv][slot];
+      const float *nsrc;
+      float n[3], np[3], eye[3], u[3] = { 0, 0, 0 };
+      float r[3] = { 0, 0, 0 }, sph[2] = { 0, 0 };
+      float len2;
+      bool ok = true;
+
+      if (sem->in_normal >= 0) {
+         nsrc = wvr->hwtl_in[pv][sem->in_normal];
+      } else {
+         nsrc = &cbf[sem->cur_normal * 4u];
+      }
+      n[0] = nsrc[0];
+      n[1] = nsrc[1];
+      n[2] = nsrc[2];
+      for (j = 0; j < 3; j++)
+         np[j] = it[3 * j] * n[0] + it[3 * j + 1] * n[1] +
+                 it[3 * j + 2] * n[2];
+      if (need_eye) {
+         for (j = 0; j < 3; j++)
+            eye[j] = 0.0f;
+         for (k = 0; k < 4; k++)
+            for (j = 0; j < 3; j++)
+               eye[j] += pos[k] * cbf[sem->mv_t[k] * 4u + j];
+         len2 = eye[0] * eye[0] + eye[1] * eye[1] + eye[2] * eye[2];
+         if (len2 < 1e-10f)
+            continue;		/* degenerate for the interpreter too */
+         len2 = 1.0f / sqrtf(len2);
+         for (j = 0; j < 3; j++)
+            u[j] = eye[j] * len2;
+         {
+            float d2 = 2.0f * (np[0] * u[0] + np[1] * u[1] + np[2] * u[2]);
+
+            for (j = 0; j < 3; j++)
+               r[j] = u[j] - d2 * np[j];
+         }
+         if (((codes >> 0) & 0xffu) == 0xab ||
+             ((codes >> 8) & 0xffu) == 0xab) {
+            float m2 = r[0] * r[0] + r[1] * r[1] +
+                       (r[2] + 1.0f) * (r[2] + 1.0f);
+
+            if (m2 < 1e-8f)
+               continue;
+            m2 = 0.5f / sqrtf(m2);
+            sph[0] = r[0] * m2 + 0.5f;
+            sph[1] = r[1] * m2 + 0.5f;
+         }
+      }
+      for (j = 0; j < 4 && ok; j++) {
+         uint32_t c = (codes >> (8u * j)) & 0xffu;
+         float pred;
+
+         if (c == 0xab)
+            pred = sph[j];
+         else if (c == 0xad)
+            pred = r[j];
+         else if (c == 0xac)
+            pred = np[j];
+         else
+            pred = cur[j];
+         if (!(fabsf(pred - o[j]) <= 1e-3f * (fabsf(o[j]) + 1.0f)))
+            ok = false;
+      }
+      if (!ok)
+         return 0;
+      compared++;
+   }
+   if (compared < 2)
+      return 0;
+   memcpy(it_out, it, sizeof(it));
+   memcpy(cur_out, cur, sizeof(cur));
+   return codes;
 }
 
 /*
@@ -9238,6 +10088,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc3c_lighting_state light;
    bool lit = false, lit_attr = false;
    float cur_normal[3] = { 0.0f, 0.0f, 1.0f }, normal_scale = 1.0f;
+   /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
+   uint32_t texgen_codes = 0;
    struct wildcat_vbuf_map map;
    unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
@@ -9409,7 +10261,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
 
       if (key.csize <= WC_HWTL_MAX_CONST_BYTES) {
          for (unsigned w = 0; w < WC_HWTL_CACHE_WAYS; w++) {
-            const struct wc_hwtl_cache *c = &wvr->hwtl_cache[w];
+            struct wc_hwtl_cache *c = &wvr->hwtl_cache[w];
 
             if (!c->key.valid || c->key.vs != key.vs ||
                 c->key.vs_tokens != key.vs_tokens ||
@@ -9428,6 +10280,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             col_slot = c->col_slot;
             tex_slot[0] = c->tex_slot[0];
             tex_slot[1] = c->tex_slot[1];
+            /* ABI 1.50: the texgen verdict and matrices are read from the
+             * entry after `probed:`, so the fill pointer must name the HIT
+             * entry too, not the last miss's. */
+            wvr->hwtl_fill = c;
             wildcat_drops.hwtl_probe_hits++;
             goto probed;
          }
@@ -9439,6 +10295,24 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wvr->hwtl_victim = (wvr->hwtl_victim + 1u) % WC_HWTL_CACHE_WAYS;
       wvr->hwtl_fill->key = key;
       wvr->hwtl_fill->key.valid = false;
+   }
+
+   /*
+    * ABI 1.50: a recognized-texgen output slot is exempt from the probe's
+    * finite check (its NaN on the zero vertex is structural); everything
+    * else keeps the old rule.  sem is looked up early for exactly this.
+    */
+   sem = wc_vs_semantics_find(wvr, draw->vs.vertex_shader ?
+                              draw->vs.vertex_shader->state.tokens : NULL);
+   wvr->hwtl_nan_ok_slot = -1;
+   if (sem && sem->texgen_codes && sem->texgen_out >= 0) {
+      int s = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                      (unsigned)sem->texgen_out);
+
+      if (s < 0)
+         s = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                     (unsigned)sem->texgen_out);
+      wvr->hwtl_nan_ok_slot = s;
    }
 
    /*
@@ -9571,6 +10445,33 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       e->col_slot = col_slot;
       e->tex_slot[0] = tex_slot[0];
       e->tex_slot[1] = tex_slot[1];
+      /*
+       * ABI 1.50: the texgen verdict is part of the entry -- the key hashes
+       * the constant buffer, so a hit serves these exact matrices.  Zero
+       * means "probed, and texgen is not taken" (unrecognized shape, or the
+       * numeric verify disagreed with the interpreter).  Only meaningful on
+       * the probe path: hwtl_out holds this probe's interpreter answers.
+       */
+      e->texgen_codes = 0;
+      if (sem && sem->texgen_codes && !lit &&
+          wvr->cs.texgen_supported && wvr->hwtl_nan_ok_slot >= 0) {
+         const struct draw_buffer_info *cbv =
+            &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+
+         if (cbv->ptr && cbv->size)
+            e->texgen_codes =
+               wc_hwtl_texgen_verify(wvr, sem, (const float *)cbv->ptr,
+                                     cbv->size / 16u, nin,
+                                     wvr->hwtl_nan_ok_slot, e->texgen_it,
+                                     e->texgen_mv, e->texgen_cur);
+         if (wildcat_trace_enabled())
+            mesa_logw("wildcat: texgen shape codes %08x out %d %s the "
+                      "interpreter check%s\n", sem->texgen_codes,
+                      sem->texgen_out,
+                      e->texgen_codes ? "PASSED" : "FAILED",
+                      sem->texgen_normalize ? " (GL_NORMALIZE: stays CPU)" :
+                      "");
+      }
       e->key.valid = true;
       wc_hwtl_dump_vs(draw, e);
    }
@@ -9633,6 +10534,54 @@ probed:
           (unsigned)sem->normal_scale * 16u + 4u <= cb->size)
          normal_scale = ((const float *)cb->ptr)[sem->normal_scale * 4];
       lit_attr = sem->in_normal >= 0;
+   }
+   /*
+    * ABI 1.50: the texgen path.  The probe verified the recognized shape
+    * against the interpreter and cached the verdict with the matrices; here
+    * the per-draw state has to allow it -- these are exactly the states the
+    * kernel refuses beside texgen, declined so the draw goes to the
+    * interpreter instead of being dropped at begin.  A recognized shape in a
+    * hostile state (or an unrecognized non-affine one) falls through to the
+    * ordinary "not affine" refusal below.
+    */
+   if (!lit && sem && sem->texgen_codes &&
+       wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
+       wildcat_texgen_enabled() &&
+       textured && units == 1 &&
+       (int)wvr->coord_index[0] == sem->texgen_out &&
+       tex_slot[0] >= 0 &&
+       (wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
+        wvr->cs.texture.target == WC3C_TEX_TARGET_CUBE) &&
+       /* A cube lookup consumes r: it must be generated, not the dummy. */
+       (wvr->cs.texture.target != WC3C_TEX_TARGET_CUBE ||
+        ((sem->texgen_codes >> 16) & 0xffu) != 0xa8u) &&
+       /* The engine generates RAW GL coordinates: any sampler-side coord
+        * rescale (NPOT, subimage) would be skipped, so require identity. */
+       wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
+       wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f &&
+       wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
+       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+       rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+       rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+       (sem->in_normal >= 0 || sem->cur_normal >= 0)) {
+      const struct draw_buffer_info *cb =
+         &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+
+      texgen_codes = wvr->hwtl_fill->texgen_codes;
+      /* The generated output is the engine's; take its slot out of the
+       * affine machinery (the pack loop then writes the dummy STR words). */
+      tex_slot[0] = -1;
+      lit_attr = sem->in_normal >= 0;
+      if (sem->cur_normal >= 0 &&
+          (unsigned)sem->cur_normal * 16u + 12u <= cb->size) {
+         const float *s = (const float *)cb->ptr + sem->cur_normal * 4;
+
+         cur_normal[0] = s[0];
+         cur_normal[1] = s[1];
+         cur_normal[2] = s[2];
+      }
+      /* normal_scale stays 1: GL_RESCALE_NORMAL is folded into the normal
+       * matrix the engine gets, not into the vertex normals. */
    }
    /* Same rule as the draw-module path: no COLOR varying means the colour is
     * a fragment constant, and only a lone vec4 can be claimed as one.  This is
@@ -10006,6 +10955,11 @@ probed:
    wildcat_cs_set_transform(&wvr->cs, hw);
    wildcat_cs_set_cull(&wvr->cs, cull_on, cull_front, front_ccw);
    wildcat_cs_set_lighting(&wvr->cs, lit ? &light : NULL);
+   /* ABI 1.50: the verified matrices live in the cache entry this draw hit
+    * or filled. */
+   wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
+                         wvr->hwtl_fill->texgen_it,
+                         wvr->hwtl_fill->texgen_mv);
    if (poly_hw) {
       /*
        * Gallium's fill_front/fill_back are named by the same front_ccw the
@@ -10252,9 +11206,12 @@ probed:
             if (rgba)
                wildcat_pack_float(&o[base + 3],
                                   wvr->bitmap_alpha_carrier ? 1.0f : v[3]);
-            if (lit) {
+            if (lit || texgen_codes) {
                /* ABI 1.44: the normal, between the colour and the position,
-                * scaled as Mesa's object-space path scales it. */
+                * scaled as Mesa's object-space path scales it.  ABI 1.50: a
+                * texgen draw carries the RAW normal (normal_scale stays 1;
+                * GL_RESCALE_NORMAL is folded into the engine's normal
+                * matrix instead). */
                const float *nv = cur_normal;
                uint32_t *on = &o[base + (rgba ? 4u : 3u)];
 
