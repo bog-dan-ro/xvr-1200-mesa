@@ -7489,6 +7489,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    const float *mv_col[4] = { NULL, NULL, NULL, NULL };
    float mv_s2 = 1.0f;
    bool light_to_object = false;
+   bool lv_shape = false, lv_ok = false;
 #define WC_SLOT(k) (&c[(unsigned)(k) * 4u])
 #define WC_HAVE(k) ((k) >= 0 && (unsigned)(k) < nvec4)
 
@@ -7608,8 +7609,36 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * arm the engine's own normalize (register 27 bit 0) below, which is
     * exact for unit normals.
     */
+   /*
+    * The LOCAL-VIEWER shape: a shiny (mat[8]) lit program where some
+    * directional light has no half-vector slot -- Mesa computes the half
+    * per vertex from the eye position.  The engine's bit-2 form puts the
+    * viewer at the OBJECT-space origin, which matches GL exactly only
+    * while the modelview carries no translation.
+    */
+   lv_shape = sem->mat[8] >= 0;
+   if (lv_shape) {
+      bool any = false;
+
+      for (i = 0; i < WC_VS_SEM_LIGHTS; i++)
+         if (sem->light_pos[i] >= 0 && sem->light_half[i] < 0)
+            any = true;
+      lv_shape = any;
+   }
+   lv_ok = lv_shape && complex_ok &&
+           (!light_to_object ||
+            (fabsf(mv_col[3][0]) <= 1e-4f &&
+             fabsf(mv_col[3][1]) <= 1e-4f &&
+             fabsf(mv_col[3][2]) <= 1e-4f));
+   if (lv_shape && !lv_ok) {
+      *why = "GL_LIGHT_MODEL_LOCAL_VIEWER under a translated modelview (the "
+             "engine's viewer sits at the object-space origin)";
+      return false;
+   }
    if (sem->normalize && !sem->positional && !sem->attenuated &&
-       !sem->spot) {
+       !sem->spot &&
+       /* the local-viewer shape's frsq is its eye normalize */
+       !lv_ok) {
       *why = "GL_NORMALIZE (the engine's normalize is a table rsqrt, ~14% "
              "off a non-unit normal; the CPU path is exact)";
       return false;
@@ -7723,10 +7752,25 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
           * direction would silently mis-light the specular -- shielded by
           * the eye-space refusal until ABI 1.48 started accepting
           * identity/isotropic eye-space shapes, so refuse it by name.
+          * WILDCAT_X_LV (A15 s9.8 bring-up): send the INFINITE-viewer half
+          * as the table placeholder, arm register 27 bit 2 + the 0x85 row,
+          * and let the engine compute the real one.
           */
-         *why = "GL_LIGHT_MODEL_LOCAL_VIEWER (the per-vertex half vector is "
-                "not in ABI 1.48)";
-         return false;
+         if (lv_ok) {
+            float h[3] = { lt->dir[0], lt->dir[1], lt->dir[2] + 1.0f };
+            float d2 = sqrtf(h[0]*h[0] + h[1]*h[1] + h[2]*h[2]);
+
+            if (d2 > 0.0f) {
+               lt->half[0] = h[0] / d2;
+               lt->half[1] = h[1] / d2;
+               lt->half[2] = h[2] / d2;
+            }
+            out->local_viewer = 1;
+         } else {
+            *why = "GL_LIGHT_MODEL_LOCAL_VIEWER (the per-vertex half vector "
+                   "is not in this modelview's reach)";
+            return false;
+         }
       } else {
          /* Shininess 0: Mesa omits the half vector because (N.H)^0 is 1, and
           * so does the engine, so the direction itself serves. */
@@ -7774,7 +7818,8 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * (register 27 bit 0) -- an exact identity for unit normals, and the
     * guard that keeps a GL_NORMALIZE the frsq detector cannot see beside
     * these forms from mis-lighting. */
-   if (sem->positional || sem->attenuated || sem->spot)
+   if (sem->positional || sem->attenuated || sem->spot ||
+       out->local_viewer)
       out->normalize = 1;
 
    /*
