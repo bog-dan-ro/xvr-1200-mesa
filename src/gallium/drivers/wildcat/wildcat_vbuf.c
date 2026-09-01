@@ -7504,13 +7504,38 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
        * obj_dir[i] = dot(mv_t[i].xyz, d), T = mv_t[3].xyz, and
        * obj_pos[i] = dot(mv_t[i].xyz, eye - T) / s^2.
        */
-      bool obj_ok = true;
+      bool obj_ok = true, have_mv = true;
       unsigned r;
 
-      for (r = 0; r < 4 && obj_ok; r++)
+      for (r = 0; r < 4; r++)
          if (sem->mv_t[r] < 0 || !WC_HAVE(sem->mv_t[r]))
-            obj_ok = false;
-      if (obj_ok) {
+            have_mv = false;
+      if (!have_mv) {
+         /*
+          * No full MVT: a directional identity-modelview shader still
+          * carries the INVTRANS rows (Mesa's eye-space machinery), and
+          * object == eye exactly when every captured row IS its identity
+          * row -- accept those with no transform, refuse the rest.
+          */
+         static const float id4[4][4] = {
+            { 1.0f, 0.0f, 0.0f, 0.0f }, { 0.0f, 1.0f, 0.0f, 0.0f },
+            { 0.0f, 0.0f, 1.0f, 0.0f }, { 0.0f, 0.0f, 0.0f, 1.0f },
+         };
+         unsigned k2;
+
+         for (r = 0; r < 4 && obj_ok; r++) {
+            const int rows[2] = { sem->mvinv[r], sem->mv_t[r] };
+
+            for (k2 = 0; k2 < 2 && obj_ok; k2++) {
+               if (rows[k2] < 0)
+                  continue;
+               if (!WC_HAVE(rows[k2]) ||
+                   memcmp(WC_SLOT(rows[k2]), id4[r], sizeof(id4[r])))
+                  obj_ok = false;
+            }
+         }
+      }
+      if (have_mv) {
          const float *c0 = WC_SLOT(sem->mv_t[0]);
          const float *c1 = WC_SLOT(sem->mv_t[1]);
          const float *c2 = WC_SLOT(sem->mv_t[2]);
@@ -7532,11 +7557,16 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
              * A uniform scale changes the normal's LENGTH in eye space
              * (INVTRANS = R/s): GL then lights with the scaled normal
              * unless GL_RESCALE_NORMAL (the normal_scale slot, which the
-             * packer applies) or GL_NORMALIZE (refused below) corrects it.
-             * The engine always takes a raw normal, so a scaled modelview
-             * without the rescale slot must stay on the CPU.
+             * packer applies) or GL_NORMALIZE corrects it.  Under
+             * GL_NORMALIZE (the frsq marker) the length is normalized on
+             * both sides -- GL in eye space, the engine by register 27
+             * bit 0 -- so a uniform scale is then irrelevant to the
+             * normal and only the direction-based transforms below
+             * remain, which uniform scale preserves.  A scaled modelview
+             * with NEITHER correction stays on the CPU.
              */
-            if (fabsf(s0 - 1.0f) > 1e-4f && !WC_HAVE(sem->normal_scale))
+            if (fabsf(s0 - 1.0f) > 1e-4f &&
+                !WC_HAVE(sem->normal_scale) && !sem->normalize)
                obj_ok = false;
             else {
                mv_col[0] = c0; mv_col[1] = c1; mv_col[2] = c2; mv_col[3] = c3;
@@ -9362,15 +9392,6 @@ probed:
                                       wildcat_lighting_complex_enabled(),
                                       &light, &why)) {
          wildcat_hwtl_fallback(wvr, why);
-         return false;
-      }
-      /* ABI 1.48: the complex forms' culled twin (0x22) was never run. */
-      if ((light.count > 1 ||
-           light.lights[0].positional || light.lights[0].attenuated) &&
-          rast->cull_face != PIPE_FACE_NONE) {
-         wildcat_hwtl_fallback(wvr, "a multi-light, positional or attenuated "
-                               "draw with face culling (routine 0x22 is not "
-                               "in ABI 1.48)");
          return false;
       }
       if (sem->in_normal < 0 && sem->cur_normal < 0) {
