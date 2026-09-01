@@ -421,6 +421,7 @@ struct wc_vs_semantics {
    bool unsupported;		/* a lighting form this ABI does not take */
    bool positional;		/* STATE_LIGHT_POSITION: a positional light */
    bool attenuated;		/* STATE_LIGHT ATTENUATION: live attenuation */
+   bool spot;			/* STATE_LIGHT_SPOT_DIR_NORMALIZED: a spot */
    bool eye_space;		/* STATE_MODELVIEW_MATRIX_INVTRANS: lit in eye space */
    bool normalize;		/* a frsq: GL_NORMALIZE's normalize of the normal */
    int in_normal, in_color;	/* vertex input index, -1 = absent */
@@ -6805,9 +6806,13 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          break;
       case STATE_LIGHT_SPOT_DIR_NORMALIZED:
          sem->lit = true;
-         sem->unsupported = true;
+         /* ABI 1.48: the spot complex form (xyz = normalized direction,
+          * w = cos cutoff). */
+         sem->spot = true;
          if (t[1] < WC_VS_SEM_LIGHTS)
             sem->light_spot[t[1]] = loc;
+         else
+            sem->unsupported = true;
          break;
       case STATE_LIGHT_ATTENUATION_ARRAY:
       case STATE_LIGHT_POSITION_NORMALIZED_ARRAY:
@@ -7591,6 +7596,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
              "(ABI 1.48)";
       return false;
    }
+   if (sem->spot && !complex_ok) {
+      *why = "a spot light without the kernel's complex routine class "
+             "(ABI 1.48)";
+      return false;
+   }
    /*
     * The frsq detector cannot tell GL_NORMALIZE from a positional or
     * attenuated shader's per-vertex |VP| normalization, so it means
@@ -7598,7 +7608,8 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * arm the engine's own normalize (register 27 bit 0) below, which is
     * exact for unit normals.
     */
-   if (sem->normalize && !sem->positional && !sem->attenuated) {
+   if (sem->normalize && !sem->positional && !sem->attenuated &&
+       !sem->spot) {
       *why = "GL_NORMALIZE (the engine's normalize is a table rsqrt, ~14% "
              "off a non-unit normal; the CPU path is exact)";
       return false;
@@ -7631,6 +7642,20 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          memcpy(lt->atten, WC_SLOT(sem->light_atten[i]), sizeof(lt->atten));
          lt->attenuated = 1;
       }
+      if (WC_HAVE(sem->light_spot[i])) {
+         /* xyz = the normalized spot direction, w = cos cutoff; the table
+          * takes the NEGATED direction (__TC3ValidateLightParameters), the
+          * exponent rides the attenuation slot's w. */
+         const float *sd = WC_SLOT(sem->light_spot[i]);
+
+         lt->half[0] = -sd[0];
+         lt->half[1] = -sd[1];
+         lt->half[2] = -sd[2];
+         lt->spot_cutoff_cos = sd[3];
+         lt->spot_exponent = WC_HAVE(sem->light_atten[i]) ?
+            WC_SLOT(sem->light_atten[i])[3] : 0.0f;
+         lt->spot = 1;
+      }
       if (light_to_object) {
          float s = sqrtf(mv_s2), v[3], o[3];
          unsigned k2;
@@ -7648,8 +7673,21 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                lt->atten[1] *= s;
                lt->atten[2] *= mv_s2;
             }
-            /* The direction words stay the negated DEFAULT spot direction:
-             * a non-spot light's cutoff (-2.0) disables them (E3). */
+            if (lt->spot) {
+               float d;
+
+               for (k2 = 0; k2 < 3; k2++)
+                  v[k2] = mv_col[k2][0]*lt->half[0] +
+                          mv_col[k2][1]*lt->half[1] +
+                          mv_col[k2][2]*lt->half[2];
+               d = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+               if (d > 0.0f)
+                  for (k2 = 0; k2 < 3; k2++)
+                     lt->half[k2] = v[k2] / d;
+            }
+            /* A non-spot positional light's direction words stay the
+             * negated DEFAULT spot direction: the -2.0 cutoff disables
+             * them (E3). */
          } else {
             float d;
 
@@ -7677,6 +7715,18 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          lt->half[2] = 1.0f;
       } else if (WC_HAVE(sem->light_half[i])) {
          memcpy(lt->half, WC_SLOT(sem->light_half[i]), sizeof(lt->half));
+      } else if (sem->mat[8] >= 0) {
+         /*
+          * A SHINY directional light without a half-vector slot is the
+          * LOCAL-VIEWER shape: Mesa computes the half per vertex from the
+          * eye position instead of publishing it.  Substituting the
+          * direction would silently mis-light the specular -- shielded by
+          * the eye-space refusal until ABI 1.48 started accepting
+          * identity/isotropic eye-space shapes, so refuse it by name.
+          */
+         *why = "GL_LIGHT_MODEL_LOCAL_VIEWER (the per-vertex half vector is "
+                "not in ABI 1.48)";
+         return false;
       } else {
          /* Shininess 0: Mesa omits the half vector because (N.H)^0 is 1, and
           * so does the engine, so the direction itself serves. */
@@ -7724,7 +7774,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * (register 27 bit 0) -- an exact identity for unit normals, and the
     * guard that keeps a GL_NORMALIZE the frsq detector cannot see beside
     * these forms from mis-lighting. */
-   if (sem->positional || sem->attenuated)
+   if (sem->positional || sem->attenuated || sem->spot)
       out->normalize = 1;
 
    /*
