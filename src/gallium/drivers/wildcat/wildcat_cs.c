@@ -252,6 +252,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
    cs->texgen_supported =
       (features & DRM_WILDCAT_FEATURE_TEXGEN) != 0;
+   cs->ngon_supported =
+      (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    /* ABI 1.50: registers 110..113 have no enable bit of their own (register
     * 51's 0xa0 makes them inert, but the persistent-register rule stands:
     * arm the tracker so the first textured block of every context restores
@@ -896,6 +898,12 @@ wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
 }
 
 void
+wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim)
+{
+   cs->ngon = cs->ngon_supported ? prim : 0;
+}
+
+void
 wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                     bool front_ccw)
 {
@@ -1070,6 +1078,28 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->cull.polygon_back != WC3C_POLYGON_FILL)
          return -1;
       execute_function = cs->cull.enabled ? 0x22 : 0x20;
+   }
+   /*
+    * ABI 1.51: the native n-gon classes, held to the wc3dngon-measured
+    * contract -- non-FILL same-face LINE or POINT, untextured, unlit,
+    * unfogged, no texgen, clipping or multisampling.  The non-FILL polygon
+    * runs routine 0x25 as the whole-submission table image; quads and quad
+    * strips ride the ordinary routine (__TC3FillVertexExecAddressTable
+    * assigns them the triangles' word in every state).
+    */
+   if (cs->ngon) {
+      if (!cs->ngon_supported ||
+          cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          cs->clip.enabled || fragment->fog ||
+          (cs->lighting.enabled && cs->lighting_supported) ||
+          cs->texgen.enabled ||
+          cs->texture.enabled || cs->texture1.enabled ||
+          cs->cull.polygon_front != cs->cull.polygon_back ||
+          cs->cull.polygon_front == WC3C_POLYGON_FILL)
+         return -1;
+      if (cs->ngon == WC3C_CMD_PRIM_POLYGON)
+         execute_function = 0x25u;
    }
    /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
@@ -1595,6 +1625,39 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    }
 
    /*
+    * ABI 1.51: a native n-gon -- one primitive of the class, the vendor's
+    * begin header, the whole payload in draw order.  Quads and quad strips
+    * take the ordinary routine the cull/polygon-mode state selects; the
+    * non-FILL polygon takes 0x25 (begin already made it the table image).
+    */
+   if (cs->ngon) {
+      uint32_t floats, iva, exec;
+
+      if (!wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              &floats, &iva))
+         return -1;
+      exec = cs->ngon == WC3C_CMD_PRIM_POLYGON ? 0x25u :
+             wc3c_target_exec_function(&cs->cull,
+                                       cs->texture.enabled || cs->fog_active,
+                                       cs->texture.target);
+      switch (cs->ngon) {
+      case WC3C_CMD_PRIM_QUADS:
+         wc3c_emit_quads_iva(&cs->stream, vertices, n_vertices, floats,
+                             iva, exec);
+         break;
+      case WC3C_CMD_PRIM_QUAD_STRIP:
+         wc3c_emit_quad_strip_iva(&cs->stream, vertices, n_vertices, floats,
+                                  iva, exec);
+         break;
+      default:
+         wc3c_emit_polygon_iva(&cs->stream, vertices, n_vertices, floats,
+                               iva, exec);
+         break;
+      }
+      return cs->stream.failed ? -1 : 0;
+   }
+
+   /*
     * ABI 1.50: a texgen draw's vertices carry the normal in the STR3 layout
     * and run the complex routine -- 0x20, or 0x22 under culling (begin
     * emitted the register-122 discard pair; 0x22 culls only through it).
@@ -1742,7 +1805,19 @@ wildcat_cs_entry_carries_payload(uint32_t type)
 {
    return type == WC3C_CMD_PRIM_TRIANGLES ||
           type == WC3C_CMD_PRIM_POINTS ||
-          type == WC3C_CMD_PRIM_LINES;
+          type == WC3C_CMD_PRIM_LINES ||
+          /*
+           * ABI 1.51.  The n-gon classes have the same shape, and leaving
+           * them out cost one hardware round: the submission was accepted
+           * (the kernel validates headers, which were swapped correctly)
+           * and drew NOTHING, because the payload floats -- already
+           * little-endian from wildcat_pack_float -- were swapped a second
+           * time into garbage positions.  Exactly the failure the
+           * per-attribute emitter's comment above describes.
+           */
+          type == WC3C_CMD_PRIM_QUADS ||
+          type == WC3C_CMD_PRIM_QUAD_STRIP ||
+          type == WC3C_CMD_PRIM_POLYGON;
 }
 
 /*
