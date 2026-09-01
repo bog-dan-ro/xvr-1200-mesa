@@ -424,6 +424,20 @@ struct wc_fs_memo {
 #define WC_VS_SEM_MAX	32u
 #define WC_VS_SEM_LIGHTS 8u
 
+/*
+ * A19: what the packer must do to the vertex normal before the engine dots
+ * it with the light table.  RAW is every form shipped before this: GL's
+ * normal is already the one the engine wants.  The others compute the
+ * shader's OWN normal on the CPU -- exactly, in float -- which is what lets
+ * GL_NORMALIZE and anisotropic modelviews run native at all.
+ */
+enum wc_lit_normal_mode {
+   WC_LIT_N_RAW = 0,
+   WC_LIT_N_UNIT,		/* normalize the object normal (GL_NORMALIZE) */
+   WC_LIT_N_XFORM,		/* inverse-transpose into eye space */
+   WC_LIT_N_XFORM_UNIT,		/* ... and normalize (GL_NORMALIZE there) */
+};
+
 struct wc_vs_semantics {
    const void *tokens;
    bool valid;
@@ -760,6 +774,15 @@ struct wildcat_vbuf_render {
     * verified numerically on the check vertices instead.
     */
    int hwtl_nan_ok_slot;
+   /*
+    * A19: the packer's lighting-normal transform.  It lives here, not on
+    * wildcat_hwtl_draw's stack: a 128-byte local in that function cost 2-5%
+    * of glwcscene through the pack loop's register allocation
+    * (A14 section 3), and this is read through the wvr pointer the loop
+    * already has.
+    */
+   float lit_nm[9];
+   unsigned lit_normal_mode;
    /* Each way holds a key and the maps recovered under it; see
     * WC_HWTL_CACHE_WAYS.  `hwtl_victim` is the round-robin replacement index and
     * `hwtl_fill` the entry the probe in flight will fill. */
@@ -7379,6 +7402,18 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
                var->data.location <= VERT_ATTRIB_TEX7)
          sem->in_tex[var->data.location - VERT_ATTRIB_TEX0] =
             (int)var->data.driver_location;
+      else
+         /*
+          * ANY OTHER vertex input makes a lit program one this reader does
+          * not model, and the only honest answer is to refuse it.  The case
+          * that found this: glMaterial between glVertex calls (legal, and
+          * piglit's gl-1.0-dlist-materials does it) becomes a per-vertex
+          * MATERIAL attribute, which the engine cannot take -- it reads the
+          * material from registers, so every vertex would light with the
+          * last one.  The hole predates A19; the flat-shading refusal
+          * happened to mask it, and allowing flat lit draws exposed it.
+          */
+         sem->unsupported = true;
    }
    nir_foreach_variable_with_modes(var, nir, nir_var_uniform) {
       const gl_state_index16 *t;
@@ -7552,12 +7587,16 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
       }
    }
 
-   /* ABI 1.50: the texgen shape, an instruction read (no state slot names
-    * sphere/normal/reflection generation).  Unlit shaders only -- a lit
-    * texgen draw is refused at draw time anyway, and the lit DAG wraps the
-    * normal in lighting arithmetic this reader does not follow. */
-   if (!sem->lit)
-      wc_vs_texgen_capture(sem, nir);
+   /*
+    * ABI 1.50: the texgen shape, an instruction read (no state slot names
+    * sphere/normal/reflection generation).  ABI 1.52 runs it for LIT
+    * shaders too: the TEXi store's DAG is the same either way (both go
+    * through ffvertex's one get_transformed_normal), and the lighting
+    * arithmetic lives on the colour output, which this reader never walks.
+    * Gating it on !lit also disarmed the probe's NaN exemption, so a lit
+    * texgen draw could not even be probed.
+    */
+   wc_vs_texgen_capture(sem, nir);
 }
 
 static struct wc_vs_semantics *
@@ -8193,6 +8232,7 @@ static bool
 wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                            const float *c, unsigned nvec4, bool complex_ok,
                            struct wc3c_lighting_state *out,
+                           float nm_out[9], unsigned *normal_mode,
                            const char **why)
 {
    unsigned i, n = 0;
@@ -8203,10 +8243,37 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    float mv_s2 = 1.0f;
    bool light_to_object = false;
    bool lv_shape = false, lv_ok = false;
+   /*
+    * A19: the LIGHTING NORMAL is computed on the CPU when the shader's own
+    * normal is not the raw attribute -- GL_NORMALIZE's unit normal, or the
+    * eye-space inverse-transpose of an anisotropic modelview.  The engine
+    * then dots a normal that already lives in the light table's space, so
+    * neither its coarse rsqrt (register 27 bit 0, ~14% off a non-unit
+    * normal) nor any space conversion is involved and the result is exactly
+    * GL's.  See wc_lit_normal_mode.
+    */
+   bool cpu_unit = false;
+   /* A19: the anisotropic form is in force -- the packer sends EYE-space
+    * normals and the engine's matrices stay at identity, so anything that
+    * needs the engine's own eye POSITION (a local viewer; positional,
+    * attenuated and spot lights are refused where the form is chosen) is
+    * wrong here and must refuse. */
+   bool eye_cpu_normal = false;
+   /*
+    * A19/ABI 1.52: what the frsq marker means HERE.  sem->normalize is "the
+    * program contains an frsq", which a texgen program does anyway -- its
+    * eye vector and its sphere denominator are both normalized.  When the
+    * texgen reader recognized the program it also recorded the wrap it saw
+    * on the NORMAL itself, which is the honest answer; fall back to the
+    * marker only for programs it did not recognize.
+    */
+   const bool gl_normalize = sem->texgen_codes ? sem->texgen_normalize :
+                                                 sem->normalize;
 #define WC_SLOT(k) (&c[(unsigned)(k) * 4u])
 #define WC_HAVE(k) ((k) >= 0 && (unsigned)(k) < nvec4)
 
    memset(out, 0, sizeof(*out));
+   *normal_mode = WC_LIT_N_RAW;
    if (sem->unsupported) {
       *why = "a lighting form outside ABI 1.44 (positional, spot, attenuated "
              "or two-sided lights)";
@@ -8286,7 +8353,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
              * with NEITHER correction stays on the CPU.
              */
             if (fabsf(s0 - 1.0f) > 1e-4f &&
-                !WC_HAVE(sem->normal_scale) && !sem->normalize)
+                !WC_HAVE(sem->normal_scale) && !gl_normalize)
                obj_ok = false;
             else {
                mv_col[0] = c0; mv_col[1] = c1; mv_col[2] = c2; mv_col[3] = c3;
@@ -8296,9 +8363,56 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          }
       }
       if (!obj_ok) {
-         *why = "eye-space lighting under a non-isotropic modelview (local "
-                "viewer or separate specular)";
-         return false;
+         /*
+          * A19: the anisotropic form.  The isotropic trick above cannot
+          * work here -- |INVTRANS * N| varies per vertex, so no constant
+          * rescale of the light restores it -- but the identity
+          * (IT*N) . L_eye == N . (MV^-1 * L_eye) is not what saves it
+          * either: what saves it is that the PACKER can produce the
+          * shader's own eye-space normal.  Send the lights exactly as
+          * Mesa computed them (they are eye-space whenever _NeedEyeCoords,
+          * which an anisotropic modelview forces), leave the engine's
+          * matrices at identity, and hand it IT*N per vertex.
+          *
+          * Directional lights with an infinite viewer only: a positional
+          * light or a local viewer needs the eye POSITION, which the
+          * engine derives from its modelview register -- that is the next
+          * rung, and it is refused by name here.
+          */
+         unsigned r2;
+         bool have_it = true;
+
+         for (r2 = 0; r2 < 3; r2++)
+            if (sem->mvinv[r2] < 0 || !WC_HAVE(sem->mvinv[r2]))
+               have_it = false;
+         if (!have_it) {
+            *why = "eye-space lighting without the full inverse-transpose";
+            return false;
+         }
+         if (sem->positional || sem->attenuated || sem->spot) {
+            *why = "a positional, attenuated or spot light under a "
+                   "non-isotropic modelview (the engine's eye position "
+                   "comes from its own modelview register)";
+            return false;
+         }
+         for (r2 = 0; r2 < 3; r2++) {
+            const float *row = WC_SLOT(sem->mvinv[r2]);
+
+            nm_out[r2 * 3 + 0] = row[0];
+            nm_out[r2 * 3 + 1] = row[1];
+            nm_out[r2 * 3 + 2] = row[2];
+         }
+         /* GL_RESCALE_NORMAL scales after the transform; fold it in. */
+         if (!gl_normalize && WC_HAVE(sem->normal_scale)) {
+            float sc = WC_SLOT(sem->normal_scale)[0];
+
+            for (r2 = 0; r2 < 9; r2++)
+               nm_out[r2] *= sc;
+         }
+         *normal_mode = gl_normalize ? WC_LIT_N_XFORM_UNIT :
+                                       WC_LIT_N_XFORM;
+         light_to_object = false;
+         eye_cpu_normal = true;
       }
    }
    if (sem->positional && !complex_ok) {
@@ -8369,24 +8483,40 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             any = true;
       lv_shape = any;
    }
-   lv_ok = lv_shape && complex_ok &&
+   /* A19: never under the anisotropic form -- the engine's viewer sits at
+    * the origin of the space its own modelview register describes, which
+    * there is the OBJECT space the eye-space normals no longer live in. */
+   lv_ok = lv_shape && complex_ok && !eye_cpu_normal &&
            (!light_to_object ||
             (fabsf(mv_col[3][0]) <= 1e-4f &&
              fabsf(mv_col[3][1]) <= 1e-4f &&
              fabsf(mv_col[3][2]) <= 1e-4f));
    if (lv_shape && !lv_ok) {
-      *why = "GL_LIGHT_MODEL_LOCAL_VIEWER under a translated modelview (the "
+      *why = eye_cpu_normal ?
+             "GL_LIGHT_MODEL_LOCAL_VIEWER under a non-isotropic modelview" :
+             "GL_LIGHT_MODEL_LOCAL_VIEWER under a translated modelview (the "
              "engine's viewer sits at the object-space origin)";
       return false;
    }
-   if (sem->normalize && !sem->positional && !sem->attenuated &&
+   /*
+    * A19: GL_NORMALIZE.  This used to refuse -- the engine's normalize is a
+    * table rsqrt, ~14% off a non-unit normal (A15 section 9.4 E5).  The
+    * packer can produce the unit normal itself, exactly, so the draw stays
+    * native and the engine's own normalize is left OFF.  The condition is
+    * unchanged: it is what makes the frsq marker mean GL_NORMALIZE rather
+    * than the |VP| normalize a positional/attenuated/local-viewer shader
+    * emits (the frsq detector cannot tell those apart).
+    *
+    * Under the eye-space form above the normalize is already folded into
+    * the transform, so only the object-space path arms it here.
+    */
+   if (gl_normalize && !sem->positional && !sem->attenuated &&
        !sem->spot &&
        /* the local-viewer shape's frsq is its eye normalize */
-       !lv_ok) {
-      *why = "GL_NORMALIZE (the engine's normalize is a table rsqrt, ~14% "
-             "off a non-unit normal; the CPU path is exact)";
-      return false;
-   }
+       !lv_ok)
+      cpu_unit = true;
+   if (cpu_unit && *normal_mode == WC_LIT_N_RAW)
+      *normal_mode = WC_LIT_N_UNIT;
    /*
     * Per light: ffvertex_prog.c's get_lightprod() loads STATE_LIGHT (the raw
     * colour) for a component GL_COLOR_MATERIAL tracks from the vertex colour,
@@ -10101,6 +10231,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc3c_lighting_state light;
    bool lit = false, lit_attr = false;
    float cur_normal[3] = { 0.0f, 0.0f, 1.0f }, normal_scale = 1.0f;
+   /* A19: RAW unless a lit draw's reader asked for the CPU normal (a texgen
+    * draw always sends the raw normal -- its transform is the engine's own
+    * normal-matrix register). */
+   unsigned lit_normal_mode = WC_LIT_N_RAW;
    /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
    uint32_t texgen_codes = 0;
    struct wildcat_vbuf_map map;
@@ -10547,7 +10681,8 @@ probed:
           !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u,
                                       wvr->cs.lighting_complex_supported &&
                                       wildcat_lighting_complex_enabled(),
-                                      &light, &why)) {
+                                      &light, wvr->lit_nm,
+                                      &wvr->lit_normal_mode, &why)) {
          wildcat_hwtl_fallback(wvr, why);
          return false;
       }
@@ -10561,13 +10696,26 @@ probed:
        */
       if (wvr->fog_ok || clip_hw || wvr->cs.msaa_active || units == 2 ||
           (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D) ||
-          rast->flatshade ||
           rast->fill_front != PIPE_POLYGON_MODE_FILL ||
           rast->fill_back != PIPE_POLYGON_MODE_FILL) {
          wildcat_hwtl_fallback(wvr, "lighting beside fog, clipping, "
-                               "multisampling, two units, a 3D/cube target, "
-                               "two-sided lighting, flat shading or an "
-                               "unfilled polygon mode");
+                               "multisampling, two units, a 3D/cube target "
+                               "or an unfilled polygon mode");
+         return false;
+      }
+      /*
+       * A19: GL_FLAT is allowed once the primitive's lit colour cannot vary
+       * across it -- the per-primitive uniformity check below does the
+       * NORMAL as well as the colour.  That argument needs the light vector
+       * to be the same at every vertex too, so the position-dependent forms
+       * (positional, attenuated, spot, local viewer) still refuse.
+       */
+      if (rast->flatshade &&
+          (sem->positional || sem->attenuated || sem->spot ||
+           light.local_viewer)) {
+         wildcat_hwtl_fallback(wvr, "flat shading with position-dependent "
+                               "lighting (the lit colour varies inside the "
+                               "primitive)");
          return false;
       }
       if (sem->cur_normal >= 0 &&
@@ -10585,6 +10733,10 @@ probed:
           (unsigned)sem->normal_scale * 16u + 4u <= cb->size)
          normal_scale = ((const float *)cb->ptr)[sem->normal_scale * 4];
       lit_attr = sem->in_normal >= 0;
+      lit_normal_mode = wvr->lit_normal_mode;
+      /* The transform already carries GL_RESCALE_NORMAL's factor. */
+      if (lit_normal_mode != WC_LIT_N_RAW)
+         normal_scale = 1.0f;
    }
    /*
     * ABI 1.50: the texgen path.  The probe verified the recognized shape
@@ -10595,6 +10747,8 @@ probed:
     * hostile state (or an unrecognized non-affine one) falls through to the
     * ordinary "not affine" refusal below.
     */
+   /* Unlit only: lighting beside texgen draws black on this firmware,
+    * measured four ways with a verified stream (A19 section 4). */
    if (!lit && sem && sem->texgen_codes &&
        wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
        wildcat_texgen_enabled() &&
@@ -10794,51 +10948,95 @@ probed:
     * only way it can differ from a value comparison is by declaring two equal
     * colours unequal, which costs a fallback and never correctness.
     */
-   if (rast->flatshade && col_slot >= 0 && col.linear) {
+   if (rast->flatshade && ((lit && (lit_attr || sem->in_color >= 0)) ||
+                          (!lit && col_slot >= 0 && col.linear))) {
+      /*
+       * A19: the same argument for a LIT draw.  The engine lights per vertex
+       * and the rasterizer interpolates; GL_FLAT wants the provoking
+       * vertex's colour across the primitive.  Those agree exactly when
+       * every vertex of the primitive lights to the same value, which holds
+       * when the NORMAL (and the colour, where GL_COLOR_MATERIAL tracks it)
+       * is uniform inside the primitive -- per-FACE normals, which is what
+       * faceted geometry has.  Position-dependent lighting is excluded
+       * below, so the light vector is the same at every vertex too.
+       *
+       * This is the lit twin of the 2026-08-18 flat-shading win: refusing
+       * every flat lit draw put ~12500 of planet's draws a run on the
+       * software interpreter.
+       */
       const unsigned esize = wc_hwtl_format_size(col_attr.format);
       /* The aligned flag guarantees every element sits on a 4-byte boundary,
        * so the equality test can run on whole words instead of a memcmp PLT
        * call per corner -- which perf put at 3% of matrix_square_rotating
        * (memcmp under wildcat_draw_vbo, 2026-08-31). */
       const bool words = col_attr.aligned && !(esize & 3u);
-      bool uniform = esize != 0;
-      unsigned t;
+      /* Which arrays decide the primitive's colour: for a lit draw the
+       * normal (always, when it is an array) and the colour only where it
+       * is the tracked material; otherwise the colour alone. */
+      const struct wc_hwtl_attr *check[2];
+      unsigned ncheck = 0;
+      bool uniform = true;
+      unsigned t, a;
 
-      for (t = 0; uniform && t < ntris; t++) {
-         unsigned seq[3], k;
-         const uint8_t *first;
+      if (lit) {
+         if (lit_attr)
+            check[ncheck++] = &nrm_attr;
+         if (sem->in_color >= 0 && wc_hwtl_format_size(col_attr.format))
+            check[ncheck++] = &col_attr;
+      } else if (esize) {
+         check[ncheck++] = &col_attr;
+      } else {
+         uniform = false;
+      }
+      for (a = 0; uniform && a < ncheck; a++) {
+         const struct wc_hwtl_attr *at = check[a];
+         const unsigned asize = wc_hwtl_format_size(at->format);
+         const bool aw = at->aligned && !(asize & 3u) &&
+                         (at != &col_attr || words);
 
-         wc_hwtl_triangle(info->mode, t, seq);
-         first = col_attr.base + (size_t)MIN2(
-            wc_hwtl_resolve(info, idx, draw_one->start,
-                            draw_one->index_bias, seq[0]),
-            max_index) * col_attr.stride;
-         for (k = 1; k < 3; k++) {
-            const uint8_t *other = col_attr.base + (size_t)MIN2(
+         if (!asize) {
+            uniform = false;
+            break;
+         }
+         for (t = 0; uniform && t < ntris; t++) {
+            unsigned seq[3], k;
+            const uint8_t *first;
+
+            wc_hwtl_triangle(info->mode, t, seq);
+            first = at->base + (size_t)MIN2(
                wc_hwtl_resolve(info, idx, draw_one->start,
-                               draw_one->index_bias, seq[k]),
-               max_index) * col_attr.stride;
+                               draw_one->index_bias, seq[0]),
+               max_index) * at->stride;
+            for (k = 1; k < 3; k++) {
+               const uint8_t *other = at->base + (size_t)MIN2(
+                  wc_hwtl_resolve(info, idx, draw_one->start,
+                                  draw_one->index_bias, seq[k]),
+                  max_index) * at->stride;
 
-            if (words) {
-               const uint32_t *fw = (const uint32_t *)first;
-               const uint32_t *ow = (const uint32_t *)other;
-               unsigned w;
+               if (aw) {
+                  const uint32_t *fw = (const uint32_t *)first;
+                  const uint32_t *ow = (const uint32_t *)other;
+                  unsigned w;
 
-               for (w = 0; w < (esize >> 2); w++)
-                  if (fw[w] != ow[w]) {
-                     uniform = false;
+                  for (w = 0; w < (asize >> 2); w++)
+                     if (fw[w] != ow[w]) {
+                        uniform = false;
+                        break;
+                     }
+                  if (!uniform)
                      break;
-                  }
-               if (!uniform)
+               } else if (memcmp(first, other, asize) != 0) {
+                  uniform = false;
                   break;
-            } else if (memcmp(first, other, esize) != 0) {
-               uniform = false;
-               break;
+               }
             }
          }
       }
       if (!uniform) {
-         wildcat_hwtl_fallback(wvr, "flat shading with a colour that varies "
+         wildcat_hwtl_fallback(wvr, lit ?
+                               "flat shading with a lit normal or tracked "
+                               "colour that varies inside a primitive" :
+                               "flat shading with a colour that varies "
                                "inside a primitive");
          return false;
       }
@@ -11358,9 +11556,42 @@ probed:
                      goto unsupported_format;
                   nv = in;
                }
-               wildcat_pack_float(&on[0], nv[0] * normal_scale);
-               wildcat_pack_float(&on[1], nv[1] * normal_scale);
-               wildcat_pack_float(&on[2], nv[2] * normal_scale);
+               if (lit_normal_mode == WC_LIT_N_RAW) {
+                  wildcat_pack_float(&on[0], nv[0] * normal_scale);
+                  wildcat_pack_float(&on[1], nv[1] * normal_scale);
+                  wildcat_pack_float(&on[2], nv[2] * normal_scale);
+               } else {
+                  /*
+                   * A19: the shader's own lighting normal, computed here so
+                   * the engine dots a normal that is already right --
+                   * GL_NORMALIZE's unit normal, or an anisotropic
+                   * modelview's eye-space inverse-transpose.  Both are
+                   * exact in float; the engine's rsqrt is not.
+                   */
+                  float nx = nv[0], ny = nv[1], nz = nv[2];
+
+                  if (lit_normal_mode >= WC_LIT_N_XFORM) {
+                     const float *m = wvr->lit_nm;
+                     float ex = m[0] * nx + m[1] * ny + m[2] * nz;
+                     float ey = m[3] * nx + m[4] * ny + m[5] * nz;
+                     float ez = m[6] * nx + m[7] * ny + m[8] * nz;
+
+                     nx = ex; ny = ey; nz = ez;
+                  }
+                  if (lit_normal_mode == WC_LIT_N_UNIT ||
+                      lit_normal_mode == WC_LIT_N_XFORM_UNIT) {
+                     float d = nx * nx + ny * ny + nz * nz;
+
+                     if (d > 0.0f) {
+                        float r = 1.0f / sqrtf(d);
+
+                        nx *= r; ny *= r; nz *= r;
+                     }
+                  }
+                  wildcat_pack_float(&on[0], nx);
+                  wildcat_pack_float(&on[1], ny);
+                  wildcat_pack_float(&on[2], nz);
+               }
             }
 
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
