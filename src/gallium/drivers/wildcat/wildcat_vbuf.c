@@ -389,6 +389,8 @@ struct wc_fs_memo {
       struct {
          unsigned coord_input[2];
          bool base_rgb;
+         int rgb_slot;	/* >= 0: the REPLACE form's folded rgb */
+         int alpha_slot;	/* >= 0: the REPLACE form's folded alpha */
       } two_unit;
       struct wildcat_fog_program fog;
    } u;
@@ -753,6 +755,11 @@ struct wildcat_vbuf_render {
     * Set by wildcat_vbuf_sync_texture, which runs first.
     */
    int texenv_primary_slot;
+   /* The two-unit REPLACE form's folded alpha: >= 0 names the FS constant
+    * slot whose .w is the draw's whole colour, as (1,1,1,A).  The program
+    * reads no vertex/current colour, so the pack loop must NOT either. */
+   int two_unit_rgb_slot;
+   int two_unit_alpha_slot;
 
    enum mesa_prim prim;
    unsigned vertex_size;   /**< bytes, as the draw module emits them */
@@ -1428,6 +1435,28 @@ wildcat_vbuf_flat_color(struct wildcat_vbuf_render *wvr, bool have_color)
       return;
 
    ci = &wvr->softpipe->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   /*
+    * The two-unit REPLACE form: the whole colour is (1,1,1,A) with A the
+    * named FS constant's .w -- the program has no colour varying at all, so
+    * have_color can never be set on this path.
+    */
+   if (wvr->two_unit_alpha_slot >= 0) {
+      if (ci->ptr && ci->size >= (unsigned)(wvr->two_unit_alpha_slot + 1) *
+                                 4 * sizeof(float))
+         wvr->flat_color[3] =
+            ((const float *)ci->ptr)[wvr->two_unit_alpha_slot * 4 + 3];
+      if (wvr->two_unit_rgb_slot >= 0 && ci->ptr &&
+          ci->size >= (unsigned)(wvr->two_unit_rgb_slot + 1) *
+                      4 * sizeof(float)) {
+         const float *c =
+            (const float *)ci->ptr + wvr->two_unit_rgb_slot * 4;
+
+         wvr->flat_color[0] = c[0];
+         wvr->flat_color[1] = c[1];
+         wvr->flat_color[2] = c[2];
+      }
+      return;
+   }
    /*
     * A fogged program has THREE vec4 constants, not one, so the lone-vec4 rule
     * below does not fire and the colour would silently come out white.  The
@@ -4968,6 +4997,179 @@ wildcat_vbuf_two_unit_modulate_shader(
    return true;
 }
 
+/*
+ * The SECOND recognized two-sampler shape: Quake II's single-pass world --
+ * GL_REPLACE base times GL_MODULATE lightmap, no colour varying, the alpha
+ * folded into an FS constant (st/mesa folds the current colour the way it
+ * folds glColor for one unit).  Captured with WILDCAT_DUMP_FS, 2026-09-01:
+ *
+ *   0: MOV TEMP[0], IN[0].xyxw
+ *   1: TXP TEMP[0], TEMP[0], SAMP[0], 2D
+ *   2: MOV TEMP[1], IN[1].xyxw
+ *   3: TXP TEMP[1], TEMP[1], SAMP[1], 2D
+ *   4: MOV TEMP[0].xyz, TEMP[0].xyzx
+ *   5: MOV TEMP[0].w, CONST[0][0].xxxw
+ *   6: MUL OUT[0], TEMP[1], TEMP[0]
+ *   7: END
+ *
+ * Hardware mapping: the RGBA two-unit MODULATE with a CONSTANT colour
+ * (1,1,1,A), A = the named constant's .w -- instruction 5 DISCARDS unit 0's
+ * sampled alpha, while the engine's product would carry it, so this is
+ * byte-exact only when unit 0's bound view has no alpha channel.  The call
+ * sites enforce that against the view (Quake II's solid world textures
+ * upload as GL_RGB); anything else keeps the C5 divert.
+ */
+static bool
+wildcat_vbuf_two_unit_replace_shader(
+   const struct sp_fragment_shader_variant *fs, unsigned coord_input[2],
+   int *rgb_slot, int *alpha_slot)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0;
+   int temp[2] = { -1, -1 };
+   bool match = true;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   /* Instruction 4 is the rgb fold: a no-op MOV when the folded colour's
+    * rgb is white, a MUL by CONST[0][slot].xyz otherwise -- so MOV/MUL
+    * counts are 4/1 or 3/2. */
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 2 || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != 0x3u ||
+       info->const_buffers_declared != 0x1u ||
+       info->immediate_count != 0 || info->uses_kill ||
+       info->num_instructions != 8 ||
+       info->opcode_count[TGSI_OPCODE_MOV] +
+             info->opcode_count[TGSI_OPCODE_MUL] != 5 ||
+       info->opcode_count[TGSI_OPCODE_MOV] < 3 ||
+       info->opcode_count[TGSI_OPCODE_TEX] +
+             info->opcode_count[TGSI_OPCODE_TXP] != 2 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+   *rgb_slot = -1;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+      unsigned unit;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      switch (instruction++) {
+      case 0:
+      case 2:
+         /* The coordinate copy, exactly as the modulate form's. */
+         unit = instruction == 1u ? 0u : 1u;
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
+         if (!match)
+            break;
+         temp[unit] = inst->Dst[0].Register.Index;
+         coord_input[unit] = inst->Src[0].Register.Index;
+         match = unit == 0u || (temp[1] != temp[0] &&
+                                coord_input[1] != coord_input[0]);
+         break;
+      case 1:
+      case 3:
+         /* The fetch, sampler index == hardware unit. */
+         unit = instruction == 2u ? 0u : 1u;
+         match = (op->Opcode == TGSI_OPCODE_TEX ||
+                  op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[unit] &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[unit] &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == unit;
+         break;
+      case 4:
+         /* The rgb fold.  White colour: the lowering's no-op self-copy
+          * (MOV TEMP[0].xyz <- TEMP[0]).  Otherwise: the fold proper,
+          * MUL TEMP[0].xyz <- TEMP[0] * CONST[0][slot].xyz. */
+         match = op->NumDstRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[0] &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZ &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[0] &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[0].Register.SwizzleZ == TGSI_SWIZZLE_Z;
+         if (!match)
+            break;
+         if (op->Opcode == TGSI_OPCODE_MOV) {
+            match = op->NumSrcRegs == 1;
+         } else {
+            match = op->Opcode == TGSI_OPCODE_MUL &&
+                    op->NumSrcRegs == 2 &&
+                    inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+                    (!inst->Src[1].Register.Dimension ||
+                     inst->Src[1].Dimension.Index == 0) &&
+                    inst->Src[1].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                    inst->Src[1].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                    inst->Src[1].Register.SwizzleZ == TGSI_SWIZZLE_Z;
+            if (match)
+               *rgb_slot = inst->Src[1].Register.Index;
+         }
+         break;
+      case 5:
+         /* The folded alpha: TEMP[0].w <- CONST[0][slot].w. */
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[0] &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
+                 inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+                 (!inst->Src[0].Register.Dimension ||
+                  inst->Src[0].Dimension.Index == 0) &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
+         if (match)
+            *alpha_slot = inst->Src[0].Register.Index;
+         break;
+      case 6:
+         /* The whole product, straight to the output. */
+         match = op->Opcode == TGSI_OPCODE_MUL &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.Index == temp[1] &&
+                 inst->Src[1].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[1].Register.Index == temp[0];
+         break;
+      case 7:
+         match = op->Opcode == TGSI_OPCODE_END &&
+                 op->NumDstRegs == 0 && op->NumSrcRegs == 0;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   return match && instruction == info->num_instructions;
+}
+
 static bool
 wildcat_vbuf_bitmap_mask_shader(
    const struct sp_fragment_shader_variant *fs, unsigned texture_unit)
@@ -5221,7 +5423,8 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
                                     const struct sp_fragment_shader_variant *fs,
-                                    unsigned coord_input[2], bool *base_rgb)
+                                    unsigned coord_input[2], bool *base_rgb,
+                                    int *rgb_slot, int *alpha_slot)
 {
    bool hit;
    struct wc_fs_memo *m = wildcat_vbuf_fs_memo(wvr, fs, WC_FS_MEMO_TWO_UNIT,
@@ -5229,15 +5432,48 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
 
    if (!m)
       return false;
-   if (!hit)
+   if (!hit) {
+      m->u.two_unit.rgb_slot = -1;
+      m->u.two_unit.alpha_slot = -1;
       m->ok = wildcat_vbuf_two_unit_modulate_shader(fs, m->u.two_unit.coord_input,
                                                     &m->u.two_unit.base_rgb);
+      if (!m->ok &&
+          wildcat_vbuf_two_unit_replace_shader(fs, m->u.two_unit.coord_input,
+                                               &m->u.two_unit.rgb_slot,
+                                               &m->u.two_unit.alpha_slot)) {
+         /* The replace form is the RGBA product arm with colour (1,1,1,A). */
+         m->u.two_unit.base_rgb = false;
+         m->ok = true;
+      }
+   }
    if (m->ok) {
       coord_input[0] = m->u.two_unit.coord_input[0];
       coord_input[1] = m->u.two_unit.coord_input[1];
       *base_rgb = m->u.two_unit.base_rgb;
+      *rgb_slot = m->u.two_unit.rgb_slot;
+      *alpha_slot = m->u.two_unit.alpha_slot;
    }
    return m->ok;
+}
+
+/*
+ * The replace form's per-draw state condition: the engine's product carries
+ * unit 0's sampled alpha, the program discards it, so they agree only when
+ * the bound view has no alpha channel.  Checked wherever the recognition is
+ * consumed, so the divert decision and the sync stay in step.
+ */
+static bool
+wildcat_vbuf_two_unit_alpha_ok(const struct softpipe_context *sp,
+                               int alpha_slot)
+{
+   const struct pipe_sampler_view *v;
+
+   if (alpha_slot < 0)
+      return true;		/* the modulate form has no such condition */
+   if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] < 1)
+      return false;
+   v = sp->sampler_views[MESA_SHADER_FRAGMENT][0];
+   return v && !util_format_has_alpha(v->format);
 }
 
 static bool
@@ -5789,6 +6025,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
 {
    unsigned coord_input[2] = { 0, 0 };
    bool base_format_rgb = false;
+   int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
    unsigned mask;
 
    if (!sp->fs_variant)
@@ -5839,8 +6076,30 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
        wvr->cs.two_unit_supported &&
        wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant, coord_input,
-                                           &base_format_rgb))
-      return false;		/* the recognized two-unit GL_MODULATE */
+                                           &base_format_rgb,
+                                           &two_unit_rgb_slot,
+                                           &two_unit_alpha_slot) &&
+       wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot))
+      return false;		/* a recognized two-unit form */
+   /*
+    * The C5 divert fires HERE, before sync_texture's WILDCAT_DUMP_FS branch
+    * can ever see the program -- which hid Quake II's rejected two-unit
+    * shape behind 913 counted diverts and zero dumps (2026-09-01).  Dump the
+    * rejected program at the point of rejection instead.
+    */
+   if (sp->fs_variant && sp->fs_variant->tokens &&
+       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+      static unsigned dumped_masks;
+
+      if (mask < 32 && !(dumped_masks & (1u << mask))) {
+         dumped_masks |= 1u << mask;
+         mesa_logw("wildcat: DIVERTED fragment program, samplers_declared="
+                   "%#x, %u inputs, %u instructions:\n", mask,
+                   sp->fs_variant->info.num_inputs,
+                   sp->fs_variant->info.num_instructions);
+         tgsi_dump(sp->fs_variant->tokens, 0);
+      }
+   }
    return true;
 }
 
@@ -5853,12 +6112,15 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    unsigned mask, coord_input[2] = { 0, 0 };
    uint32_t env_mode, base_format = WC3C_TEX_BASE_RGBA, env_color = 0;
    bool two_units, texenv_ok = false, base_format_rgb = false;
+   int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
 
    wvr->bitmap_mask = false;
    wvr->texture_units = 0;
    wvr->texture_unit[0] = 0;
    wvr->texture_unit[1] = 1;
    wvr->texenv_primary_slot = -1;
+   wvr->two_unit_rgb_slot = -1;
+   wvr->two_unit_alpha_slot = -1;
 
    mask = sp->fs_variant ? sp->fs_variant->info.samplers_declared : 0;
    two_units = mask == 3 &&
@@ -5866,7 +6128,10 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                wvr->cs.two_unit_supported &&
                wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant,
                                                    coord_input,
-                                                   &base_format_rgb);
+                                                   &base_format_rgb,
+                                                   &two_unit_rgb_slot,
+                                                   &two_unit_alpha_slot) &&
+               wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot);
    if (!sp->fs_variant || (mask != 1 && mask != 2 && !two_units)) {
       /*
        * WILDCAT_DUMP_FS dumps any fragment program this driver cannot express,
@@ -5934,6 +6199,10 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          return;
       }
       wvr->texture_units = 2;
+      /* The replace form's colour is the CONSTANT (C.rgb or white, C.w);
+       * the pack loop and the vbuf flat colour both read these slots. */
+      wvr->two_unit_rgb_slot = two_unit_rgb_slot;
+      wvr->two_unit_alpha_slot = two_unit_alpha_slot;
       return;
    }
 
@@ -8969,7 +9238,8 @@ probed:
     * a fragment constant, and only a lone vec4 can be claimed as one.  This is
     * NOT cached -- the fragment constant changes independently of the vertex
     * shader's constants. */
-   wildcat_vbuf_flat_color(wvr, col_slot >= 0);
+   wildcat_vbuf_flat_color(wvr, col_slot >= 0 &&
+                                wvr->two_unit_alpha_slot < 0);
    for (i = 0; i < 2; i++) {
       if (!textured || i >= units)
          tex_slot[i] = -1;
