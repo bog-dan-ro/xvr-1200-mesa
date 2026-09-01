@@ -584,9 +584,12 @@ wildcat_cs_lit_complex(const struct wildcat_cs *cs)
       return false;
    if (cs->lighting.count > 1)
       return true;
+   if (cs->lighting.local_viewer)
+      return true;
    for (l = 0; l < cs->lighting.count; l++)
       if (cs->lighting.lights[l].positional ||
-          cs->lighting.lights[l].attenuated)
+          cs->lighting.lights[l].attenuated ||
+          cs->lighting.lights[l].spot)
          return true;
    return false;
 }
