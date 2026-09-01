@@ -151,6 +151,7 @@ struct wildcat_cs {
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
+   bool copy_zoom_supported;	/* ABI 1.49: s12.19 zoom on the engine copy */
    /* ABI 1.47: SUBMIT_SWAP queues the flip; its sequence publishes at the
     * present, so the client must not wait it for pacing. */
    bool async_swap_supported;
@@ -504,10 +505,13 @@ int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
  * readback ioctl's convention; the kernel orders the copy behind every queued
  * draw and picks an overlap-safe walk.  Returns 0 on success.
  */
+/* The engine copy's signed 12.19 unit zoom (ABI 1.49). */
+#define WC_COPY_ZOOM_ONE 0x00080000u
 int wildcat_cs_copy_rect(struct wildcat_cs *cs,
                          uint32_t src_x, uint32_t src_y,
                          uint32_t dst_x, uint32_t dst_y,
-                         uint32_t width, uint32_t height);
+                         uint32_t width, uint32_t height,
+                         uint32_t zoom_x, uint32_t zoom_y);
 
 /* True when the next draw will use an ST/STR vertex layout. */
 bool wildcat_cs_textured(const struct wildcat_cs *cs);

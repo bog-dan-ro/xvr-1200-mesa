@@ -234,6 +234,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
+   cs->copy_zoom_supported =
+      (features & DRM_WILDCAT_FEATURE_COPY_ZOOM) != 0;
    cs->copy_supported = (features & DRM_WILDCAT_FEATURE_COPYPIXELS) != 0;
    cs->async_swap_supported =
       (features & DRM_WILDCAT_FEATURE_ASYNC_SWAP) != 0;
@@ -661,11 +663,15 @@ int
 wildcat_cs_copy_rect(struct wildcat_cs *cs,
                      uint32_t src_x, uint32_t src_y,
                      uint32_t dst_x, uint32_t dst_y,
-                     uint32_t width, uint32_t height)
+                     uint32_t width, uint32_t height,
+                     uint32_t zoom_x, uint32_t zoom_y)
 {
    struct drm_wildcat_copy req;
 
    if (!cs->copy_supported || !width || !height)
+      return -1;
+   if ((zoom_x != WC_COPY_ZOOM_ONE || zoom_y != WC_COPY_ZOOM_ONE) &&
+       !cs->copy_zoom_supported)
       return -1;
    if (wildcat_cs_flush(cs))
       return -1;
@@ -677,6 +683,8 @@ wildcat_cs_copy_rect(struct wildcat_cs *cs,
    req.dst_y = dst_y;
    req.width = width;
    req.height = height;
+   req.zoom_x = zoom_x;
+   req.zoom_y = zoom_y;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_COPY, &req) ? -1 : 0;
 }
 

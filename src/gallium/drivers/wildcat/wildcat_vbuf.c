@@ -12281,17 +12281,20 @@ wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
  * still an on-screen operation and retains the native path.
  */
 /*
- * The ABI 1.45 native copy: same resource, same size, no flip, colour only.
+ * The ABI 1.45 native copy: same resource, no flip, colour only.  ABI 1.49
+ * adds POSITIVE zoom: a scaled destination box whose ratio is exact in
+ * signed 12.19 becomes the engine's CG_ZOOMX/CG_ZOOMY copy (glPixelZoom).
  * Coordinates go to the kernel as top-origin device rows using the same
  * orientation rule as the readback fill (last_flip_y); the kernel validates
- * against the live target and refuses anything it cannot express, in which
- * case the caller falls back.
+ * against the live target and refuses anything it cannot express (overlap
+ * under zoom included), in which case the caller falls back.
  */
 static bool
 wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
                          const struct pipe_blit_info *info)
 {
    const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
+   uint32_t zx, zy;
    int fbh, src_top, dst_top;
 
    if (!wvr->cs.copy_supported)
@@ -12310,16 +12313,34 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
        info->src.format != info->src.resource->format)
       return false;
    if (s->width <= 0 || s->height <= 0 ||
-       s->width != d->width || s->height != d->height ||
+       d->width <= 0 || d->height <= 0 ||
        s->depth != 1 || d->depth != 1 || s->z || d->z)
       return false;
+   zx = zy = WC_COPY_ZOOM_ONE;
+   if (s->width != d->width || s->height != d->height) {
+      uint64_t rx = ((uint64_t)d->width << 19) / (uint32_t)s->width;
+      uint64_t ry = ((uint64_t)d->height << 19) / (uint32_t)s->height;
+
+      /* Only ratios exact in s12.19 reproduce GL's coverage on the
+       * engine; anything else stays on the CPU blit. */
+      if (!wvr->cs.copy_zoom_supported ||
+          rx == 0 || ry == 0 || rx > (0xfffull << 19) ||
+          ry > (0xfffull << 19) ||
+          (rx * (uint32_t)s->width) >> 19 != (uint32_t)d->width ||
+          (rx * (uint32_t)s->width) & 0x7ffffu ||
+          (ry * (uint32_t)s->height) >> 19 != (uint32_t)d->height ||
+          (ry * (uint32_t)s->height) & 0x7ffffu)
+         return false;
+      zx = (uint32_t)rx;
+      zy = (uint32_t)ry;
+   }
    fbh = (int)wvr->softpipe->framebuffer.height;
    src_top = wvr->last_flip_y ? s->y : fbh - s->y - s->height;
    dst_top = wvr->last_flip_y ? d->y : fbh - d->y - d->height;
    if (src_top < 0 || dst_top < 0 || s->x < 0 || d->x < 0)
       return false;
    if (wildcat_cs_copy_rect(&wvr->cs, s->x, src_top, d->x, dst_top,
-                            s->width, s->height))
+                            s->width, s->height, zx, zy))
       return false;
    wildcat_drops.hw_copies++;
    /* The destination changed under any resident sampled view of this
