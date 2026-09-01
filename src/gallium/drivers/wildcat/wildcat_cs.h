@@ -148,6 +148,24 @@ struct wildcat_cs {
    bool lighting_supported;
    bool lighting_complex_supported;	/* ABI 1.48: routine 0x20's lit forms */
    bool normals;
+   /*
+    * ABI 1.50: sphere/normal/reflection texgen on the geometry engine.
+    * `codes` is the packed register-110..113 word set (see
+    * wc3c_texture_state.texgen_codes); the emitter mirrors it into the
+    * texture state at begin.  `normal_matrix` is the modelview
+    * inverse-transpose in plain ROW-MAJOR order, GL_RESCALE_NORMAL already
+    * folded in (the emitter applies the vendors' scrambled word order);
+    * `modelview` is the real modelview in stream order, the engine's source
+    * for the per-vertex eye vector.  A texgen draw carries the normal in the
+    * ABI 1.48 STR3+colour+N3+XYZ layout, unlit.
+    */
+   bool texgen_supported;
+   struct {
+      bool enabled;
+      uint32_t codes;
+      float normal_matrix[9];
+      float modelview[16];
+   } texgen;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
@@ -487,6 +505,16 @@ void wildcat_cs_set_polygon_mode(struct wildcat_cs *cs, uint32_t front,
  */
 void wildcat_cs_set_lighting(struct wildcat_cs *cs,
                              const struct wc3c_lighting_state *light);
+/*
+ * ABI 1.50: texgen for the next begin.  `codes` is the packed
+ * register-110..113 word set (0 disables); `normal_matrix` is the modelview
+ * inverse-transpose 3x3, ROW-MAJOR, any rescale folded in; `modelview` is the
+ * real modelview in wildcat_cs_set_transform's stream order.  Refused by
+ * wildcat_cs_begin beside lighting, fog, two units, a 3D target,
+ * multisampling, user clipping, a non-FILL polygon mode or points/lines.
+ */
+void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
+                           const float *normal_matrix, const float *modelview);
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,
