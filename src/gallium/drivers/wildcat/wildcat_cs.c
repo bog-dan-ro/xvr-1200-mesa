@@ -586,6 +586,8 @@ wildcat_cs_lit_complex(const struct wildcat_cs *cs)
       return true;
    if (cs->lighting.local_viewer)
       return true;
+   if (cs->lighting.two_sided)
+      return true;	/* ABI 1.48: the two-sided class is 0x22 */
    for (l = 0; l < cs->lighting.count; l++)
       if (cs->lighting.lights[l].positional ||
           cs->lighting.lights[l].attenuated ||
@@ -994,13 +996,20 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       execute_function = WC3C_EXEC_FUNCTION_CLIP;
    }
    /* ABI 1.44: a lit draw's table image is its own routine; batches are cut
-    * on the transition below exactly as for the clip and MSAA routines. */
-   if (cs->lighting.enabled && cs->lighting_supported)
-      execute_function = wc3c_lit_exec_function(&cs->cull, cs->texture.enabled);
+    * on the transition below exactly as for the clip and MSAA routines.
+    * ABI 1.48: a two-sided draw needs the facing test only the cull-class
+    * routines carry, culling on or off. */
+   if (cs->lighting.enabled && cs->lighting_supported) {
+      struct wc3c_cull_state ec = cs->cull;
+
+      ec.enabled |= cs->lighting.two_sided;
+      execute_function = wc3c_lit_exec_function(&ec, cs->texture.enabled);
+   }
    /* ABI 1.48: the complex lit form's own routine and table image. */
    if (cs->lighting.enabled && cs->lighting_supported &&
        wildcat_cs_complex_form(cs))
-      execute_function = cs->cull.enabled ? 0x22 : 0x20;
+      execute_function = (cs->cull.enabled || cs->lighting.two_sided) ?
+         0x22 : 0x20;
    /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
     * triangle lists, no multisampling, no user clipping, no point smoothing
@@ -1035,6 +1044,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          return -1;
       cs->normals = true;
    }
+   /* ABI 1.48: the facing computation for two-sided lighting rides the cull
+    * control (0x200) whether or not culling is on. */
+   cs->cull.two_sided_light = cs->normals && cs->lighting.two_sided;
    if (cs->cull.polygon_front != WC3C_POLYGON_FILL ||
        cs->cull.polygon_back != WC3C_POLYGON_FILL) {
       if (!cs->polygon_mode_supported ||
@@ -1476,13 +1488,18 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * and multisampling were refused at begin, so no other selector applies.
     */
    if (cs->lighting.enabled) {
+      struct wc3c_cull_state ec = cs->cull;
+
+      ec.enabled |= cs->lighting.two_sided;
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
                                         wildcat_cs_complex_form(cs) ?
-                                        (cs->cull.enabled ? 0x22u : 0x20u) :
+                                        ((cs->cull.enabled ||
+                                          cs->lighting.two_sided) ?
+                                         0x22u : 0x20u) :
                                         wc3c_lit_exec_function(
-                                           &cs->cull, cs->texture.enabled));
+                                           &ec, cs->texture.enabled));
       return cs->stream.failed ? -1 : 0;
    }
 
