@@ -146,6 +146,7 @@ struct wildcat_cs {
     */
    struct wc3c_lighting_state lighting;
    bool lighting_supported;
+   bool lighting_complex_supported;	/* ABI 1.48: routine 0x20's lit forms */
    bool normals;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */

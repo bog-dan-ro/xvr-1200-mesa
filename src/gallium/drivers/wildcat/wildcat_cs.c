@@ -250,6 +250,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
    cs->lighting_supported = cs->blend_supported &&
       (features & DRM_WILDCAT_FEATURE_LIGHTING);
+   cs->lighting_complex_supported = cs->lighting_supported &&
+      (features & DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX);
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -571,6 +573,38 @@ wildcat_cs_units(const struct wildcat_cs *cs)
    return cs->texture1.enabled ? 2u : 1u;
 }
 
+/* A15 s9 experiment: does this lit draw need the vendor's complex routine
+ * class (two or more lights, or a positional / attenuated one)? */
+static bool
+wildcat_cs_lit_complex(const struct wildcat_cs *cs)
+{
+   unsigned l;
+
+   if (!cs->lighting.enabled)
+      return false;
+   if (cs->lighting.count > 1)
+      return true;
+   for (l = 0; l < cs->lighting.count; l++)
+      if (cs->lighting.lights[l].positional ||
+          cs->lighting.lights[l].attenuated)
+         return true;
+   return false;
+}
+
+/*
+ * ABI 1.48: does this lit draw take the complex routine 0x20 -- the STR+normal
+ * layout whose three texcoord words are dummies (real (s,t) plus a dummy r
+ * for one 2D unit)?  Culling was refused at begin (0x22 was never run), so by
+ * emit time a complex-form draw is uncull-ed by construction.
+ */
+static bool
+wildcat_cs_complex_form(const struct wildcat_cs *cs)
+{
+   return cs->lighting_complex_supported && wildcat_cs_lit_complex(cs) &&
+          (!cs->texture.enabled ||
+           cs->texture.target == WC3C_TEX_TARGET_2D);
+}
+
 uint32_t
 wildcat_cs_texcoords(const struct wildcat_cs *cs)
 {
@@ -578,6 +612,10 @@ wildcat_cs_texcoords(const struct wildcat_cs *cs)
     * layout and the per-attribute ABI 1.25 stream both mean by four. */
    if (wildcat_cs_units(cs) == 2u)
       return 4u;
+   /* ABI 1.48: the complex lit layout carries three STR words -- all
+    * dummies untextured, real (s,t) plus a dummy r for one 2D unit. */
+   if (cs->normals && wildcat_cs_complex_form(cs))
+      return 3u;
    return cs->texture.enabled ?
       wc3c_tex_coord_components(cs->texture.target) : 0;
 }
@@ -956,6 +994,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * on the transition below exactly as for the clip and MSAA routines. */
    if (cs->lighting.enabled && cs->lighting_supported)
       execute_function = wc3c_lit_exec_function(&cs->cull, cs->texture.enabled);
+   /* ABI 1.48: the complex lit form's own routine and table image. */
+   if (cs->lighting.enabled && cs->lighting_supported &&
+       wildcat_cs_complex_form(cs))
+      execute_function = 0x20;
    /*
     * ABI 1.43: a non-FILL polygon mode is held to what glwcpoly measured --
     * triangle lists, no multisampling, no user clipping, no point smoothing
@@ -981,6 +1023,13 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->texture1.enabled ||
           (cs->texture.enabled &&
            cs->texture.target != WC3C_TEX_TARGET_2D))
+         return -1;
+      /* ABI 1.48: a complex form (two or more lights, positional or
+       * attenuated) needs routine 0x20; its culled twin 0x22 was never
+       * run, and an old kernel has no complex class at all.  Both go to
+       * the draw module (the layer above keeps them there already). */
+      if (wildcat_cs_lit_complex(cs) &&
+          (!cs->lighting_complex_supported || cs->cull.enabled))
          return -1;
       cs->normals = true;
    }
@@ -1419,6 +1468,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
+                                        wildcat_cs_complex_form(cs) ? 0x20u :
                                         wc3c_lit_exec_function(
                                            &cs->cull, cs->texture.enabled));
       return cs->stream.failed ? -1 : 0;

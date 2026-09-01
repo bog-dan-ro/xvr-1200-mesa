@@ -419,6 +419,8 @@ struct wc_vs_semantics {
    bool valid;
    bool lit;			/* any lighting state uniform */
    bool unsupported;		/* a lighting form this ABI does not take */
+   bool positional;		/* STATE_LIGHT_POSITION: a positional light */
+   bool attenuated;		/* STATE_LIGHT ATTENUATION: live attenuation */
    bool eye_space;		/* STATE_MODELVIEW_MATRIX_INVTRANS: lit in eye space */
    bool normalize;		/* a frsq: GL_NORMALIZE's normalize of the normal */
    int in_normal, in_color;	/* vertex input index, -1 = absent */
@@ -2280,6 +2282,22 @@ wildcat_packed_float(const uint32_t *src)
 #else
    return uif(*src);
 #endif
+}
+
+/* ABI 1.48's complex lit forms (multi-light, positional, attenuated) on the
+ * geometry engine; WILDCAT_LIGHTING_COMPLEX=0 keeps them on the draw module
+ * for a same-build A/B. */
+static bool
+wildcat_lighting_complex_enabled(void)
+{
+   static int v = -1;
+
+   if (v < 0) {
+      const char *e = getenv("WILDCAT_LIGHTING_COMPLEX");
+
+      v = !e || !*e || *e != '0';
+   }
+   return v;
 }
 
 /* Ask the command-stream layer rather than restating its rule: it owns the
@@ -6451,6 +6469,15 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * clear, which is what keeps the stream's fog/modelview pairing valid.
     */
    wildcat_cs_set_modelview(&wvr->cs, NULL);
+   /*
+    * And no lighting: the draw module has already LIT these vertices, so the
+    * engine must not light them again.  Without this, a lit draw that falls
+    * back right after native lit draws inherits their lighting state and the
+    * whole submission re-lights (or, for a complex form, is refused at
+    * begin) -- latent since ABI 1.44, first exercised when the ABI 1.48 arms
+    * joined glwclight's default run.
+    */
+   wildcat_cs_set_lighting(&wvr->cs, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
@@ -6714,10 +6741,9 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          else if (t[2] == STATE_SPECULAR)
             sem->light_spec[l] = loc;
          else if (t[2] == STATE_ATTENUATION) {
-            /* Still outside the ENGINE's ABI (hence unsupported), but the
-             * CPU executor reads it. */
+            /* ABI 1.48: the attenuated complex form. */
             sem->light_atten[l] = loc;
-            sem->unsupported = true;
+            sem->attenuated = true;
          } else
             sem->unsupported = true;	/* position, spot */
          break;
@@ -6770,9 +6796,12 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
          break;
       case STATE_LIGHT_POSITION:
          sem->lit = true;
-         sem->unsupported = true;	/* positional: not the engine's form */
+         /* ABI 1.48: the positional complex form. */
+         sem->positional = true;
          if (t[1] < WC_VS_SEM_LIGHTS)
             sem->light_position[t[1]] = loc;
+         else
+            sem->unsupported = true;
          break;
       case STATE_LIGHT_SPOT_DIR_NORMALIZED:
          sem->lit = true;
@@ -7444,13 +7473,17 @@ wildcat_lighting_enabled(void)
  */
 static bool
 wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
-                           const float *c, unsigned nvec4,
+                           const float *c, unsigned nvec4, bool complex_ok,
                            struct wc3c_lighting_state *out,
                            const char **why)
 {
    unsigned i, n = 0;
    bool amb_tracked = false, dif_tracked = false, spec_tracked = false;
    bool emis_tracked = false;
+   /* A15 s9 experiment: the isotropic object-space light transform. */
+   const float *mv_col[4] = { NULL, NULL, NULL, NULL };
+   float mv_s2 = 1.0f;
+   bool light_to_object = false;
 #define WC_SLOT(k) (&c[(unsigned)(k) * 4u])
 #define WC_HAVE(k) ((k) >= 0 && (unsigned)(k) < nvec4)
 
@@ -7461,13 +7494,83 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       return false;
    }
    if (sem->eye_space) {
-      *why = "eye-space lighting (a positional light, local viewer or "
-             "separate specular)";
+      /*
+       * A15 s9 experiment: the vendor's own rule (section 6) -- while the
+       * modelview is ISOTROPIC (rotation + uniform scale + translation),
+       * transform the lights INTO OBJECT space on the CPU and keep the
+       * engine's object-space math; nothing else reaches the hardware.
+       * mv_t[j] is COLUMN j of MV (ffvertex loads the TRANSPOSE rows and
+       * re-transposes in emit_transpose_matrix_transform_vec4), so
+       * obj_dir[i] = dot(mv_t[i].xyz, d), T = mv_t[3].xyz, and
+       * obj_pos[i] = dot(mv_t[i].xyz, eye - T) / s^2.
+       */
+      bool obj_ok = true;
+      unsigned r;
+
+      for (r = 0; r < 4 && obj_ok; r++)
+         if (sem->mv_t[r] < 0 || !WC_HAVE(sem->mv_t[r]))
+            obj_ok = false;
+      if (obj_ok) {
+         const float *c0 = WC_SLOT(sem->mv_t[0]);
+         const float *c1 = WC_SLOT(sem->mv_t[1]);
+         const float *c2 = WC_SLOT(sem->mv_t[2]);
+         const float *c3 = WC_SLOT(sem->mv_t[3]);
+         float s0 = c0[0]*c0[0] + c0[1]*c0[1] + c0[2]*c0[2];
+         float s1 = c1[0]*c1[0] + c1[1]*c1[1] + c1[2]*c1[2];
+         float s2 = c2[0]*c2[0] + c2[1]*c2[1] + c2[2]*c2[2];
+
+         if (s0 <= 0.0f ||
+             fabsf(s1 - s0) > 1e-4f * s0 || fabsf(s2 - s0) > 1e-4f * s0 ||
+             fabsf(c0[0]*c1[0] + c0[1]*c1[1] + c0[2]*c1[2]) > 1e-4f * s0 ||
+             fabsf(c0[0]*c2[0] + c0[1]*c2[1] + c0[2]*c2[2]) > 1e-4f * s0 ||
+             fabsf(c1[0]*c2[0] + c1[1]*c2[1] + c1[2]*c2[2]) > 1e-4f * s0 ||
+             c0[3] != 0.0f || c1[3] != 0.0f || c2[3] != 0.0f ||
+             c3[3] != 1.0f)
+            obj_ok = false;
+         else {
+            /*
+             * A uniform scale changes the normal's LENGTH in eye space
+             * (INVTRANS = R/s): GL then lights with the scaled normal
+             * unless GL_RESCALE_NORMAL (the normal_scale slot, which the
+             * packer applies) or GL_NORMALIZE (refused below) corrects it.
+             * The engine always takes a raw normal, so a scaled modelview
+             * without the rescale slot must stay on the CPU.
+             */
+            if (fabsf(s0 - 1.0f) > 1e-4f && !WC_HAVE(sem->normal_scale))
+               obj_ok = false;
+            else {
+               mv_col[0] = c0; mv_col[1] = c1; mv_col[2] = c2; mv_col[3] = c3;
+               mv_s2 = s0;
+               light_to_object = true;
+            }
+         }
+      }
+      if (!obj_ok) {
+         *why = "eye-space lighting under a non-isotropic modelview (local "
+                "viewer or separate specular)";
+         return false;
+      }
+   }
+   if (sem->positional && !complex_ok) {
+      *why = "a positional light without the kernel's complex routine class "
+             "(ABI 1.48)";
       return false;
    }
-   if (sem->normalize) {
-      *why = "GL_NORMALIZE (the lit routines take the normal as sent; the "
-             "vendor's normalizing routine pair is not in ABI 1.44)";
+   if (sem->attenuated && !complex_ok) {
+      *why = "an attenuated light without the kernel's complex routine class "
+             "(ABI 1.48)";
+      return false;
+   }
+   /*
+    * The frsq detector cannot tell GL_NORMALIZE from a positional or
+    * attenuated shader's per-vertex |VP| normalization, so it means
+    * GL_NORMALIZE only when neither form is present; those forms instead
+    * arm the engine's own normalize (register 27 bit 0) below, which is
+    * exact for unit normals.
+    */
+   if (sem->normalize && !sem->positional && !sem->attenuated) {
+      *why = "GL_NORMALIZE (the engine's normalize is a table rsqrt, ~14% "
+             "off a non-unit normal; the CPU path is exact)";
       return false;
    }
    /*
@@ -7480,15 +7583,69 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
       struct wc3c_light *lt;
 
-      if (sem->light_pos[i] < 0)
+      int pslot = sem->light_pos[i] >= 0 ? sem->light_pos[i] :
+                  sem->light_position[i];
+      bool posl = sem->light_pos[i] < 0;
+
+      if (pslot < 0)
          continue;
-      if (!WC_HAVE(sem->light_pos[i])) {
+      if (!WC_HAVE(pslot)) {
          *why = "a lighting constant outside the constant buffer";
          return false;
       }
       lt = &out->lights[n++];
-      memcpy(lt->dir, WC_SLOT(sem->light_pos[i]), sizeof(lt->dir));
-      if (WC_HAVE(sem->light_half[i])) {
+      memcpy(lt->dir, WC_SLOT(pslot), sizeof(lt->dir));
+      lt->positional = posl;
+      if (WC_HAVE(sem->light_atten[i])) {
+         /* (constant, linear, quadratic); .w is the spot exponent. */
+         memcpy(lt->atten, WC_SLOT(sem->light_atten[i]), sizeof(lt->atten));
+         lt->attenuated = 1;
+      }
+      if (light_to_object) {
+         float s = sqrtf(mv_s2), v[3], o[3];
+         unsigned k2;
+
+         if (posl) {
+            for (k2 = 0; k2 < 3; k2++)
+               v[k2] = lt->dir[k2] - mv_col[3][k2];
+            for (k2 = 0; k2 < 3; k2++)
+               o[k2] = (mv_col[k2][0]*v[0] + mv_col[k2][1]*v[1] +
+                        mv_col[k2][2]*v[2]) / mv_s2;
+            memcpy(lt->dir, o, sizeof(o));
+            /* GL attenuates by the EYE distance = s x the object distance
+             * the engine computes. */
+            if (lt->attenuated) {
+               lt->atten[1] *= s;
+               lt->atten[2] *= mv_s2;
+            }
+            /* The direction words stay the negated DEFAULT spot direction:
+             * a non-spot light's cutoff (-2.0) disables them (E3). */
+         } else {
+            float d;
+
+            for (k2 = 0; k2 < 3; k2++)
+               o[k2] = mv_col[k2][0]*lt->dir[0] + mv_col[k2][1]*lt->dir[1] +
+                       mv_col[k2][2]*lt->dir[2];
+            d = sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]);
+            if (d > 0.0f)
+               for (k2 = 0; k2 < 3; k2++)
+                  lt->dir[k2] = o[k2] / d;
+            for (k2 = 0; k2 < 3; k2++)
+               o[k2] = mv_col[k2][0]*lt->half[0] + mv_col[k2][1]*lt->half[1] +
+                       mv_col[k2][2]*lt->half[2];
+            d = sqrtf(o[0]*o[0] + o[1]*o[1] + o[2]*o[2]);
+            if (d > 0.0f)
+               for (k2 = 0; k2 < 3; k2++)
+                  lt->half[k2] = o[k2] / d;
+         }
+      }
+      if (posl) {
+         /* The table's direction words carry the negated spot direction;
+          * (0,0,1) is the GL default (A15 s9 experiment). */
+         lt->half[0] = 0.0f;
+         lt->half[1] = 0.0f;
+         lt->half[2] = 1.0f;
+      } else if (WC_HAVE(sem->light_half[i])) {
          memcpy(lt->half, WC_SLOT(sem->light_half[i]), sizeof(lt->half));
       } else {
          /* Shininess 0: Mesa omits the half vector because (N.H)^0 is 1, and
@@ -7526,13 +7683,19 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * two-light table sent to them lit light 0 only (glwclight twolights
     * measured 153/25/76 for 153/128/77), so the draw goes to the CPU.
     */
-   if (n != 1) {
-      *why = "two or more lights (the vendor's complex routine class is not "
-             "in ABI 1.44)";
+   if (n != 1 && !complex_ok) {
+      *why = "two or more lights without the kernel's complex routine class "
+             "(ABI 1.48)";
       return false;
    }
    out->enabled = 1;
    out->count = n;
+   /* ABI 1.48: the positional/attenuated forms arm the engine's normalize
+    * (register 27 bit 0) -- an exact identity for unit normals, and the
+    * guard that keeps a GL_NORMALIZE the frsq detector cannot see beside
+    * these forms from mis-lighting. */
+   if (sem->positional || sem->attenuated)
+      out->normalize = 1;
 
    /*
     * The material registers: 1 where the light colour carries the product
@@ -9194,9 +9357,20 @@ probed:
       const char *why = "lighting";
 
       if (!cb->ptr || !cb->size ||
-          !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u, &light,
-                                      &why)) {
+          !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u,
+                                      wvr->cs.lighting_complex_supported &&
+                                      wildcat_lighting_complex_enabled(),
+                                      &light, &why)) {
          wildcat_hwtl_fallback(wvr, why);
+         return false;
+      }
+      /* ABI 1.48: the complex forms' culled twin (0x22) was never run. */
+      if ((light.count > 1 ||
+           light.lights[0].positional || light.lights[0].attenuated) &&
+          rast->cull_face != PIPE_FACE_NONE) {
+         wildcat_hwtl_fallback(wvr, "a multi-light, positional or attenuated "
+                               "draw with face culling (routine 0x22 is not "
+                               "in ABI 1.48)");
          return false;
       }
       if (sem->in_normal < 0 && sem->cur_normal < 0) {
@@ -9712,6 +9886,7 @@ probed:
        * them back rather than assume they survived the re-emit. */
       rgba = wvr->cs.rgba_vertices;
       stride = wildcat_vbuf_hw_stride(wvr, rgba);
+      texcoords = wildcat_vbuf_texcoord_count(wvr);
       uint32_t *packed =
          wildcat_cs_triangle_payload(&wvr->cs, chunk * 3u);
 
@@ -9748,6 +9923,11 @@ probed:
                         wildcat_pack_float(&ot[2], 0.0f);
                      continue;
                   }
+                  /* ABI 1.48: a 2D unit on the complex lit layout carries a
+                   * dummy r word; write it before the fast paths continue. */
+                  if (texcoords == 3 &&
+                      wvr->cs.texture.target == WC3C_TEX_TARGET_2D)
+                     wildcat_pack_float(&ot[2], 0.0f);
                   if (!wc_hwtl_fetch(&tex_attr[u], vi, in))
                      goto unsupported_format;
                   if (tex_fast2f[u]) {
@@ -9786,11 +9966,19 @@ probed:
                   wildcat_pack_float(&ot[1], src_v[1] * rq *
                                              wvr->tex_t_scale[u] +
                                              wvr->tex_t_bias[u]);
-                  if (texcoords == 3)
+                  if (texcoords == 3 &&
+                      wvr->cs.texture.target != WC3C_TEX_TARGET_2D)
                      wildcat_pack_float(&ot[2], src_v[2] * rq *
                                                 wvr->tex_r_scale[u] +
                                                 wvr->tex_r_bias[u]);
                }
+               base = texcoords;
+            } else if (texcoords) {
+               /* ABI 1.48: the untextured complex lit layout carries three
+                * dummy STR words ahead of the colour. */
+               wildcat_pack_float(&o[0], 0.0f);
+               wildcat_pack_float(&o[1], 0.0f);
+               wildcat_pack_float(&o[2], 0.0f);
                base = texcoords;
             }
 
