@@ -4541,7 +4541,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
     * evicting until every map fits, or until there is nothing left to evict. */
    while (allocated < map_count) {
       if (!wildcat_cs_tex_alloc(&wvr->cs, allocation_target, pot_w, pot_h,
-                                allocation_depth, &address[allocated])) {
+                                allocation_depth, 0u, &address[allocated])) {
          allocated++;
          continue;
       }
@@ -4580,7 +4580,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
        * address the pool hands out, so it cannot double as "nothing here". */
       bool allocated_level =
          wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D, lw, lh, 1u,
-                              &level_addr) == 0;
+                              i, &level_addr) == 0;
 
       if (!allocated_level ||
           wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,

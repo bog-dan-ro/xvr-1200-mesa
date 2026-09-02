@@ -269,6 +269,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR) != 0;
    cs->two_unit_fog_supported =
       (features & DRM_WILDCAT_FEATURE_TWO_UNIT_FOG) != 0;
+   cs->tex_level_bank_supported =
+      (features & DRM_WILDCAT_FEATURE_TEX_LEVEL_BANK) != 0;
    /* ABI 1.50: registers 110..113 have no enable bit of their own (register
     * 51's 0xa0 makes them inert, but the persistent-register rule stands:
     * arm the tracker so the first textured block of every context restores
@@ -395,7 +397,8 @@ wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t target,
 
 int
 wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
-                     uint32_t height, uint32_t depth, uint32_t *out_address)
+                     uint32_t height, uint32_t depth, uint32_t level,
+                     uint32_t *out_address)
 {
    struct drm_wildcat_texture req;
 
@@ -418,6 +421,9 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
    req.target = target == WC3C_TEX_TARGET_3D ?
       DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
    req.depth = depth;
+   /* ABI 1.54: the level picks the bank, so a chain alternates banks and a
+    * trilinear fetch reads its two levels in parallel. */
+   req.level = cs->tex_level_bank_supported ? level : 0;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
    *out_address = req.address;
