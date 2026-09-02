@@ -262,6 +262,13 @@ struct wildcat_cs {
    bool double_buffer_supported;
    bool double_buffered;
    bool warned_double_buffer;
+   /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
+    * image (double-buffered at the kernel, IMAGE0 displayed and never
+    * swapped).  Orthogonal to `double_buffered`, which stays false: every
+    * windowed rule in wildcat_vbuf.c (freshen, checkpoint, sibling reads)
+    * is a single-glass rule and keeps applying; only the image moved. */
+   bool hidden_draw_supported;
+   bool hidden_draw;
    /* ABI 1.39 native-window 4x multisample store/resolver ownership. */
    bool msaa_supported;
    bool msaa_active;
@@ -630,6 +637,11 @@ int wildcat_cs_swap(struct wildcat_cs *cs);
 
 /* Per-client double buffering; best effort, see wildcat_cs.c. */
 int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
+
+/* ABI 1.55: draw a windowed drawable's band into the hidden image (never
+ * presented; X paints the window from the freshened buffer).  Best effort:
+ * without the feature the band stays on the displayed image as before. */
+int wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable);
 
 /* Acquire/release the native 4x store and resolver for this DRM file. */
 int wildcat_cs_set_msaa(struct wildcat_cs *cs, bool enable);
