@@ -69,6 +69,7 @@ struct wildcat_cs {
    bool dest_alpha_supported;
    bool texture_supported;
    bool texture_targets_supported;
+   bool tex_level_bank_supported;	/* ABI 1.54: ALLOC takes the mip level */
    bool rgba_vertices;
    bool points_lines_supported;
    struct wc3c_primitive_raster_state primitive_raster;
@@ -414,7 +415,7 @@ int wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
  */
 int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target,
                          uint32_t width, uint32_t height, uint32_t depth,
-                         uint32_t *out_address);
+                         uint32_t level, uint32_t *out_address);
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
                           uint32_t depth, const void *rgba8);
