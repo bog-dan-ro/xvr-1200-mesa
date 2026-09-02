@@ -99,6 +99,17 @@ wildcat_cs_dump_enabled(void)
    return cached != 0;
 }
 
+/* WILDCAT_CLEAR_WAIT=1 restores the synchronous wait after every CLEAR (A/B). */
+static bool
+wildcat_cs_clear_wait(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_CLEAR_WAIT", false);
+   return cached;
+}
+
 static bool
 wildcat_cs_submit_disabled(void)
 {
@@ -2410,10 +2421,28 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
    }
    cs->render_pending = true;
 
-   ret = wildcat_cs_wait(cs, cs->last_draw_seq, false);
-   if (ret)
-      mesa_logw("wildcat: WAIT after CLEAR failed: %s\n", strerror(errno));
-   return ret;
+   /*
+    * The wait after the clear dates from the clear being a PIO operation that
+    * had already finished when the ioctl returned, so it cost nothing.  Since
+    * the typed CLEAR became a ring job (drm-wildcat 040d0b4) its sequence
+    * publishes when the DMA has consumed it -- and the first clear of a frame
+    * sits behind the previous swap's held display-select FILL, which the
+    * kernel releases at the vertical-blank edge.  Waiting it here therefore
+    * parked the client until the edge on EVERY frame (matrix: 10.9 ms of a
+    * 26.5 ms frame in a WAIT ioctl, measured 2026-09-02) and re-quantized the
+    * frame clock.  Nothing consumes the clear's sequence: draws are ordered
+    * behind it by the ring, readbacks and glFinish wait their own sequence,
+    * and the arena reuse is fenced per span in wildcat_cs_reserve.  Kept only
+    * for a kernel without the asynchronous swap (its semantics predate this
+    * analysis) and for an A/B, WILDCAT_CLEAR_WAIT=1.
+    */
+   if (!cs->async_swap_supported || wildcat_cs_clear_wait()) {
+      ret = wildcat_cs_wait(cs, cs->last_draw_seq, false);
+      if (ret)
+         mesa_logw("wildcat: WAIT after CLEAR failed: %s\n", strerror(errno));
+      return ret;
+   }
+   return 0;
 }
 
 int
