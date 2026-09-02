@@ -356,6 +356,10 @@ struct wildcat_fog_program {
    int fog_color_slot;
    /* Constant primary colour, or -1 when the program reads COLOR[0]. */
    int frag_color_slot;
+   /* ABI 1.53: the two-unit MODULATE prefix (wildcat_vbuf_two_unit_fog_program). */
+   bool two_unit;
+   unsigned coord_input[2];
+   bool base_rgb;
 };
 
 /*
@@ -3030,6 +3034,257 @@ wildcat_vbuf_textured_fog_program(
             out->frag_color_slot != out->fog_color_slot));
 }
 
+
+/*
+ * ABI 1.53: the two-unit GL_MODULATE program with the fog tail -- the shape
+ * st builds for Quake III's lightmapped world under fog (host softpipe dump,
+ * 2026-09-02; A7 section 6's factoring, confirmed):
+ *
+ *   0: MOV T0, IN[t0].xyxw          1: TXP T0, T0, SAMP[0], 2D
+ *   2: MOV T1, IN[t1].xyxw          3: TXP T1, T1, SAMP[1], 2D
+ *   4: MUL T0[.xyz], T0, IN[c]      unit 0 modulates the vertex colour
+ *   5: MUL Tp.xyz, T1, T0           unit 1 modulates that -- into a TEMP
+ *   6: MAD_SAT Tf.x, |IN[fog].x|, C[p].x, C[p].y
+ *   7: LRP OUT[0].xyz, Tf.x, Tp.xyzx, C[fc].xyzx
+ *   8: MOV OUT[0].w, T0.xxxw | IN[c].xxxw
+ *   9: END
+ *
+ * i.e. wildcat_vbuf_two_unit_modulate_shader's two arms with the product
+ * landing in a TEMP instead of OUT and the single-unit fog tail after it.
+ * THE ALPHA PINS THE ARM exactly as it does unfogged: instruction 4 unmasked
+ * and OUT.w from T0 is the RGBA arm (the blade's dump, 2026-09-02, RGBA
+ * textures), masked .xyz and OUT.w from the vertex colour the RGB arm (host
+ * dump, RGB textures -- Quake III's).  The engine fogs the two-unit product
+ * the same way it fogs one unit once register 50 carries 0x88 (tests/wc3dfog
+ * twounit), so the recognition reports the two-unit environment AND the fog
+ * program.  The folded-constant-colour forms are not read yet and keep
+ * diverting; everything not exactly this fails closed.
+ */
+static bool
+wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
+                                  struct wildcat_fog_program *out)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0, i;
+   int color_in = -1, fog_in = -1, tex_in[2] = { -1, -1 };
+   int temp[2] = { -1, -1 }, prod = -1, fog_temp = -1;
+   bool match = true, rgba = false;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_inputs != 4 || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->output_semantic_index[0] != 0 ||
+       info->samplers_declared != 0x3u ||
+       info->const_buffers_declared != 1u ||
+       info->immediate_count != 0 || info->uses_kill || info->writes_z ||
+       info->indirect_files || info->dim_indirect_files ||
+       info->num_instructions != 10 ||
+       info->opcode_count[TGSI_OPCODE_MOV] != 3 ||
+       info->opcode_count[TGSI_OPCODE_TEX] +
+             info->opcode_count[TGSI_OPCODE_TXP] != 2 ||
+       info->opcode_count[TGSI_OPCODE_MUL] != 2 ||
+       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
+       info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+   for (i = 0; i < info->num_inputs; i++) {
+      switch (info->input_semantic_name[i]) {
+      case TGSI_SEMANTIC_COLOR:
+         if (color_in >= 0 || info->input_semantic_index[i] != 0)
+            return false;
+         color_in = (int)i;
+         break;
+      case TGSI_SEMANTIC_FOG:
+         if (fog_in >= 0)
+            return false;
+         fog_in = (int)i;
+         break;
+      case TGSI_SEMANTIC_TEXCOORD:
+         if (info->input_semantic_index[i] > 7)
+            return false;
+         /* the two coordinates, in the order the program reads them */
+         break;
+      default:
+         return false;
+      }
+   }
+   if (color_in < 0 || fog_in < 0)
+      return false;
+
+   out->params_slot = -1;
+   out->fog_color_slot = -1;
+   out->frag_color_slot = -1;
+   out->two_unit = false;
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+      unsigned unit;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      switch (instruction++) {
+      case 0:
+      case 2:
+         unit = instruction == 1u ? 0u : 1u;
+         match = op->Opcode == TGSI_OPCODE_MOV && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.Index < (int)info->num_inputs &&
+                 info->input_semantic_name[inst->Src[0].Register.Index] ==
+                    TGSI_SEMANTIC_TEXCOORD &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W &&
+                 !inst->Src[0].Register.Negate &&
+                 !inst->Src[0].Register.Absolute;
+         if (!match)
+            break;
+         temp[unit] = inst->Dst[0].Register.Index;
+         tex_in[unit] = inst->Src[0].Register.Index;
+         match = unit == 0u || (temp[1] != temp[0] && tex_in[1] != tex_in[0]);
+         break;
+      case 1:
+      case 3:
+         unit = instruction == 2u ? 0u : 1u;
+         match = (op->Opcode == TGSI_OPCODE_TEX ||
+                  op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 inst->Texture.NumOffsets == 0 &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == temp[unit] &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    temp[unit], TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
+                                    TGSI_SWIZZLE_W) &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == (int)unit;
+         break;
+      case 4:
+         /* Unmasked = the RGBA arm (alpha multiplied in), .xyz = RGB. */
+         rgba = inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW;
+         match = op->Opcode == TGSI_OPCODE_MUL && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    temp[0], rgba ? TGSI_WRITEMASK_XYZW :
+                                                    TGSI_WRITEMASK_XYZ) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    temp[0], TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W) &&
+                 wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_INPUT, color_in,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W);
+         break;
+      case 5:
+         /* The product lands in either temp; src1's dead 4th swizzle is
+          * .w or .x depending on the arm. */
+         prod = inst->Dst[0].Register.Index;
+         match = op->Opcode == TGSI_OPCODE_MUL && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 (prod == temp[0] || prod == temp[1]) &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    prod, TGSI_WRITEMASK_XYZ) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    temp[1], TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W) &&
+                 (wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_TEMPORARY,
+                                     temp[0], TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                     TGSI_SWIZZLE_Z, TGSI_SWIZZLE_X) ||
+                  wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_TEMPORARY,
+                                     temp[0], TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                     TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W));
+         break;
+      case 6:
+         match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index != temp[0] &&
+                 inst->Dst[0].Register.Index != temp[1] &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                    inst->Dst[0].Register.Index,
+                                    TGSI_WRITEMASK_X) &&
+                 wildcat_fog_src_abs_is(&inst->Src[0], TGSI_FILE_INPUT,
+                                        fog_in, TGSI_SWIZZLE_X,
+                                        TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                        TGSI_SWIZZLE_X) &&
+                 inst->Src[1].Register.Index >= 0 &&
+                 wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_CONSTANT,
+                                    inst->Src[1].Register.Index,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
+                 wildcat_fog_src_is(&inst->Src[2], TGSI_FILE_CONSTANT,
+                                    inst->Src[1].Register.Index,
+                                    TGSI_SWIZZLE_Y, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X);
+         if (match) {
+            fog_temp = inst->Dst[0].Register.Index;
+            out->params_slot = inst->Src[1].Register.Index;
+         }
+         break;
+      case 7:
+         match = op->Opcode == TGSI_OPCODE_LRP && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_OUTPUT, 0,
+                                    TGSI_WRITEMASK_XYZ) &&
+                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                    fog_temp, TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) &&
+                 wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_TEMPORARY,
+                                    prod, TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_X) &&
+                 inst->Src[2].Register.Index >= 0 &&
+                 wildcat_fog_src_is(&inst->Src[2], TGSI_FILE_CONSTANT,
+                                    inst->Src[2].Register.Index,
+                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_Y,
+                                    TGSI_SWIZZLE_Z, TGSI_SWIZZLE_X);
+         if (match)
+            out->fog_color_slot = inst->Src[2].Register.Index;
+         break;
+      case 8:
+         /* RGBA: the alpha of unit 0's product; RGB: the vertex alpha. */
+         match = op->Opcode == TGSI_OPCODE_MOV && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_OUTPUT, 0,
+                                    TGSI_WRITEMASK_W) &&
+                 (rgba ?
+                  wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                     temp[0], TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_W) :
+                  wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT, color_in,
+                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_W));
+         break;
+      case 9:
+         match = op->Opcode == TGSI_OPCODE_END;
+         break;
+      default:
+         match = false;
+         break;
+      }
+   }
+   tgsi_parse_free(&parse);
+   if (!match || instruction != 10 || out->params_slot < 0 ||
+       out->fog_color_slot < 0)
+      return false;
+   out->two_unit = true;
+   out->coord_input[0] = (unsigned)tex_in[0];
+   out->coord_input[1] = (unsigned)tex_in[1];
+   out->base_rgb = !rgba;
+   return true;
+}
+
 static bool
 wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
                          struct wildcat_fog_program *out,
@@ -3043,8 +3298,12 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
+   out->two_unit = false;
    if (info->samplers_declared && !textured_fog_supported)
       return false;
+   /* ABI 1.53: two samplers -- the two-unit MODULATE prefix. */
+   if (info->samplers_declared == 0x3u)
+      return wildcat_vbuf_two_unit_fog_program(fs, out);
    if (info->samplers_declared)
       return wildcat_vbuf_textured_fog_program(fs, out);
    if (info->processor != MESA_SHADER_FRAGMENT ||
@@ -5714,6 +5973,18 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
          /* The replace form is the RGBA product arm with colour (1,1,1,A). */
          m->u.two_unit.base_rgb = false;
          m->ok = true;
+      }
+      if (!m->ok) {
+         /* ABI 1.53: the fogged two-unit MODULATE.  The environment is the
+          * RGB modulate arm; the fog half is read again by the fog memo. */
+         struct wildcat_fog_program fp;
+
+         if (wildcat_vbuf_two_unit_fog_program(fs, &fp)) {
+            m->u.two_unit.coord_input[0] = fp.coord_input[0];
+            m->u.two_unit.coord_input[1] = fp.coord_input[1];
+            m->u.two_unit.base_rgb = fp.base_rgb;
+            m->ok = true;
+         }
       }
    }
    if (m->ok) {
@@ -10699,11 +10970,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * caller then clears fog_ok and sends the whole draw to softpipe.
     */
    if (wvr->fog_ok && textured &&
-       (units != 1u ||
-        (wvr->cs.texture.target != WC3C_TEX_TARGET_2D &&
+       ((units != 1u && !wvr->cs.two_unit_fog_supported) ||
+        (units == 1u &&
+         wvr->cs.texture.target != WC3C_TEX_TARGET_2D &&
          !wvr->cs.fog_texture_targets_supported))) {
       wildcat_hwtl_fallback(wvr,
-         units != 1u ? "fog with two texture units" :
+         units != 1u ? "fog with two texture units on a kernel without ABI 1.53" :
          "fog with a 3D/cube texture on a kernel without ABI 1.41");
       return false;
    }
