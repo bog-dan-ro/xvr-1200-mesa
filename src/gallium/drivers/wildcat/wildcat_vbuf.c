@@ -516,6 +516,22 @@ struct wc_vs_semantics {
    int light_spot[WC_VS_SEM_LIGHTS];	/* STATE_LIGHT_SPOT_DIR_NORMALIZED */
 };
 
+/* The fast packer's per-draw state (wc_pack_fast_triangles); lives in the
+ * renderer, not on wildcat_hwtl_draw's stack (hwtl-draw-locals-not-free). */
+struct wc_pack_fast {
+   const uint8_t *tex_base;	/* NULL: untextured (no texcoord words) */
+   const uint8_t *col_base;	/* NULL: constant colour (flat[]) */
+   const uint8_t *pos_base;
+   const void *idx;
+   unsigned tex_stride, col_stride, pos_stride;
+   unsigned index_size;		/* 0, 1, 2 or 4 */
+   unsigned start, max_index, stride;
+   int bias;
+   unsigned col_mode;		/* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4 */
+   bool rgba;
+   float flat[4];
+};
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
@@ -611,6 +627,7 @@ struct wildcat_vbuf_render {
    /* An RGB-only target does not store alpha, so alpha can carry bitmap
     * coverage even when the saved raster colour has alpha zero. */
    bool bitmap_alpha_carrier;
+   struct wc_pack_fast pack_fast_state;
    /* The resident set.  See struct wildcat_tex_entry. */
    struct wildcat_tex_entry tex_cache[WILDCAT_TEX_CACHE_SLOTS];
    uint64_t tex_clock;
@@ -6297,13 +6314,16 @@ unsupported:
        * proven silent trap where every fragment samples texel (0,0).
        */
       entry->last_use = ++wvr->tex_clock;
-      min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
-                                           &min_lod, &max_lod);
+      /* Two units bind level 0 only (the kernel refuses a chain beside a
+       * second unit), so the filter must not be promoted either. */
+      if (allow_mipmap)
+         min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
+                                              &min_lod, &max_lod);
       wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                               border_color, env_mode, base_format, env_color);
-      if (entry->levels > 1u)
+      if (allow_mipmap && entry->levels > 1u)
          wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                         entry->level_address, min_lod, max_lod);
       wvr->tex_s_scale[hw_unit] = entry->s_scale;
@@ -6346,9 +6366,16 @@ unsupported:
     * wants a single base pointer and one DMA per level anyway.  level_offset[0]
     * stays 0, which is where level 0 already lives.
     */
-   levels = allow_mipmap ?
-      wildcat_vbuf_mip_levels(view, samp, target, width, height,
-                              pot_w, pot_h, mode) : 1u;
+   /*
+    * The chain is uploaded whenever the sampler wants one, whichever path
+    * asks first: `allow_mipmap` decides what a BIND names (below), not what
+    * is resident.  Gating the upload on it made the entry's level count depend
+    * on which draw created it, and the two-unit bind then found an 8-level
+    * chain under a texture a one-unit draw had uploaded -- a 48-word frame
+    * the kernel refuses (Quake III's whole multitextured world, 2026-09-02).
+    */
+   levels = wildcat_vbuf_mip_levels(view, samp, target, width, height,
+                                    pot_w, pot_h, mode);
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: mip decision: levels=%u (mip_filter=%d img=%d "
                 "view levels %u..%u, %ux%u padded %ux%u, target=%u mode=%u)\n",
@@ -6479,13 +6506,14 @@ unsupported:
       }
       return false;
    }
-   min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
-                                       &min_lod, &max_lod);
+   if (allow_mipmap)
+      min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
+                                           &min_lod, &max_lod);
    wildcat_cs_bind_texture(&wvr->cs, hw_unit, entry->target, entry->address,
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                            border_color, env_mode, base_format, env_color);
-   if (entry->levels > 1u)
+   if (allow_mipmap && entry->levels > 1u)
       wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                      entry->level_address, min_lod, max_lod);
    if (wildcat_trace_enabled())
@@ -10757,19 +10785,6 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
  * general loop's exactly: [s,t] for one 2D unit, then RGB(A), then x,y,z at
  * stride-3.  WILDCAT_PACK_FAST=0 routes every draw through the general loop.
  */
-struct wc_pack_fast {
-   const uint8_t *tex_base;	/* NULL: untextured (no texcoord words) */
-   const uint8_t *col_base;	/* NULL: constant colour (flat[]) */
-   const uint8_t *pos_base;
-   const void *idx;
-   unsigned tex_stride, col_stride, pos_stride;
-   unsigned index_size;		/* 0, 1, 2 or 4 */
-   unsigned start, max_index, stride;
-   int bias;
-   unsigned col_mode;		/* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4 */
-   bool rgba;
-   float flat[4];
-};
 
 static bool
 wildcat_pack_fast_enabled(void)
@@ -10987,7 +11002,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2], tex_fast2f[2];
    bool pack_fast = false;
-   struct wc_pack_fast pf;
+   struct wc_pack_fast *const pf = &wvr->pack_fast_state;
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
@@ -12101,23 +12116,23 @@ probed:
        (textured && units == 1 && tex_fast2f[0] && tex_attr[0].aligned &&
         texcoords == 2));
    if (pack_fast) {
-      pf.tex_base = textured ? tex_attr[0].base : NULL;
-      pf.tex_stride = textured ? tex_attr[0].stride : 0;
-      pf.col_base = col_is_constant ? NULL : col_attr.base;
-      pf.col_stride = col_is_constant ? 0 : col_attr.stride;
-      pf.col_mode = col_is_constant ? 0u :
+      pf->tex_base = textured ? tex_attr[0].base : NULL;
+      pf->tex_stride = textured ? tex_attr[0].stride : 0;
+      pf->col_base = col_is_constant ? NULL : col_attr.base;
+      pf->col_stride = col_is_constant ? 0 : col_attr.stride;
+      pf->col_mode = col_is_constant ? 0u :
          col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ? 1u :
          col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ? 2u : 3u;
-      pf.pos_base = pos_attr.base;
-      pf.pos_stride = pos_attr.stride;
-      pf.idx = idx;
-      pf.index_size = info->index_size;
-      pf.start = draw_one->start;
+      pf->pos_base = pos_attr.base;
+      pf->pos_stride = pos_attr.stride;
+      pf->idx = idx;
+      pf->index_size = info->index_size;
+      pf->start = draw_one->start;
       /* wc_hwtl_resolve applies the bias to INDEXED draws only. */
-      pf.bias = info->index_size ? draw_one->index_bias : 0;
-      pf.max_index = max_index;
-      pf.flat[0] = flat[0]; pf.flat[1] = flat[1];
-      pf.flat[2] = flat[2]; pf.flat[3] = flat[3];
+      pf->bias = info->index_size ? draw_one->index_bias : 0;
+      pf->max_index = max_index;
+      pf->flat[0] = flat[0]; pf->flat[1] = flat[1];
+      pf->flat[2] = flat[2]; pf->flat[3] = flat[3];
    }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
@@ -12235,9 +12250,9 @@ probed:
 
       pack_t0 = os_time_get_nano();
       if (pack_fast) {
-         pf.stride = stride;
-         pf.rgba = rgba;
-         wc_pack_fast_triangles(&pf, info->mode, packed, emitted, chunk);
+         pf->stride = stride;
+         pf->rgba = rgba;
+         wc_pack_fast_triangles(pf, info->mode, packed, emitted, chunk);
          wildcat_drops.pack_fast_triangles += chunk;
       } else
       for (t = 0; t < chunk; t++) {
