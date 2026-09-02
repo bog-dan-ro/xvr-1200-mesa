@@ -143,6 +143,54 @@ wildcat_cs_submit_disabled(void)
  *
  * WILDCAT_BATCH=0 restores one submission per GL draw.
  */
+/* WILDCAT_STATE_DELTA=0 emits the full state block on every draw (A/B). */
+static bool
+wildcat_cs_state_delta_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_STATE_DELTA", true);
+   return cached != 0;
+}
+
+static void
+wildcat_cs_core_key_build(const struct wildcat_cs *cs,
+                          struct wildcat_cs_core_key *k,
+                          uint32_t width, uint32_t height,
+                          uint32_t execute_function)
+{
+   memset(k, 0, sizeof(*k));
+   k->width = width;
+   k->height = height;
+   k->execute_function = execute_function;
+   k->stream_tex_bits = cs->stream_tex_bits;
+   k->transform_valid = cs->transform_valid;
+   k->modelview_valid = cs->modelview_valid;
+   k->texgen_enabled = cs->texgen.enabled;
+   memcpy(k->transform, cs->transform, sizeof(k->transform));
+   memcpy(k->modelview, cs->modelview, sizeof(k->modelview));
+   memcpy(&k->cull, &cs->cull, sizeof(k->cull));
+   memcpy(&k->primitive_raster, &cs->primitive_raster,
+          sizeof(k->primitive_raster));
+}
+
+/* The blocks whose transitions the delta does not model: with any of them
+ * live (or just switched off), every draw takes the full emission. */
+static bool
+wildcat_cs_rare_state_live(const struct wildcat_cs *cs)
+{
+   return cs->msaa_active || cs->ngon ||
+          (cs->polygon_offset_supported &&
+           (wc3c_polygon_offset_armed(&cs->poly_offset) ||
+            cs->poly_offset.prev_armed)) ||
+          (cs->poly_stipple_supported &&
+           (wc3c_polygon_stipple_live(&cs->poly_stipple) != 0 ||
+            cs->poly_stipple.prev_enabled)) ||
+          cs->lighting.enabled || cs->lighting.prev_enabled ||
+          cs->clip.enabled || cs->texgen.enabled;
+}
+
 static bool
 wildcat_cs_batch_enabled(void)
 {
@@ -1031,6 +1079,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
 {
    bool alpha_effective;
    uint32_t execute_function;
+   struct wildcat_cs_core_key core_key;
+   bool delta = false, emit_core = true;
+   /* The caller's fragment state: a section below may repoint `fragment` at
+    * a local copy, and the memo must compare and copy the caller's. */
+   const struct wc3c_fragment_state *const frag_in = fragment;
 
    if (!fragment)
       return -1;
@@ -1225,12 +1278,51 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       cs->stream.failed = 0;
       cs->stream_tex_bits = 0;
       cs->stream_execute_function = execute_function;
+      /* A fresh submission validates from nothing: the first draw of every
+       * batch carries the whole state block. */
+      cs->memo_valid = false;
+      cs->memo_full_streak = 0;
+   }
+   /*
+    * The state delta (struct wildcat_cs_core_key): Quake III re-sent ~170
+    * words and ~30 typed entries per draw while most consecutive draws
+    * changed only their texture bind or blend -- the core block never.  When
+    * the core inputs match this batch's last emission the core block is
+    * skipped; when the texture and fragment state match as well, nothing at
+    * all goes out ahead of the primitive.  An all-or-nothing memo of every
+    * input was measured a LOSS (its copy-and-compare cost more than it
+    * saved, ledger 2026-09-02 s13): this compares the small core key and
+    * the two state structs the remaining sections read, and leaves the rare
+    * blocks to the full path.
+    */
+#define WILDCAT_CS_MEMO_STREAK 8u
+   if (wildcat_cs_state_delta_enabled() && !wildcat_cs_rare_state_live(cs) &&
+       cs->memo_full_streak < WILDCAT_CS_MEMO_STREAK) {
+      delta = true;
+      wildcat_cs_core_key_build(cs, &core_key, width, height,
+                                execute_function);
+      if (cs->memo_valid &&
+          !memcmp(&core_key, &cs->memo_core, sizeof(core_key))) {
+         emit_core = false;
+         if (!memcmp(&cs->texture, &cs->memo_texture, sizeof(cs->texture)) &&
+             !memcmp(&cs->texture1, &cs->memo_texture1,
+                     sizeof(cs->texture1)) &&
+             !memcmp(frag_in, &cs->memo_fragment, sizeof(*frag_in)) &&
+             cs->logicop_prev == cs->memo_logicop_prev &&
+             cs->fog_active == cs->memo_fog_active) {
+            cs->begin_skipped++;
+            cs->memo_full_streak = 0;
+            cs->batch_draws++;
+            return 0;
+         }
+      }
    }
 
    /* ABI 1.50: a texgen frame carries the real modelview in the fog slot --
     * same packet, same position after the MVP; the engine's eye vector comes
     * from it.  Fog and texgen are mutually refused, so at most one applies. */
-   if (wc3c_append_state_block_hw_primitive_live_mv(
+   if (emit_core &&
+       wc3c_append_state_block_hw_primitive_live_mv(
           &cs->stream, width, height,
           cs->transform_valid ? cs->transform : NULL,
           cs->modelview_valid ? cs->modelview :
@@ -1496,6 +1588,28 @@ multisample_functions:
                                       execute_function);
       if (cs->stream.failed)
          return -1;
+   }
+   if (delta) {
+      /* Taken AFTER the sections ran: they move the prev_* fields the next
+       * comparison must see.  The core key is what the core block consumed
+       * (the tex bits as they were before this draw's texture section). */
+      if (emit_core) {
+         cs->memo_core = core_key;
+         cs->begin_full++;
+         cs->memo_full_streak++;
+      } else {
+         cs->begin_partial++;
+         cs->memo_full_streak = 0;
+      }
+      memcpy(&cs->memo_texture, &cs->texture, sizeof(cs->texture));
+      memcpy(&cs->memo_texture1, &cs->texture1, sizeof(cs->texture1));
+      memcpy(&cs->memo_fragment, frag_in, sizeof(*frag_in));
+      cs->memo_logicop_prev = cs->logicop_prev;
+      cs->memo_fog_active = cs->fog_active;
+      cs->memo_valid = true;
+   } else {
+      cs->memo_valid = false;
+      cs->begin_full++;
    }
    cs->batch_draws++;
    return 0;
