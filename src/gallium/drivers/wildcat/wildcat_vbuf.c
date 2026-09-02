@@ -66,6 +66,7 @@
 #include "draw/draw_vs.h"
 #include "pipe/p_shader_tokens.h"
 #include "softpipe/sp_context.h"
+#include "softpipe/sp_screen.h"
 #include "softpipe/sp_query.h"
 #include "softpipe/sp_state.h"
 #include "softpipe/sp_tile_cache.h"
@@ -628,6 +629,9 @@ struct wildcat_vbuf_render {
     * coverage even when the saved raster colour has alpha zero. */
    bool bitmap_alpha_carrier;
    struct wc_pack_fast pack_fast_state;
+   /* softpipe dirty bits held back while draws go native; see
+    * wildcat_sp_update_derived_native. */
+   unsigned sp_dirty_deferred;
    /* The resident set.  See struct wildcat_tex_entry. */
    struct wildcat_tex_entry tex_cache[WILDCAT_TEX_CACHE_SLOTS];
    uint64_t tex_clock;
@@ -10907,6 +10911,61 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
 
 #undef WC_PACK_FAST_VERTEX
 
+/*
+ * softpipe_update_derived rebinds softpipe's software sampler tile caches on
+ * SP_NEW_SAMPLER / SP_NEW_TEXTURE (and after any texture upload, via the
+ * screen timestamp) -- work the native path never consumes, 4.3% of Quake
+ * III's cycles (perf, 2026-09-02); what it does need is the fragment-shader
+ * variant and the vertex layout.  So hold the sampler/texture bits back while
+ * draws go native and hand them to softpipe before anything draws through it
+ * (the fallback call sites below).  A FS/VS change makes softpipe rebind its
+ * samplers anyway, so it flushes the deferral first.  WILDCAT_SP_DEFER=0
+ * restores the every-draw update for an A/B.
+ */
+static bool
+wildcat_sp_defer_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_SP_DEFER", true);
+   return cached;
+}
+
+static void
+wildcat_sp_update_derived_native(struct wildcat_vbuf_render *wvr,
+                                 struct softpipe_context *sp, unsigned prim)
+{
+   if (wildcat_sp_defer_enabled()) {
+      struct softpipe_screen *scr = softpipe_screen(sp->pipe.screen);
+
+      /* softpipe's own timestamp check, done here so the bit it raises is
+       * deferred with the others (it sees equal stamps afterwards). */
+      if (sp->tex_timestamp != scr->timestamp) {
+         sp->tex_timestamp = scr->timestamp;
+         sp->dirty |= SP_NEW_TEXTURE;
+      }
+      if (sp->dirty & (SP_NEW_FS | SP_NEW_VS)) {
+         sp->dirty |= wvr->sp_dirty_deferred;
+         wvr->sp_dirty_deferred = 0;
+      } else {
+         wvr->sp_dirty_deferred |= sp->dirty & (SP_NEW_SAMPLER | SP_NEW_TEXTURE);
+         sp->dirty &= ~(SP_NEW_SAMPLER | SP_NEW_TEXTURE);
+      }
+   }
+   if (sp->dirty)
+      softpipe_update_derived(sp, prim);
+}
+
+static void
+wildcat_sp_restore_deferred(struct wildcat_vbuf_render *wvr)
+{
+   if (wvr->sp_dirty_deferred) {
+      wvr->softpipe->dirty |= wvr->sp_dirty_deferred;
+      wvr->sp_dirty_deferred = 0;
+   }
+}
+
 static void
 wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
 {
@@ -12903,8 +12962,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /* The shader variant owns the authoritative writes_z bit.  Validate it
        * before deciding whether st/mesa's depth DrawPixels quad can stay on
        * the fixed-function native path. */
-      if (sp->dirty)
-         softpipe_update_derived(sp, u_reduced_prim(info->mode));
+      wildcat_sp_update_derived_native(wvr, sp, u_reduced_prim(info->mode));
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
@@ -13035,8 +13093,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * state -- the mapped constants and the vertex shader the probe runs --
           * directly.
           */
-         if (sp->dirty)
-            softpipe_update_derived(sp, u_reduced_prim(info->mode));
+         wildcat_sp_update_derived_native(wvr, sp, u_reduced_prim(info->mode));
 
          if (wildcat_hwtl_draw(wvr, info, &draws[0]))
             return;
@@ -13168,6 +13225,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * poke at draw->pipeline. */
          if (wvr->poly_stipple_hw)
             draw_enable_poly_stipple(sp->draw, true);
+         wildcat_sp_restore_deferred(wvr);
          wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                                 num_draws);
          if (wvr->poly_stipple_hw)
@@ -13194,9 +13252,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
     * decline can still become a softpipe divert.  Anything reaching here either
     * has no wvr or was declined for a reason that does not need one.
     */
-   if (wvr)
+   if (wvr) {
+      wildcat_sp_restore_deferred(wvr);
       wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                              num_draws);
+   }
    else
       softpipe_draw_vbo(pipe, info, drawid_offset, indirect, draws, num_draws);
 }
