@@ -256,6 +256,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
       (features & DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR) != 0;
+   cs->two_unit_fog_supported =
+      (features & DRM_WILDCAT_FEATURE_TWO_UNIT_FOG) != 0;
    /* ABI 1.50: registers 110..113 have no enable bit of their own (register
     * 51's 0xa0 makes them inert, but the persistent-register rule stands:
     * arm the tracker so the first textured block of every context restores
