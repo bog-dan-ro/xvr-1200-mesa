@@ -948,6 +948,7 @@ static struct {
     * them, and the two ways a draw can decline it. */
    unsigned hwtl_draws;
    unsigned hwtl_triangles;
+   unsigned pack_fast_triangles;	/* of those, packed by the fast loop */
    unsigned hwtl_fallbacks;
    unsigned hwtl_bad_format;
    /* Vertex-shader probes actually run, against those a cached result served. */
@@ -1084,11 +1085,12 @@ static void wildcat_report_drops(void)
                    wildcat_drops.swap_wait_ns / 1e6 /
                    wildcat_drops.swap_count);
    }
-   mesa_logw("wildcat: hardware T&L: %u draws (%u triangles) on the geometry "
+   mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer) on the geometry "
              "engine, %u fell back to the draw module, %u dropped for an "
              "undecodable vertex format; %u shader probes run, %u served "
              "from the cache (%.0f%% hit)\n",
              wildcat_drops.hwtl_draws, wildcat_drops.hwtl_triangles,
+             wildcat_drops.pack_fast_triangles,
              wildcat_drops.hwtl_fallbacks, wildcat_drops.hwtl_bad_format,
              wildcat_drops.hwtl_probes, wildcat_drops.hwtl_probe_hits,
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
@@ -10737,6 +10739,159 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
    return v < 0 ? 0u : (unsigned)v;
 }
 
+/*
+ * The fast packer: the common shape of a textured (or plain), unlit, smooth
+ * triangle draw -- Quake III's entire world, most of Quake II -- packed by a
+ * loop that decides NOTHING per vertex.  The general loop in
+ * wildcat_hwtl_draw decides every alternative (units, passthrough, lit,
+ * texgen, eye-space position, clamp, index width) per vertex and carries all
+ * of their state across the loop; perf put 18.9% of Quake III's cycles in it
+ * (2026-09-02).  Here the shape is proved once per draw (the pack_fast test
+ * in wildcat_hwtl_draw) and the loop is instantiated per index width, so a
+ * vertex is: resolve the index, two texcoord loads, the colour (a constant,
+ * four table lookups, or four loads), three position loads, and the packed
+ * stores.
+ *
+ * Its own function on purpose: these locals must not join
+ * wildcat_hwtl_draw's frame (hwtl-draw-locals-not-free).  The layout is the
+ * general loop's exactly: [s,t] for one 2D unit, then RGB(A), then x,y,z at
+ * stride-3.  WILDCAT_PACK_FAST=0 routes every draw through the general loop.
+ */
+struct wc_pack_fast {
+   const uint8_t *tex_base;	/* NULL: untextured (no texcoord words) */
+   const uint8_t *col_base;	/* NULL: constant colour (flat[]) */
+   const uint8_t *pos_base;
+   const void *idx;
+   unsigned tex_stride, col_stride, pos_stride;
+   unsigned index_size;		/* 0, 1, 2 or 4 */
+   unsigned start, max_index, stride;
+   int bias;
+   unsigned col_mode;		/* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4 */
+   bool rgba;
+   float flat[4];
+};
+
+static bool
+wildcat_pack_fast_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_PACK_FAST", true);
+   return cached;
+}
+
+#define WC_PACK_FAST_VERTEX(RESOLVE)                                        \
+   do {                                                                     \
+      uint32_t *o = &packed[n * stride];                                    \
+      int64_t v64 = (int64_t)(RESOLVE) + f->bias;                           \
+      unsigned vi = v64 < 0 ? 0u : (unsigned)v64;                           \
+      const float *pp;                                                      \
+      if (vi > f->max_index)                                                \
+         vi = f->max_index;                                                 \
+      if (f->tex_base) {                                                    \
+         const float *tp = (const float *)(f->tex_base +                    \
+                                           (size_t)vi * f->tex_stride);     \
+         wildcat_pack_float(&o[0], tp[0]);                                  \
+         wildcat_pack_float(&o[1], tp[1]);                                  \
+      }                                                                     \
+      switch (f->col_mode) {                                                \
+      case 0:                                                               \
+         wildcat_pack_float(&o[base + 0], f->flat[0]);                      \
+         wildcat_pack_float(&o[base + 1], f->flat[1]);                      \
+         wildcat_pack_float(&o[base + 2], f->flat[2]);                      \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], f->flat[3]);                   \
+         break;                                                             \
+      case 1: {                                                             \
+         const uint8_t *cp = f->col_base + (size_t)vi * f->col_stride;      \
+         wildcat_pack_float(&o[base + 0], wc_hwtl_unorm8[cp[0]]);           \
+         wildcat_pack_float(&o[base + 1], wc_hwtl_unorm8[cp[1]]);           \
+         wildcat_pack_float(&o[base + 2], wc_hwtl_unorm8[cp[2]]);           \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], wc_hwtl_unorm8[cp[3]]);        \
+         break;                                                             \
+      }                                                                     \
+      case 2: {                                                             \
+         const uint8_t *cp = f->col_base + (size_t)vi * f->col_stride;      \
+         wildcat_pack_float(&o[base + 0], wc_hwtl_unorm8[cp[2]]);           \
+         wildcat_pack_float(&o[base + 1], wc_hwtl_unorm8[cp[1]]);           \
+         wildcat_pack_float(&o[base + 2], wc_hwtl_unorm8[cp[0]]);           \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], wc_hwtl_unorm8[cp[3]]);        \
+         break;                                                             \
+      }                                                                     \
+      default: {                                                            \
+         const float *cp = (const float *)(f->col_base +                    \
+                                           (size_t)vi * f->col_stride);     \
+         wildcat_pack_float(&o[base + 0], cp[0]);                           \
+         wildcat_pack_float(&o[base + 1], cp[1]);                           \
+         wildcat_pack_float(&o[base + 2], cp[2]);                           \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], cp[3]);                        \
+         break;                                                             \
+      }                                                                     \
+      }                                                                     \
+      pp = (const float *)(f->pos_base + (size_t)vi * f->pos_stride);       \
+      wildcat_pack_float(&o[pos_off + 0], pp[0]);                           \
+      wildcat_pack_float(&o[pos_off + 1], pp[1]);                           \
+      wildcat_pack_float(&o[pos_off + 2], pp[2]);                           \
+      n++;                                                                  \
+   } while (0)
+
+static void
+wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
+                       uint32_t *packed, unsigned first_tri, unsigned ntris)
+{
+   const unsigned base = f->tex_base ? 2u : 0u;
+   const unsigned stride = f->stride, pos_off = f->stride - 3u;
+   const unsigned start = f->start;
+   unsigned n = 0, t;
+
+   switch (f->index_size) {
+   case 0:
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_FAST_VERTEX(start + seq[c]);
+      }
+      break;
+   case 1: {
+      const uint8_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   case 2: {
+      const uint16_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   default: {
+      const uint32_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   }
+}
+
+#undef WC_PACK_FAST_VERTEX
+
 static void
 wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
 {
@@ -10831,6 +10986,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
    bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2], tex_fast2f[2];
+   bool pack_fast = false;
+   struct wc_pack_fast pf;
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
@@ -11929,6 +12086,39 @@ probed:
          wvr->tex_s_scale[i] == 1.0f && wvr->tex_s_bias[i] == 0.0f &&
          wvr->tex_t_scale[i] == 1.0f && wvr->tex_t_bias[i] == 0.0f;
    }
+   /* The fast packer's shape (see wc_pack_fast_triangles): proved once. */
+   pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
+      !pos_eye && !pos_is_2d && !wvr->bitmap_alpha_carrier &&
+      !col_needs_clamp && !ngon_hw &&
+      pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT && pos_attr.aligned &&
+      (col_is_constant ||
+       (col_is_passthrough &&
+        (col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+         col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+         (col_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT &&
+          col_attr.aligned)))) &&
+      ((!textured && texcoords == 0) ||
+       (textured && units == 1 && tex_fast2f[0] && tex_attr[0].aligned &&
+        texcoords == 2));
+   if (pack_fast) {
+      pf.tex_base = textured ? tex_attr[0].base : NULL;
+      pf.tex_stride = textured ? tex_attr[0].stride : 0;
+      pf.col_base = col_is_constant ? NULL : col_attr.base;
+      pf.col_stride = col_is_constant ? 0 : col_attr.stride;
+      pf.col_mode = col_is_constant ? 0u :
+         col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ? 1u :
+         col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ? 2u : 3u;
+      pf.pos_base = pos_attr.base;
+      pf.pos_stride = pos_attr.stride;
+      pf.idx = idx;
+      pf.index_size = info->index_size;
+      pf.start = draw_one->start;
+      /* wc_hwtl_resolve applies the bias to INDEXED draws only. */
+      pf.bias = info->index_size ? draw_one->index_bias : 0;
+      pf.max_index = max_index;
+      pf.flat[0] = flat[0]; pf.flat[1] = flat[1];
+      pf.flat[2] = flat[2]; pf.flat[3] = flat[3];
+   }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
                 "RGBA=%u alpha-test=%u func=%u ref=%u\n",
@@ -12044,6 +12234,12 @@ probed:
          return true;
 
       pack_t0 = os_time_get_nano();
+      if (pack_fast) {
+         pf.stride = stride;
+         pf.rgba = rgba;
+         wc_pack_fast_triangles(&pf, info->mode, packed, emitted, chunk);
+         wildcat_drops.pack_fast_triangles += chunk;
+      } else
       for (t = 0; t < chunk; t++) {
          unsigned seq[3];
 
