@@ -970,6 +970,7 @@ static struct {
    unsigned hwtl_draws;
    unsigned hwtl_triangles;
    unsigned pack_fast_triangles;	/* of those, packed by the fast loop */
+   unsigned state_full, state_partial, state_skipped;	/* wildcat_cs_begin memo */
    unsigned hwtl_fallbacks;
    unsigned hwtl_bad_format;
    /* Vertex-shader probes actually run, against those a cached result served. */
@@ -1095,6 +1096,12 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_evictions,
                    wildcat_drops.tex_resident_failures);
       }
+      mesa_logw("wildcat: state blocks: %u full, %u without the core block, %u skipped (%.0f%% of draws sent less than the full block)\n",
+                wildcat_drops.state_full, wildcat_drops.state_partial,
+                wildcat_drops.state_skipped,
+                100.0 * (wildcat_drops.state_partial + wildcat_drops.state_skipped) /
+                MAX2(1u, wildcat_drops.state_full + wildcat_drops.state_partial +
+                         wildcat_drops.state_skipped));
       if (wildcat_drops.swap_count)
          mesa_logw("wildcat: SWAP split over %u swaps: SUBMIT_SWAP %.1f s "
                    "(%.1f ms each), WAIT|RENDER %.1f s (%.1f ms each)\n",
@@ -14810,6 +14817,9 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
           * lives here, so mirror it rather than reach across at atexit time. */
          wildcat_drops.swap_count = wvr->cs.swap_count;
          wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
+         wildcat_drops.state_full = wvr->cs.begin_full;
+         wildcat_drops.state_partial = wvr->cs.begin_partial;
+         wildcat_drops.state_skipped = wvr->cs.begin_skipped;
          wildcat_drops.swap_wait_ns = wvr->cs.swap_wait_ns;
          /* Batching moves the DRAW submission away from the draw that caused
           * it, so the cs owns that clock and these counters too. */
