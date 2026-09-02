@@ -62,6 +62,26 @@ struct wildcat_cs_fence {
    uint64_t seq;		/* its source-consumed sequence */
 };
 
+/*
+ * The per-draw state memo (wildcat_cs_begin).  The core block -- transform,
+ * viewport, clip/cull, raster, vertex modes: ~24 typed entries and ~100 words
+ * a draw -- depends only on these inputs; when they match what this batch
+ * already emitted, the core block is skipped and only the texture-to-end
+ * sections go out (or nothing, when the texture and fragment state match
+ * too).  The kernel validator carries state across a batch and checks a
+ * primitive against it, so a primitive may follow another draw's sections;
+ * the rare blocks (MSAA, polygon offset, stipple, lighting, clip planes,
+ * texgen, n-gons) always take the full emission.  Rebuilt at every fresh
+ * submission.
+ */
+struct wildcat_cs_core_key {
+   uint32_t width, height, execute_function, stream_tex_bits;
+   bool transform_valid, modelview_valid, texgen_enabled;
+   float transform[16], modelview[16];
+   struct wc3c_cull_state cull;
+   struct wc3c_primitive_raster_state primitive_raster;
+};
+
 struct wildcat_cs {
    int drm_fd;
    bool depth_supported;
@@ -177,6 +197,17 @@ struct wildcat_cs {
     */
    bool ngon_supported;
    uint32_t ngon;
+   /* The state memo (struct wildcat_cs_core_key above). */
+   struct wildcat_cs_core_key memo_core;
+   struct wc3c_texture_state memo_texture, memo_texture1;
+   struct wc3c_fragment_state memo_fragment;
+   bool memo_logicop_prev, memo_fog_active;
+   bool memo_valid;
+   /* Consecutive full emissions in this batch; past WILDCAT_CS_MEMO_STREAK the
+    * memo stands down until the next batch (a client whose core state moves
+    * on every draw -- matrix, one transform per glyph -- pays nothing). */
+   uint32_t memo_full_streak;
+   uint32_t begin_full, begin_partial, begin_skipped;
    /* ABI 1.52: the kernel takes separate specular's four words. */
    bool separate_specular_supported;
    /* ABI 1.53: fog with two texture units (register 50 = 0x88). */
