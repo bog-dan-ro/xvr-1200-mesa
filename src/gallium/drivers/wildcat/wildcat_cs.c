@@ -359,6 +359,9 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    cs->offscreen_target_supported =
       features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
+   cs->hidden_draw_supported =
+      cs->double_buffer_supported &&
+      (features & DRM_WILDCAT_FEATURE_HIDDEN_DRAW) != 0;
    /* ABI 1.15 turned TEX_ALLOC into a real pool.  A pre-1.15 kernel keeps one
     * texture at address 0 and answers a second ALLOC with -EBUSY, so the
     * resident set above has to collapse to a single slot there. */
@@ -2331,7 +2334,11 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
    struct drm_wildcat_submit submit = {0};
    int ret;
 
-   if (!cs->double_buffer_supported || cs->double_buffered == enable)
+   if (!cs->double_buffer_supported)
+      return 0;
+   /* A disable while hidden is a real release (the kernel drops this file
+    * from its hidden table); an enable while hidden converts to ownership. */
+   if (cs->double_buffered == enable && !cs->hidden_draw)
       return 0;
    if (!enable && cs->msaa_active && wildcat_cs_set_msaa(cs, false))
       return -1;
@@ -2357,6 +2364,49 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
       return ret;
    }
    cs->double_buffered = enable;
+   cs->hidden_draw = false;
+   return 0;
+}
+
+int
+wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
+{
+   struct drm_wildcat_submit submit = {0};
+   int ret;
+
+   if (!cs->hidden_draw_supported || cs->hidden_draw == enable)
+      return 0;
+   if (!enable)
+      return wildcat_cs_set_double_buffer(cs, false);
+   /* The exclusive form owns the display; a fullscreen client keeps it. */
+   if (cs->double_buffered || cs->msaa_active)
+      return 0;
+   if (wildcat_cs_submit_disabled())
+      return 0;
+   /* It moves the draw image, so nothing may still be queued for the old one. */
+   if (wildcat_cs_flush(cs))
+      return -1;
+
+   submit.size = sizeof(submit);
+   submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
+   submit.flags = DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
+                  DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (ret) {
+      /* -ENOSPC: the kernel's hidden table is full (a ninth windowed GL
+       * client); -EBUSY: an MSAA/accum owner elsewhere.  Both mean "draw
+       * on the displayed image as before", once. */
+      if (!cs->warned_double_buffer) {
+         cs->warned_double_buffer = true;
+         mesa_logw("wildcat: hidden-image windowed drawing unavailable (%s); "
+                   "the window's band stays on the displayed image\n",
+                   strerror(errno));
+      }
+      cs->hidden_draw_supported = false;
+      return ret;
+   }
+   cs->hidden_draw = true;
+   cs->double_buffered = false;
    return 0;
 }
 

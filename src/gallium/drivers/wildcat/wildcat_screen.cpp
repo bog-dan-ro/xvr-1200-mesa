@@ -162,11 +162,13 @@ wildcat_screen_create(struct sw_winsys *winsys,
    screen->is_native_window_msaa_supported =
       wildcat_is_native_window_msaa_supported;
 
-   /* XVR-1200 is PCI 3d3d:07a2. Rendering remains explicitly unaccelerated. */
+   /* XVR-1200 is PCI 3d3d:07a2.  GLX_MESA_query_renderer's "accelerated"
+    * follows the draw path: native submission is the hardware; the softpipe
+    * bootstrap (WILDCAT_NATIVE=0) is not. */
    struct pipe_caps *caps = const_cast<struct pipe_caps *>(&screen->caps);
    caps->vendor_id = 0x3d3d;
    caps->device_id = drm_info ? drm_info->pci_device_id : 0x07a2;
-   caps->accelerated = false;
+   caps->accelerated = wildcat_native_mode() != WILDCAT_NATIVE_OFF;
 
    /*
     * Wildcat is a fixed-function OpenGL 1.x device.  Softpipe's shader

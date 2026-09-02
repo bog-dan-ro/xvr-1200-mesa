@@ -15,8 +15,8 @@ extern "C" {
 /*
  * Native draw modes, selected by the WILDCAT_NATIVE environment variable.
  *
- * OFF leaves the softpipe bootstrap completely untouched, so the default build
- * behaves exactly as before this backend existed.
+ * ON is the default.  OFF leaves the softpipe bootstrap completely untouched
+ * (the pre-backend behaviour, kept for A/Bs).
  */
 enum wildcat_native_mode {
    WILDCAT_NATIVE_OFF = 0,
