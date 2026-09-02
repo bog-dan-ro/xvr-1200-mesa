@@ -521,10 +521,11 @@ struct wc_vs_semantics {
  * renderer, not on wildcat_hwtl_draw's stack (hwtl-draw-locals-not-free). */
 struct wc_pack_fast {
    const uint8_t *tex_base;	/* NULL: untextured (no texcoord words) */
+   const uint8_t *tex2_base;	/* unit 1's pair, or NULL (then 2 words) */
    const uint8_t *col_base;	/* NULL: constant colour (flat[]) */
    const uint8_t *pos_base;
    const void *idx;
-   unsigned tex_stride, col_stride, pos_stride;
+   unsigned tex_stride, tex2_stride, col_stride, pos_stride;
    unsigned index_size;		/* 0, 1, 2 or 4 */
    unsigned start, max_index, stride;
    int bias;
@@ -10734,6 +10735,59 @@ wc_hwtl_triangle(enum mesa_prim mode, unsigned tri, unsigned v[3])
    }
 }
 
+/*
+ * The provoking vertex of triangle `tri` of a `mode` primitive, in the
+ * primitive's own vertex order (GL: last-vertex convention by default,
+ * flatshade_first for the first; a quad's or polygon's provoking vertex is
+ * the quad's/polygon's, not the sub-triangle's).  wc_hwtl_triangle() above
+ * reorders corners for winding, so this is computed from the rule, not from
+ * that order.
+ */
+static unsigned
+wc_hwtl_provoking(enum mesa_prim mode, unsigned tri, bool first)
+{
+   switch (mode) {
+   case MESA_PRIM_TRIANGLE_STRIP:
+      return first ? tri : tri + 2u;
+   case MESA_PRIM_TRIANGLE_FAN:
+      return first ? tri + 1u : tri + 2u;
+   case MESA_PRIM_POLYGON:
+      /* GL: a polygon's provoking vertex is its FIRST under either
+       * convention (piglit clipflat, 2026-09-02: 540 subtests). */
+      return 0u;
+   case MESA_PRIM_QUADS:
+      /* This screen reports GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION
+       * false (the cap is unset), so a quad's provoking vertex is its LAST
+       * under either convention -- what Mesa's draw module did for us. */
+      return (tri >> 1) * 4u + 3u;
+   case MESA_PRIM_QUAD_STRIP:
+      return (tri >> 1) * 2u + 3u;
+   default:				/* MESA_PRIM_TRIANGLES */
+      return tri * 3u + (first ? 0u : 2u);
+   }
+}
+
+/* A lit colour that depends on the normal and material alone: every light
+ * directional, no attenuation, no spot, the viewer at infinity.  Then the
+ * provoking vertex's normal replicated to the whole primitive lights every
+ * vertex to exactly the provoking vertex's value -- GL_FLAT by construction. */
+static bool
+wildcat_vbuf_lighting_position_free(const struct wildcat_cs *cs)
+{
+   unsigned l;
+
+   if (!cs->lighting.enabled)
+      return true;
+   if (cs->lighting.local_viewer)
+      return false;
+   for (l = 0; l < cs->lighting.count; l++)
+      if (cs->lighting.lights[l].positional ||
+          cs->lighting.lights[l].attenuated ||
+          cs->lighting.lights[l].spot)
+         return false;
+   return true;
+}
+
 /* How many triangles `count` vertices of `mode` decompose into; 0 when the mode
  * is not one this path emits. */
 static unsigned
@@ -10820,6 +10874,12 @@ wildcat_pack_fast_enabled(void)
                                            (size_t)vi * f->tex_stride);     \
          wildcat_pack_float(&o[0], tp[0]);                                  \
          wildcat_pack_float(&o[1], tp[1]);                                  \
+         if (f->tex2_base) {                                                \
+            const float *tq = (const float *)(f->tex2_base +                \
+                                              (size_t)vi * f->tex2_stride); \
+            wildcat_pack_float(&o[2], tq[0]);                               \
+            wildcat_pack_float(&o[3], tq[1]);                               \
+         }                                                                  \
       }                                                                     \
       switch (f->col_mode) {                                                \
       case 0:                                                               \
@@ -10869,7 +10929,7 @@ static void
 wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
                        uint32_t *packed, unsigned first_tri, unsigned ntris)
 {
-   const unsigned base = f->tex_base ? 2u : 0u;
+   const unsigned base = f->tex_base ? (f->tex2_base ? 4u : 2u) : 0u;
    const unsigned stride = f->stride, pos_off = f->stride - 3u;
    const unsigned start = f->start;
    unsigned n = 0, t;
@@ -11069,6 +11129,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool tex_is_passthrough[2], tex_fast2f[2];
    bool pack_fast = false;
    struct wc_pack_fast *const pf = &wvr->pack_fast_state;
+   /* GL_FLAT by replication: the provoking vertex's normal and tracked colour
+    * packed at every corner (see the flat block below). */
+   bool flat_replicate = false;
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
@@ -11828,7 +11891,29 @@ probed:
       bool uniform = true;
       unsigned t, a;
 
-      if (lit) {
+      /*
+       * 2026-09-02: when the lit colour is position-free (or the draw is
+       * unlit), the provoking vertex's normal and colour packed at all three
+       * corners IS GL_FLAT, uniform or not -- so replicate instead of
+       * scanning for uniformity and refusing.  planet's asteroids (per-vertex
+       * normals, GL_FLAT, one directional light) were 16 refused draws a
+       * frame on the software interpreter.  Position-dependent lighting
+       * (positional, attenuated, spot, local viewer, the eye-space forms)
+       * keeps the scan: replication would Gouraud the position terms.
+       */
+      /* A quad or polygon in LINE/POINT mode is drawn from its sub-triangles,
+       * whose shared edges are not the primitive's outline; those keep the
+       * uniformity scan and the fallback (piglit clipflat's line arms). */
+      const bool fill_only = rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+                             rast->fill_back == PIPE_POLYGON_MODE_FILL;
+      const bool split_prim = info->mode == MESA_PRIM_QUADS ||
+                              info->mode == MESA_PRIM_QUAD_STRIP ||
+                              info->mode == MESA_PRIM_POLYGON;
+      if (!pos_eye && wildcat_vbuf_lighting_position_free(&wvr->cs) &&
+          (fill_only || !split_prim)) {
+         flat_replicate = true;
+         ncheck = 0;
+      } else if (lit) {
          if (lit_attr)
             check[ncheck++] = &nrm_attr;
          if (sem->in_color >= 0 && wc_hwtl_format_size(col_attr.format))
@@ -11882,7 +11967,7 @@ probed:
             }
          }
       }
-      if (!uniform) {
+      if (!uniform && !flat_replicate) {
          wildcat_hwtl_fallback(wvr, lit ?
                                "flat shading with a lit normal or tracked "
                                "colour that varies inside a primitive" :
@@ -12161,14 +12246,17 @@ probed:
       /* See the pack loop: passthrough two-float texcoords with identity POT
        * scale/bias skip the per-vertex q test and scale/bias math.  The
        * two-float format is what pins q == 1 (wc_hwtl_fetch fills it). */
+      /* 2026-09-02: two 2D units carry four words (two pairs), and each
+       * pair is passthrough on its own -- Quake II's whole world. */
       tex_fast2f[i] = tex_slot[i] >= 0 && tex_is_passthrough[i] &&
-         texcoords == 2 &&
+         texcoords == 2u * units &&
          tex_attr[i].format == PIPE_FORMAT_R32G32_FLOAT &&
          wvr->tex_s_scale[i] == 1.0f && wvr->tex_s_bias[i] == 0.0f &&
          wvr->tex_t_scale[i] == 1.0f && wvr->tex_t_bias[i] == 0.0f;
    }
    /* The fast packer's shape (see wc_pack_fast_triangles): proved once. */
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
+      !flat_replicate &&
       !pos_eye && !pos_is_2d && !wvr->bitmap_alpha_carrier &&
       !col_needs_clamp && !ngon_hw &&
       pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT && pos_attr.aligned &&
@@ -12180,10 +12268,14 @@ probed:
           col_attr.aligned)))) &&
       ((!textured && texcoords == 0) ||
        (textured && units == 1 && tex_fast2f[0] && tex_attr[0].aligned &&
-        texcoords == 2));
+        texcoords == 2) ||
+       (textured && units == 2 && tex_fast2f[0] && tex_fast2f[1] &&
+        tex_attr[0].aligned && tex_attr[1].aligned && texcoords == 4));
    if (pack_fast) {
       pf->tex_base = textured ? tex_attr[0].base : NULL;
       pf->tex_stride = textured ? tex_attr[0].stride : 0;
+      pf->tex2_base = textured && units == 2 ? tex_attr[1].base : NULL;
+      pf->tex2_stride = textured && units == 2 ? tex_attr[1].stride : 0;
       pf->col_base = col_is_constant ? NULL : col_attr.base;
       pf->col_stride = col_is_constant ? 0 : col_attr.stride;
       pf->col_mode = col_is_constant ? 0u :
@@ -12322,14 +12414,24 @@ probed:
          wildcat_drops.pack_fast_triangles += chunk;
       } else
       for (t = 0; t < chunk; t++) {
-         unsigned seq[3];
+         unsigned seq[3], vi_prov = 0;
 
          wc_hwtl_triangle(info->mode, emitted + t, seq);
+         if (flat_replicate)
+            vi_prov = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
+                                           draw_one->index_bias,
+                                           wc_hwtl_provoking(info->mode,
+                                                             emitted + t,
+                                                             rast->flatshade_first)),
+                           max_index);
          for (c = 0; c < 3; c++, n++) {
             uint32_t *o = &packed[n * stride];
             unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
                                                draw_one->index_bias, seq[c]),
                                max_index);
+            /* GL_FLAT by replication: colour and normal from the provoking
+             * vertex, position and texcoords from this one. */
+            const unsigned va = flat_replicate ? vi_prov : vi;
             float in[4], v[4];
             unsigned base = 0;
 
@@ -12418,7 +12520,7 @@ probed:
                v[0] = flat[0]; v[1] = flat[1];
                v[2] = flat[2]; v[3] = flat[3];
             } else {
-               if (!wc_hwtl_fetch(&col_attr, vi, in))
+               if (!wc_hwtl_fetch(&col_attr, va, in))
                   goto unsupported_format;
                if (col_is_passthrough) {
                   v[0] = in[0]; v[1] = in[1];
@@ -12463,7 +12565,7 @@ probed:
                uint32_t *on = &o[base + (rgba ? 4u : 3u)];
 
                if (lit_attr) {
-                  if (!wc_hwtl_fetch(&nrm_attr, vi, in))
+                  if (!wc_hwtl_fetch(&nrm_attr, va, in))
                      goto unsupported_format;
                   nv = in;
                }
