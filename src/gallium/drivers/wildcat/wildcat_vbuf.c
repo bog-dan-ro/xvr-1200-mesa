@@ -7873,19 +7873,19 @@ wc_vs_texgen_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
 
                if (j < 2 && s.chan == j &&
                    wc_tg_is_sphere(sem, s.def, &nrm, &rsc))
-                  code = 0xab;		/* WC3C_TEXGEN_SPHERE */
+                  code = WC_TC_TEXGEN_SPHERE_MAP;		/* WC3C_TEXGEN_SPHERE */
                else if (j < 3 && s.chan == j &&
                         wc_tg_is_reflect(sem, s.def, &nrm, &rsc))
-                  code = 0xad;		/* WC3C_TEXGEN_REFLECT */
+                  code = WC_TC_TEXGEN_REFLECTION_MAP;		/* WC3C_TEXGEN_REFLECT */
                else if (wc_tg_is_normal_chan(sem, s, j, &nrm, &rsc))
-                  code = 0xac;		/* WC3C_TEXGEN_NORMAL */
+                  code = WC_TC_TEXGEN_NORMAL_MAP;		/* WC3C_TEXGEN_NORMAL */
                else if (s.chan == j &&
                         wc_tg_is_ubo_slot(s.def,
                                           unit < 8 ? sem->cur_tex[unit] : -1))
-                  code = 0xa8;		/* WC3C_TEXGEN_OFF: pass-through */
+                  code = WC_TC_TEXGEN_OFF;		/* WC3C_TEXGEN_OFF: pass-through */
                else
                   break;
-               if (code != 0xa8) {
+               if (code != WC_TC_TEXGEN_OFF) {
                   if (wrap_known && (nrm != normalize || rsc != rescale))
                      break;
                   normalize = nrm;
@@ -9701,7 +9701,7 @@ wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
    for (j = 0; j < 3; j++) {
       uint32_t c = (codes >> (8u * j)) & 0xffu;
 
-      if (c == 0xab || c == 0xad)
+      if (c == WC_TC_TEXGEN_SPHERE_MAP || c == WC_TC_TEXGEN_REFLECTION_MAP)
          need_eye = true;
    }
    /* Slots and bounds.  All three IT rows are declared whenever the normal
@@ -9811,9 +9811,9 @@ wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
 
          if (c == 0xab)
             pred = sph[j];
-         else if (c == 0xad)
+         else if (c == WC_TC_TEXGEN_REFLECTION_MAP)
             pred = r[j];
-         else if (c == 0xac)
+         else if (c == WC_TC_TEXGEN_NORMAL_MAP)
             pred = np[j];
          else
             pred = cur[j];

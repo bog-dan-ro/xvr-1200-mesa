@@ -1128,7 +1128,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->lighting.enabled && cs->lighting_supported &&
        wildcat_cs_complex_form(cs))
       execute_function = (cs->cull.enabled || cs->lighting.two_sided) ?
-         0x22 : 0x20;
+         WC_TC_EXEC_STR_CULL : WC_TC_EXEC_STR;
    /*
     * ABI 1.50: a texgen draw takes the complex routine class -- one unit
     * with any texgen sets vertex-state mask bit 0x80, so 0x20, or 0x22
@@ -1152,7 +1152,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->cull.polygon_front != WC3C_POLYGON_FILL ||
           cs->cull.polygon_back != WC3C_POLYGON_FILL)
          return -1;
-      execute_function = cs->cull.enabled ? 0x22 : 0x20;
+      execute_function = cs->cull.enabled ? WC_TC_EXEC_STR_CULL : WC_TC_EXEC_STR;
    }
    /*
     * ABI 1.51: the native n-gon classes, held to the wc3dngon-measured
