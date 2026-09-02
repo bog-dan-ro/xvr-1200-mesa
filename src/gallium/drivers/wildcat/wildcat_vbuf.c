@@ -1255,10 +1255,13 @@ wildcat_native_mode(void)
    static int cached = -1;
 
    if (cached < 0) {
-      long value = debug_get_num_option("WILDCAT_NATIVE", 0);
+      /* Native draw submission is the default: a bare glxinfo/glxgears must
+       * reach the hardware.  WILDCAT_NATIVE=0 keeps the softpipe bootstrap
+       * for A/Bs; 2 is the bring-up stretch mode. */
+      long value = debug_get_num_option("WILDCAT_NATIVE", WILDCAT_NATIVE_ON);
 
       if (value < WILDCAT_NATIVE_OFF || value > WILDCAT_NATIVE_FORCE)
-         value = WILDCAT_NATIVE_OFF;
+         value = WILDCAT_NATIVE_ON;
       cached = (int)value;
    }
    return (enum wildcat_native_mode)cached;
@@ -1889,6 +1892,28 @@ wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
       return false;
    return fb->width == sw && fb->height == sh;
+}
+
+/* A window-system drawable smaller than the screen: its colour attachment
+ * carries a display-class bind and it is not the scanout itself.  These are
+ * the drawables whose band must live in the hidden image (ABI 1.55). */
+static bool
+wildcat_vbuf_fb_is_windowed_display(struct wildcat_vbuf_render *wvr,
+                                    const struct pipe_framebuffer_state *fb)
+{
+   const struct pipe_resource *color;
+   unsigned sw, sh;
+
+   if (wildcat_native_mode() != WILDCAT_NATIVE_ON || !fb || !fb->nr_cbufs)
+      return false;
+   color = fb->cbufs[0].texture;
+   if (!color ||
+       !(color->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
+       wildcat_vbuf_fb_is_offscreen(wvr, fb))
+      return false;
+   if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
+      return false;
+   return fb->width != sw || fb->height != sh;
 }
 
 static bool
@@ -14428,6 +14453,17 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    else {
       (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
       target_bound = false;
+      /*
+       * ABI 1.55: a WINDOWED window-system drawable draws its band into
+       * the hidden image from its very first draw, so the desktop never
+       * shows the ghost copy at (0,0).  Asked at bind, not at end of
+       * frame: the first frame is the one a screenshot catches.  The
+       * fullscreen (scanout-sized) case keeps its own end-of-frame
+       * exclusive request, and an FBO bind above releases everything
+       * through wildcat_cs_set_target(offscreen).
+       */
+      if (wildcat_vbuf_fb_is_windowed_display(wvr, fb))
+         (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
    }
 
    /* Unlike ordinary windows, the resolver must target a hidden image from
@@ -14948,8 +14984,13 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
        * fullscreen-exclusive case the kernel can alternate images for.
        * The call is idempotent, so this costs an ioctl once, not per frame.
        */
-      wildcat_cs_set_double_buffer(&wvr->cs,
-                                   wildcat_vbuf_fb_is_scanout(wvr));
+      if (wildcat_vbuf_fb_is_scanout(wvr))
+         wildcat_cs_set_double_buffer(&wvr->cs, true);
+      else if (wildcat_vbuf_fb_is_windowed_display(wvr,
+                                                  &wvr->softpipe->framebuffer))
+         (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
+      else
+         wildcat_cs_set_double_buffer(&wvr->cs, false);
       wildcat_drops.last_frame_end = os_time_get_nano();
    } else {
       {
