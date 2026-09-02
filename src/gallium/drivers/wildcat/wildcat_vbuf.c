@@ -491,6 +491,16 @@ struct wc_vs_semantics {
    uint32_t texgen_codes;
    bool texgen_normalize;
    bool texgen_rescale;
+   /*
+    * A21: whether the LIGHTING normal is wrapped in normalize, read exactly
+    * from the frsq instructions instead of inferred from "an frsq exists"
+    * -- a positional-light program normalizes its light vector too, so the
+    * marker alone cannot tell GL_NORMALIZE there.  `known` is true only when
+    * EVERY frsq in the program was classified (a normal wrap, or a light
+    * vector's); an unclassified one leaves the old marker in charge.
+    */
+   bool lit_normal_wrap_known;
+   bool lit_normal_normalized;
    /* Each matrix ROW is its own uniform (ffvertex load_state_mat4 registers
     * row i with firstrow == lastrow == i), so four slots per matrix. */
    int mvp_t[4], mv_t[4], mvinv[4];
@@ -783,6 +793,12 @@ struct wildcat_vbuf_render {
     */
    float lit_nm[9];
    unsigned lit_normal_mode;
+   /* A21: eye-space positions for position-dependent lighting under the
+    * CPU-normal form -- the modelview rows the packer applies, and the
+    * inverse the engine's transform is right-multiplied by. */
+   float lit_mv[12];
+   float lit_mvi[12];
+   bool lit_pos_eye;
    /* Each way holds a key and the maps recovered under it; see
     * WC_HWTL_CACHE_WAYS.  `hwtl_victim` is the round-robin replacement index and
     * `hwtl_fill` the entry the probe in flight will fill. */
@@ -7284,6 +7300,57 @@ wc_tg_is_sphere(const struct wc_vs_semantics *sem, nir_def *def,
  * channel j leaves the shader unrecognized (texgen_codes 0), and the draw
  * stays on the draw module.
  */
+/*
+ * A21: classify every frsq.  ffvertex normalizes exactly three kinds of
+ * vector: the lighting normal (GL_NORMALIZE -- after the inverse-transpose in
+ * the eye-space form, the raw attribute or the current-normal uniform in the
+ * object-space one), a positional light's vector VP = L - P, and the half
+ * vector VP + (0,0,1); the latter two are fadd/fsub-rooted.  Anything else
+ * leaves `known` false, and the callers that need certainty refuse.
+ */
+static void
+wc_vs_normal_wrap_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
+{
+   bool known = true, normalized = false;
+
+   nir_foreach_function_impl(impl, (nir_shader *)nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            nir_alu_instr *rs, *d3;
+            nir_def *a, *b;
+            nir_instr *root;
+
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            rs = nir_instr_as_alu(instr);
+            if (rs->op != nir_op_frsq)
+               continue;
+            d3 = wc_tg_as_alu(rs->src[0].src.ssa, nir_op_fdot3);
+            a = d3 ? wc_tg_src_vec(d3, 0, 3) : NULL;
+            b = d3 ? wc_tg_src_vec(d3, 1, 3) : NULL;
+            if (!a || a != b) {
+               known = false;
+               continue;
+            }
+            if (wc_tg_is_n3_core(sem, a) ||
+                wc_tg_is_input(a, sem->in_normal) ||
+                wc_tg_is_ubo_slot(a, sem->cur_normal)) {
+               normalized = true;
+               continue;
+            }
+            root = nir_def_instr(a);
+            if (root->type == nir_instr_type_alu &&
+                (nir_instr_as_alu(root)->op == nir_op_fadd ||
+                 nir_instr_as_alu(root)->op == nir_op_fsub))
+               continue;	/* a light vector or a half vector */
+            known = false;
+         }
+      }
+   }
+   sem->lit_normal_wrap_known = known;
+   sem->lit_normal_normalized = normalized;
+}
+
 static void
 wc_vs_texgen_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
 {
@@ -7597,6 +7664,8 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
     * texgen draw could not even be probed.
     */
    wc_vs_texgen_capture(sem, nir);
+   if (sem->lit)
+      wc_vs_normal_wrap_capture(sem, nir);
 }
 
 static struct wc_vs_semantics *
@@ -8233,7 +8302,8 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                            const float *c, unsigned nvec4, bool complex_ok,
                            struct wc3c_lighting_state *out,
                            float nm_out[9], unsigned *normal_mode,
-                           const char **why)
+                           float mv_out[12], float mvi_out[12],
+                           bool *pos_eye, const char **why)
 {
    unsigned i, n = 0;
    bool amb_tracked = false, dif_tracked = false, spec_tracked = false;
@@ -8389,11 +8459,65 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             *why = "eye-space lighting without the full inverse-transpose";
             return false;
          }
-         if (sem->positional || sem->attenuated || sem->spot) {
-            *why = "a positional, attenuated or spot light under a "
-                   "non-isotropic modelview (the engine's eye position "
-                   "comes from its own modelview register)";
-            return false;
+         bool pos_form = sem->positional || sem->attenuated || sem->spot;
+         bool unit = gl_normalize;
+
+         if (pos_form) {
+            /*
+             * A21: a position-dependent light under the eye-space form.
+             * The engine takes the light vector from the vertex POSITION it
+             * is handed, so the packer hands it the EYE-space position
+             * (MV x P) and the engine's transform becomes the projection
+             * (hw x MV^-1): light position, attenuation distance and normal
+             * then all live in one frame, exactly as GL computes them, and
+             * no engine matrix register is involved.  Needs the modelview
+             * rows and an exact GL_NORMALIZE reading -- the frsq marker is
+             * ambiguous here (see wc_vs_normal_wrap_capture).
+             */
+            float rinv[9], t[3];
+            unsigned r3, c3;
+
+            if (!sem->lit_normal_wrap_known) {
+               *why = "a positional light under a non-isotropic modelview "
+                      "whose GL_NORMALIZE state cannot be read exactly";
+               return false;
+            }
+            for (r2 = 0; r2 < 3; r2++)
+               if (sem->mv_t[r2] < 0 || !WC_HAVE(sem->mv_t[r2])) {
+                  *why = "a positional light under a non-isotropic "
+                         "modelview without the modelview rows";
+                  return false;
+               }
+            if (sem->mv_t[3] >= 0 && WC_HAVE(sem->mv_t[3])) {
+               const float *r = WC_SLOT(sem->mv_t[3]);
+
+               if (fabsf(r[0]) > 1e-6f || fabsf(r[1]) > 1e-6f ||
+                   fabsf(r[2]) > 1e-6f || fabsf(r[3] - 1.0f) > 1e-6f) {
+                  *why = "a projective modelview under positional lighting";
+                  return false;
+               }
+            }
+            for (r2 = 0; r2 < 3; r2++) {
+               const float *row = WC_SLOT(sem->mv_t[r2]);
+
+               memcpy(&mv_out[r2 * 4], row, 4 * sizeof(float));
+               t[r2] = row[3];
+            }
+            /* MV^-1 = [R^-1 | -R^-1 t]; the inverse-transpose rows are
+             * R^-1's columns. */
+            for (r3 = 0; r3 < 3; r3++)
+               for (c3 = 0; c3 < 3; c3++)
+                  rinv[r3 * 3 + c3] = WC_SLOT(sem->mvinv[c3])[r3];
+            for (r3 = 0; r3 < 3; r3++) {
+               mvi_out[r3 * 4 + 0] = rinv[r3 * 3 + 0];
+               mvi_out[r3 * 4 + 1] = rinv[r3 * 3 + 1];
+               mvi_out[r3 * 4 + 2] = rinv[r3 * 3 + 2];
+               mvi_out[r3 * 4 + 3] = -(rinv[r3 * 3 + 0] * t[0] +
+                                       rinv[r3 * 3 + 1] * t[1] +
+                                       rinv[r3 * 3 + 2] * t[2]);
+            }
+            unit = sem->lit_normal_normalized;
+            *pos_eye = true;
          }
          for (r2 = 0; r2 < 3; r2++) {
             const float *row = WC_SLOT(sem->mvinv[r2]);
@@ -8403,14 +8527,13 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             nm_out[r2 * 3 + 2] = row[2];
          }
          /* GL_RESCALE_NORMAL scales after the transform; fold it in. */
-         if (!gl_normalize && WC_HAVE(sem->normal_scale)) {
+         if (!unit && WC_HAVE(sem->normal_scale)) {
             float sc = WC_SLOT(sem->normal_scale)[0];
 
             for (r2 = 0; r2 < 9; r2++)
                nm_out[r2] *= sc;
          }
-         *normal_mode = gl_normalize ? WC_LIT_N_XFORM_UNIT :
-                                       WC_LIT_N_XFORM;
+         *normal_mode = unit ? WC_LIT_N_XFORM_UNIT : WC_LIT_N_XFORM;
          light_to_object = false;
          eye_cpu_normal = true;
       }
@@ -8692,8 +8815,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * (register 27 bit 0) -- an exact identity for unit normals, and the
     * guard that keeps a GL_NORMALIZE the frsq detector cannot see beside
     * these forms from mis-lighting. */
-   if (sem->positional || sem->attenuated || sem->spot ||
-       out->local_viewer)
+   if ((sem->positional || sem->attenuated || sem->spot ||
+        out->local_viewer) &&
+       /* A21: under the CPU-normal form the packer's normal is final;
+        * the engine's rsqrt would re-scale a deliberately non-unit one. */
+       !eye_cpu_normal)
       out->normalize = 1;
 
 
@@ -10235,6 +10361,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * draw always sends the raw normal -- its transform is the engine's own
     * normal-matrix register). */
    unsigned lit_normal_mode = WC_LIT_N_RAW;
+   bool pos_eye = false;	/* A21: positions leave the packer in eye space */
    /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
    uint32_t texgen_codes = 0;
    struct wildcat_vbuf_map map;
@@ -10677,12 +10804,15 @@ probed:
          &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
       const char *why = "lighting";
 
+      wvr->lit_pos_eye = false;
       if (!cb->ptr || !cb->size ||
           !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u,
                                       wvr->cs.lighting_complex_supported &&
                                       wildcat_lighting_complex_enabled(),
                                       &light, wvr->lit_nm,
-                                      &wvr->lit_normal_mode, &why)) {
+                                      &wvr->lit_normal_mode, wvr->lit_mv,
+                                      wvr->lit_mvi, &wvr->lit_pos_eye,
+                                      &why)) {
          wildcat_hwtl_fallback(wvr, why);
          return false;
       }
@@ -10734,6 +10864,7 @@ probed:
          normal_scale = ((const float *)cb->ptr)[sem->normal_scale * 4];
       lit_attr = sem->in_normal >= 0;
       lit_normal_mode = wvr->lit_normal_mode;
+      pos_eye = wvr->lit_pos_eye;
       /* The transform already carries GL_RESCALE_NORMAL's factor. */
       if (lit_normal_mode != WC_LIT_N_RAW)
          normal_scale = 1.0f;
@@ -11098,6 +11229,28 @@ probed:
    for (j = 0; j < 3; j++)
       hw[12 + j] = pos.a[3][j];
    hw[15] = pos.a[3][3] + pos.bias[3];
+   if (pos_eye) {
+      /*
+       * A21: the packer hands the engine MV x P, so the engine's transform
+       * is hw x MV^-1 -- the same clip-space result, from an eye-space
+       * vertex.  A 2D attribute has no probed z column to carry through
+       * the product, so it stays on the CPU.
+       */
+      float t[16];
+
+      if (pos_is_2d) {
+         wildcat_hwtl_fallback(wvr, "eye-space positional lighting with a "
+                               "2D position attribute");
+         return false;
+      }
+      for (i = 0; i < 4; i++)
+         for (j = 0; j < 4; j++)
+            t[i * 4 + j] = hw[i * 4 + 0] * wvr->lit_mvi[0 * 4 + j] +
+                           hw[i * 4 + 1] * wvr->lit_mvi[1 * 4 + j] +
+                           hw[i * 4 + 2] * wvr->lit_mvi[2 * 4 + j] +
+                           (j == 3 ? hw[i * 4 + 3] : 0.0f);
+      memcpy(hw, t, sizeof(hw));
+   }
    if (pos_is_2d) {
       /* z is fetched as 0, so its column can never contribute. */
       for (i = 0; i < 4; i++)
@@ -11596,10 +11749,23 @@ probed:
 
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
                goto unsupported_format;
-            wildcat_pack_float(&o[stride - 3], in[0]);
-            wildcat_pack_float(&o[stride - 2], in[1]);
-            wildcat_pack_float(&o[stride - 1],
-                               pos_is_2d ? 0.0f : in[2]);
+            if (pos_eye) {
+               /* A21: the eye-space position, MV x (x, y, z, 1). */
+               const float *m = wvr->lit_mv;
+               float x = in[0], y = in[1], z = in[2];
+
+               wildcat_pack_float(&o[stride - 3],
+                                  m[0] * x + m[1] * y + m[2] * z + m[3]);
+               wildcat_pack_float(&o[stride - 2],
+                                  m[4] * x + m[5] * y + m[6] * z + m[7]);
+               wildcat_pack_float(&o[stride - 1],
+                                  m[8] * x + m[9] * y + m[10] * z + m[11]);
+            } else {
+               wildcat_pack_float(&o[stride - 3], in[0]);
+               wildcat_pack_float(&o[stride - 2], in[1]);
+               wildcat_pack_float(&o[stride - 1],
+                                  pos_is_2d ? 0.0f : in[2]);
+            }
          }
       }
       wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
