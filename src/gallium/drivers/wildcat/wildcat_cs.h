@@ -176,6 +176,8 @@ struct wildcat_cs {
     */
    bool ngon_supported;
    uint32_t ngon;
+   /* ABI 1.52: the kernel takes separate specular's four words. */
+   bool separate_specular_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;

@@ -254,6 +254,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_TEXGEN) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
+   cs->separate_specular_supported =
+      (features & DRM_WILDCAT_FEATURE_SEPARATE_SPECULAR) != 0;
    /* ABI 1.50: registers 110..113 have no enable bit of their own (register
     * 51's 0xa0 makes them inert, but the persistent-register rule stands:
     * arm the tracker so the first textured block of every context restores
@@ -1126,7 +1128,15 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->clip.enabled || fragment->fog ||
           cs->texture1.enabled ||
           (cs->texture.enabled &&
-           cs->texture.target != WC3C_TEX_TARGET_2D))
+           cs->texture.target != WC3C_TEX_TARGET_2D) ||
+          /* ABI 1.52: separate specular only inside its measured envelope
+           * -- one 2D unit, FILL faces, single-sided; the four words the
+           * emitters then send are refused by the kernel as any subset. */
+          (cs->lighting.separate_specular &&
+           (!cs->separate_specular_supported || !cs->texture.enabled ||
+            cs->lighting.two_sided ||
+            cs->cull.polygon_front != WC3C_POLYGON_FILL ||
+            cs->cull.polygon_back != WC3C_POLYGON_FILL)))
          return -1;
       /* ABI 1.48: a complex form (two or more lights, positional or
        * attenuated) needs routine 0x20 / 0x22, which an old kernel does
@@ -1239,6 +1249,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       textured.texture_units = wildcat_cs_units(cs);
       textured.polygon_front = cs->cull.polygon_front;
       textured.polygon_back = cs->cull.polygon_back;
+      textured.separate_specular = cs->lighting.enabled &&
+                                   cs->lighting_supported &&
+                                   cs->lighting.separate_specular;
       wc3c_emit_texture_state_units(&cs->stream, &cs->texture,
                                     cs->texture1.enabled ? &cs->texture1 : NULL,
                                     &textured, &cs->primitive_raster);
@@ -1324,6 +1337,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       /* ABI 1.43: the same five words the state and texture blocks sent. */
       textured.polygon_front = cs->cull.polygon_front;
       textured.polygon_back = cs->cull.polygon_back;
+      /* ABI 1.52: and the same separate-specular bits (shared registers). */
+      textured.separate_specular = cs->lighting.enabled &&
+                                   cs->lighting_supported &&
+                                   cs->lighting.separate_specular;
       /*
        * ABI 1.34.  CG_DLCTRL has no enable bit, so the ROP stays latched across
        * submissions and the frame that turns logic op off has to say so once --

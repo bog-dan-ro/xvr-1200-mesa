@@ -373,6 +373,9 @@ struct wildcat_texenv_program {
    uint32_t base_format;
    int env_color_slot;
    int primary_color_slot;
+   /* ABI 1.52: GL_MODULATE with GL_SEPARATE_SPECULAR_COLOR -- st adds the
+    * COLOR[1] varying after the environment (wildcat_vbuf_texenv_sepspec). */
+   bool separate_specular;
 };
 
 /*
@@ -841,6 +844,8 @@ struct wildcat_vbuf_render {
     * Set by wildcat_vbuf_sync_texture, which runs first.
     */
    int texenv_primary_slot;
+   /* ABI 1.52: the bound environment is the separate-specular MODULATE. */
+   bool texenv_separate_specular;
    /* The two-unit REPLACE form's folded alpha: >= 0 names the FS constant
     * slot whose .w is the draw's whole colour, as (1,1,1,A).  The program
     * reads no vertex/current colour, so the pack loop must NOT either. */
@@ -4655,6 +4660,166 @@ wildcat_tgsi_writes(const struct tgsi_full_instruction *inst, unsigned mask)
           inst->Dst[0].Register.WriteMask == mask;
 }
 
+/*
+ * ABI 1.52: GL_MODULATE with GL_SEPARATE_SPECULAR_COLOR, exactly as st builds
+ * it (SOFTPIPE_DEBUG=fs on the host, 2026-09-02):
+ *
+ *   [MOV Tc, IN[tex]]            the optional coordinate copy
+ *   TEX/TXP T0, Tc|IN, SAMP[u], 2D
+ *   MOV T1.xyz, IN[COLOR1]
+ *   MOV T1.w, IMM[0]             (0,0,0,0)
+ *   MAD OUT[0], T0, IN[COLOR0], T1
+ *   END
+ *
+ * i.e. texel x primary + (secondary, 0): the modulate over RGBA with the
+ * specular added after it -- which is what the engine does with the four
+ * separate-specular words, so the program is recognized as MODULATE/RGBA
+ * with the flag set and the draw path arms those words.  Anything else
+ * reading COLOR[1] keeps diverting.
+ */
+static bool
+wildcat_vbuf_texenv_sepspec_program(const struct sp_fragment_shader_variant *fs,
+                                    unsigned texture_unit,
+                                    struct wildcat_texenv_program *out)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   unsigned instruction = 0, i;
+   int primary = -1, secondary = -1, t0 = -1, t1 = -1, tc = -1;
+   bool match = true, imm_zero = false;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != (1u << texture_unit) ||
+       info->immediate_count != 1 || info->uses_kill || info->writes_z ||
+       (info->const_buffers_declared & ~1u) ||
+       (info->num_instructions != 5 && info->num_instructions != 6) ||
+       info->opcode_count[TGSI_OPCODE_TEX] +
+             info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
+       info->opcode_count[TGSI_OPCODE_MOV] !=
+             (info->num_instructions == 6 ? 3u : 2u) ||
+       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+   for (i = 0; i < info->num_inputs; i++) {
+      if (info->input_semantic_name[i] != TGSI_SEMANTIC_COLOR)
+         continue;
+      if (info->input_semantic_index[i] == 0)
+         primary = (int)i;
+      else if (info->input_semantic_index[i] == 1)
+         secondary = (int)i;
+   }
+   if (primary < 0 || secondary < 0)
+      return false;
+
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (match && !tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+      const struct tgsi_instruction *op;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type == TGSI_TOKEN_TYPE_IMMEDIATE) {
+         const struct tgsi_full_immediate *im = &parse.FullToken.FullImmediate;
+
+         imm_zero = true;
+         for (i = 0; i < 4; i++)
+            if (im->u[i].Uint != 0)
+               imm_zero = false;
+         continue;
+      }
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      op = &inst->Instruction;
+      if (instruction == 0 && op->Opcode == TGSI_OPCODE_MOV &&
+          info->num_instructions == 6) {
+         match = op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT;
+         tc = inst->Dst[0].Register.Index;
+         instruction++;
+         continue;
+      }
+      switch (instruction - (info->num_instructions == 6 ? 1u : 0u)) {
+      case 0:
+         match = (op->Opcode == TGSI_OPCODE_TEX ||
+                  op->Opcode == TGSI_OPCODE_TXP) && op->Texture &&
+                 inst->Texture.Texture == TGSI_TEXTURE_2D &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 inst->Src[1].Register.File == TGSI_FILE_SAMPLER &&
+                 inst->Src[1].Register.Index == (int)texture_unit &&
+                 (tc < 0 ? inst->Src[0].Register.File == TGSI_FILE_INPUT :
+                           wildcat_tgsi_is_temp(&inst->Src[0], tc));
+         t0 = inst->Dst[0].Register.Index;
+         break;
+      case 1:
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index != t0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZ &&
+                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[0].Register.Index == secondary &&
+                 inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
+                 inst->Src[0].Register.SwizzleY == TGSI_SWIZZLE_Y &&
+                 inst->Src[0].Register.SwizzleZ == TGSI_SWIZZLE_Z &&
+                 !inst->Src[0].Register.Negate &&
+                 !inst->Src[0].Register.Absolute;
+         t1 = inst->Dst[0].Register.Index;
+         break;
+      case 2:
+         match = op->Opcode == TGSI_OPCODE_MOV &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
+                 inst->Dst[0].Register.Index == t1 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
+                 inst->Src[0].Register.File == TGSI_FILE_IMMEDIATE &&
+                 inst->Src[0].Register.Index == 0;
+         break;
+      case 3:
+         match = op->Opcode == TGSI_OPCODE_MAD && !op->Saturate &&
+                 op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
+                 inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+                 inst->Dst[0].Register.Index == 0 &&
+                 inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+                 wildcat_tgsi_is_temp(&inst->Src[0], t0) &&
+                 wildcat_tgsi_src_xyzw(&inst->Src[0]) &&
+                 inst->Src[1].Register.File == TGSI_FILE_INPUT &&
+                 inst->Src[1].Register.Index == primary &&
+                 wildcat_tgsi_src_xyzw(&inst->Src[1]) &&
+                 wildcat_tgsi_is_temp(&inst->Src[2], t1) &&
+                 wildcat_tgsi_src_xyzw(&inst->Src[2]) &&
+                 !inst->Src[0].Register.Negate &&
+                 !inst->Src[1].Register.Negate &&
+                 !inst->Src[2].Register.Negate;
+         break;
+      case 4:
+         match = op->Opcode == TGSI_OPCODE_END;
+         break;
+      default:
+         match = false;
+         break;
+      }
+      instruction++;
+   }
+   tgsi_parse_free(&parse);
+   if (!match || !imm_zero || instruction != info->num_instructions)
+      return false;
+   out->env_mode = WC3C_TEXENV_MODULATE;
+   out->base_format = WC3C_TEX_BASE_RGBA;
+   out->env_color_slot = -1;
+   out->primary_color_slot = -1;
+   out->separate_specular = true;
+   return true;
+}
+
 static bool
 wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
                             unsigned texture_unit,
@@ -4671,6 +4836,9 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
+   out->separate_specular = false;
+   if (info->immediate_count == 1)
+      return wildcat_vbuf_texenv_sepspec_program(fs, texture_unit, out);
    if (info->processor != MESA_SHADER_FRAGMENT ||
        info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
@@ -6221,6 +6389,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    wvr->texture_unit[0] = 0;
    wvr->texture_unit[1] = 1;
    wvr->texenv_primary_slot = -1;
+   wvr->texenv_separate_specular = false;
    wvr->two_unit_rgb_slot = -1;
    wvr->two_unit_alpha_slot = -1;
 
@@ -6356,6 +6525,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
       env_mode = texenv.env_mode;
       base_format = texenv.base_format;
       wvr->texenv_primary_slot = texenv.primary_color_slot;
+      wvr->texenv_separate_specular = texenv.separate_specular;
       if (texenv.env_color_slot >= 0 &&
           !wildcat_vbuf_texenv_color(wvr, texenv.env_color_slot, &env_color))
          texenv_ok = false;
@@ -8330,6 +8500,22 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * wrong here and must refuse. */
    bool eye_cpu_normal = false;
    /*
+    * The LOCAL-VIEWER shape, read early because the eye-space form below
+    * needs it: a shiny (mat[8]) lit program where some directional light
+    * has no half-vector slot -- Mesa computes the half per vertex from the
+    * eye position instead of publishing it.
+    */
+   bool lv_shape_early = sem->mat[8] >= 0;
+
+   if (lv_shape_early) {
+      bool any = false;
+
+      for (i = 0; i < WC_VS_SEM_LIGHTS; i++)
+         if (sem->light_pos[i] >= 0 && sem->light_half[i] < 0)
+            any = true;
+      lv_shape_early = any;
+   }
+   /*
     * A19/ABI 1.52: what the frsq marker means HERE.  sem->normalize is "the
     * program contains an frsq", which a texgen program does anyway -- its
     * eye vector and its sphere denominator are both normalized.  When the
@@ -8459,7 +8645,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             *why = "eye-space lighting without the full inverse-transpose";
             return false;
          }
-         bool pos_form = sem->positional || sem->attenuated || sem->spot;
+         /* A22: the local viewer is position-dependent too -- the engine
+          * puts the viewer at the origin of the space it is handed, which
+          * with eye-space positions IS the eye. */
+         bool pos_form = sem->positional || sem->attenuated || sem->spot ||
+                         lv_shape_early;
          bool unit = gl_normalize;
 
          if (pos_form) {
@@ -8597,26 +8787,20 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * viewer at the OBJECT-space origin, which matches GL exactly only
     * while the modelview carries no translation.
     */
-   lv_shape = sem->mat[8] >= 0;
-   if (lv_shape) {
-      bool any = false;
-
-      for (i = 0; i < WC_VS_SEM_LIGHTS; i++)
-         if (sem->light_pos[i] >= 0 && sem->light_half[i] < 0)
-            any = true;
-      lv_shape = any;
-   }
-   /* A19: never under the anisotropic form -- the engine's viewer sits at
-    * the origin of the space its own modelview register describes, which
-    * there is the OBJECT space the eye-space normals no longer live in. */
-   lv_ok = lv_shape && complex_ok && !eye_cpu_normal &&
+   lv_shape = lv_shape_early;
+   /* A19 refused this under the anisotropic form: the engine's viewer sits
+    * at the origin of the space it is handed, and that was object space.
+    * A22 hands it EYE-space positions there (*pos_eye), so the origin is the
+    * eye and the engine's own half vector is GL's. */
+   lv_ok = lv_shape && complex_ok && (!eye_cpu_normal || *pos_eye) &&
            (!light_to_object ||
             (fabsf(mv_col[3][0]) <= 1e-4f &&
              fabsf(mv_col[3][1]) <= 1e-4f &&
              fabsf(mv_col[3][2]) <= 1e-4f));
    if (lv_shape && !lv_ok) {
       *why = eye_cpu_normal ?
-             "GL_LIGHT_MODEL_LOCAL_VIEWER under a non-isotropic modelview" :
+             "GL_LIGHT_MODEL_LOCAL_VIEWER under a non-isotropic modelview "
+             "without the eye-space position route" :
              "GL_LIGHT_MODEL_LOCAL_VIEWER under a translated modelview (the "
              "engine's viewer sits at the object-space origin)";
       return false;
@@ -10865,9 +11049,34 @@ probed:
       lit_attr = sem->in_normal >= 0;
       lit_normal_mode = wvr->lit_normal_mode;
       pos_eye = wvr->lit_pos_eye;
+      /*
+       * ABI 1.52: GL_SEPARATE_SPECULAR_COLOR.  The fragment program adds
+       * COLOR[1] after the environment; the engine does the same once the
+       * four vendor words are sent (wc3dspec rung D), so a lit, single
+       * 2D-unit, smooth, FILL draw arms them.  Anything else with that
+       * program stays on the draw module, where COLOR[1] is real.
+       */
+      if (wvr->texenv_separate_specular) {
+         if (!wvr->cs.separate_specular_supported || !textured ||
+             units != 1 || rast->flatshade ||
+             wvr->cs.texture.target != WC3C_TEX_TARGET_2D ||
+             light.two_sided) {
+            wildcat_hwtl_fallback(wvr, "separate specular outside its "
+                                  "envelope (one 2D unit, smooth, "
+                                  "single-sided)");
+            return false;
+         }
+         light.separate_specular = 1;
+      }
       /* The transform already carries GL_RESCALE_NORMAL's factor. */
       if (lit_normal_mode != WC_LIT_N_RAW)
          normal_scale = 1.0f;
+   }
+   if (!lit && wvr->texenv_separate_specular) {
+      /* ABI 1.52: COLOR[1] here is glSecondaryColor, which no native path
+       * carries -- the draw module does it. */
+      wildcat_hwtl_fallback(wvr, "a secondary colour without lighting");
+      return false;
    }
    /*
     * ABI 1.50: the texgen path.  The probe verified the recognized shape
@@ -12234,6 +12443,15 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       stencil_depth_equal = uses_stencil && uses_depth && dsa &&
                             dsa->depth_func == PIPE_FUNC_EQUAL;
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
+      /* ABI 1.52: the separate-specular MODULATE program is the one COLOR[1]
+       * reader the engine can run -- the lit hardware path arms the four
+       * words, and a draw that falls back renders it on the draw module. */
+      if (second_color) {
+         struct wildcat_texenv_program t;
+
+         if (wildcat_vbuf_texenv_sepspec_program(sp->fs_variant, 0, &t))
+            second_color = false;
+      }
       /*
        * C3 (GL 1.3 closure): a cube sampler asking for mipmapped
        * minification.  There is no vendor mipmapped-cube hardware path --
