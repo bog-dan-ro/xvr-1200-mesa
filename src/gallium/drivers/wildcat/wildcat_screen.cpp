@@ -172,6 +172,17 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->device_id = drm_info ? drm_info->pci_device_id : 0x07a2;
    caps->accelerated = wildcat_native_mode() != WILDCAT_NATIVE_OFF;
 
+   /* The native texture allocator uses the mirrored pool reported by DRM.
+    * Softpipe's inherited video_memory and free-memory query instead describe
+    * host RAM.  Report the addressable texture budget used by GL applications
+    * and decline free-memory extensions until this driver has a pool-aware
+    * query; see docs/01-hardware-overview.md section 1.5. */
+   if (caps->accelerated && drm_info) {
+      caps->video_memory = (unsigned)(drm_info->tex_pool_bytes >> 20);
+      caps->query_memory_info = false;
+      screen->query_memory_info = nullptr;
+   }
+
    /*
     * Wildcat is a fixed-function OpenGL 1.x device.  Softpipe's shader
     * support is an implementation detail used by Mesa's state tracker; it
