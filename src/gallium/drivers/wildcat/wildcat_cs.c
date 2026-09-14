@@ -226,12 +226,14 @@ wildcat_cs_arena_words(void)
 
 void
 wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
-                const struct drm_wildcat_get_info *info)
+                const struct drm_wildcat_get_info *info,
+                struct wildcat_hidden_lease *hidden_lease)
 {
    uint64_t features = info->features;
 
    memset(cs, 0, sizeof(*cs));
    cs->drm_fd = drm_fd;
+   cs->hidden_lease = hidden_lease;
    /* Zero from a pre-1.13 kernel, whose bounce was 1 MiB. */
    cs->max_texture_bytes = info->max_texture_bytes ?
       info->max_texture_bytes : (1u << 20) - 0x300u;
@@ -858,6 +860,8 @@ wildcat_cs_fini(struct wildcat_cs *cs)
     * now legal and restores IMAGE0 before dropping the owner. */
    if (cs->double_buffered)
       (void)wildcat_cs_set_double_buffer(cs, false);
+   if (cs->hidden_draw)
+      (void)wildcat_cs_set_hidden_draw(cs, false);
    if (cs->bo_map) {
       munmap(cs->bo_map, cs->bo_map_size);
       cs->bo_map = NULL;
@@ -2334,11 +2338,13 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
    struct drm_wildcat_submit submit = {0};
    int ret;
 
+   if (cs->hidden_draw) {
+      if (wildcat_cs_set_hidden_draw(cs, false))
+         return -1;
+   }
    if (!cs->double_buffer_supported)
       return 0;
-   /* A disable while hidden is a real release (the kernel drops this file
-    * from its hidden table); an enable while hidden converts to ownership. */
-   if (cs->double_buffered == enable && !cs->hidden_draw)
+   if (cs->double_buffered == enable)
       return 0;
    if (!enable && cs->msaa_active && wildcat_cs_set_msaa(cs, false))
       return -1;
@@ -2351,7 +2357,19 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
    submit.size = sizeof(submit);
    submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
    submit.flags = enable ? DRM_WILDCAT_DOUBLE_BUFFER_ENABLE : 0;
+   /* A different context sharing this drm_file may still need IMAGE1 for
+    * windowed draws.  It cannot coexist with this context becoming the
+    * exclusive fullscreen owner on the same file. */
+   simple_mtx_lock(&cs->hidden_lease->mutex);
+   if (enable && cs->hidden_lease->refs) {
+      simple_mtx_unlock(&cs->hidden_lease->mutex);
+      errno = EBUSY;
+      return -1;
+   }
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+   if (!ret)
+      cs->hidden_lease->exclusive = enable;
+   simple_mtx_unlock(&cs->hidden_lease->mutex);
    if (ret) {
       /* Say it once: a kernel that cannot do this is not an error, and a
        * per-frame warning would bury everything else. */
@@ -2360,7 +2378,8 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
          mesa_logw("wildcat: double buffering unavailable (%s); rendering "
                    "single-buffered\n", strerror(errno));
       }
-      cs->double_buffer_supported = false;
+      if (errno == EOPNOTSUPP || errno == ENOTTY)
+         cs->double_buffer_supported = false;
       return ret;
    }
    cs->double_buffered = enable;
@@ -2372,17 +2391,44 @@ int
 wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
 {
    struct drm_wildcat_submit submit = {0};
+   struct wildcat_hidden_lease *lease = cs->hidden_lease;
    int ret;
 
-   if (!cs->hidden_draw_supported || cs->hidden_draw == enable)
+   if (cs->hidden_draw == enable)
       return 0;
-   if (!enable)
-      return wildcat_cs_set_double_buffer(cs, false);
+   if (enable && !cs->hidden_draw_supported) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
+   if (!enable) {
+      if (wildcat_cs_flush(cs))
+         return -1;
+      simple_mtx_lock(&lease->mutex);
+      if (lease->refs > 1) {
+         lease->refs--;
+         cs->hidden_draw = false;
+         simple_mtx_unlock(&lease->mutex);
+         return 0;
+      }
+      submit.size = sizeof(submit);
+      submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
+      ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
+      if (!ret) {
+         lease->refs = 0;
+         cs->hidden_draw = false;
+      }
+      simple_mtx_unlock(&lease->mutex);
+      return ret;
+   }
    /* The exclusive form owns the display; a fullscreen client keeps it. */
-   if (cs->double_buffered || cs->msaa_active)
-      return 0;
-   if (wildcat_cs_submit_disabled())
-      return 0;
+   if (cs->double_buffered || cs->msaa_active) {
+      errno = EBUSY;
+      return -1;
+   }
+   if (wildcat_cs_submit_disabled()) {
+      errno = EOPNOTSUPP;
+      return -1;
+   }
    /* It moves the draw image, so nothing may still be queued for the old one. */
    if (wildcat_cs_flush(cs))
       return -1;
@@ -2391,20 +2437,36 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
    submit.op = DRM_WILDCAT_SUBMIT_DOUBLE_BUFFER;
    submit.flags = DRM_WILDCAT_DOUBLE_BUFFER_ENABLE |
                   DRM_WILDCAT_DOUBLE_BUFFER_HIDDEN;
+   simple_mtx_lock(&lease->mutex);
+   if (lease->exclusive) {
+      simple_mtx_unlock(&lease->mutex);
+      errno = EBUSY;
+      return -1;
+   }
+   if (lease->refs) {
+      lease->refs++;
+      cs->hidden_draw = true;
+      simple_mtx_unlock(&lease->mutex);
+      return 0;
+   }
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
    if (ret) {
+      simple_mtx_unlock(&lease->mutex);
       /* -ENOSPC: the kernel's hidden table is full (a ninth windowed GL
-       * client); -EBUSY: an MSAA/accum owner elsewhere.  Both mean "draw
-       * on the displayed image as before", once. */
+       * client); -EBUSY: an MSAA/accum owner elsewhere.  The caller must
+       * divert its rendering to softpipe.  These failures are transient:
+       * another file can release the resource at any later frame boundary. */
       if (!cs->warned_double_buffer) {
          cs->warned_double_buffer = true;
          mesa_logw("wildcat: hidden-image windowed drawing unavailable (%s); "
-                   "the window's band stays on the displayed image\n",
+                   "rendering this drawable in software until acquisition "
+                   "succeeds\n",
                    strerror(errno));
       }
-      cs->hidden_draw_supported = false;
       return ret;
    }
+   lease->refs = 1;
+   simple_mtx_unlock(&lease->mutex);
    cs->hidden_draw = true;
    cs->double_buffered = false;
    return 0;

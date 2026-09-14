@@ -954,6 +954,7 @@ static struct {
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_stencil_depth_equal;
+   unsigned soft_hidden_unavailable;
    unsigned soft_owned_color;
    unsigned soft_owned_depth;
    unsigned untextured_draws;
@@ -1038,6 +1039,7 @@ static void wildcat_report_drops(void)
        !wildcat_drops.soft_texture_program && !wildcat_drops.soft_shader_depth &&
        !wildcat_drops.soft_samples_depth &&
        !wildcat_drops.soft_stencil_depth_equal &&
+       !wildcat_drops.soft_hidden_unavailable &&
        !wildcat_drops.soft_owned_color &&
        !wildcat_drops.soft_owned_depth)
       return;
@@ -1188,12 +1190,14 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_cube_mipmap ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_stencil_depth_equal ||
+       wildcat_drops.soft_hidden_unavailable ||
        wildcat_drops.soft_owned_color || wildcat_drops.soft_owned_depth ||
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
                 "texture-program=%u cube-mipmap=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
+                "hidden-unavailable=%u "
                 "sw-owned-color=%u "
                 "sw-owned-depth=%u; fog dropped on the draw module=%u\n",
                 wildcat_drops.soft_logicop, wildcat_drops.soft_stencil,
@@ -1206,6 +1210,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_stencil_depth_equal,
+                wildcat_drops.soft_hidden_unavailable,
                 wildcat_drops.soft_owned_color,
                 wildcat_drops.soft_owned_depth,
                 wildcat_drops.soft_fog_declined);
@@ -1975,6 +1980,7 @@ enum wildcat_vbuf_map_result {
    WC_MAP_TOO_BIG,		/* larger than the target, and not stretching */
    WC_MAP_OFFSCREEN_UNBOUND,	/* FBO must stay in softpipe */
    WC_MAP_MSAA_UNBOUND,		/* native store/resolver acquisition failed */
+   WC_MAP_HIDDEN_UNBOUND,	/* windowed GL has no hidden-image lease */
 };
 
 /*
@@ -2011,6 +2017,14 @@ wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
       map->sub_rect = true;
       return WC_MAP_OK;
    }
+
+   /* The screen's render image is device-global.  Without this file's
+    * hidden-draw lease, a window-sized target can move from IMAGE1 to the
+    * displayed IMAGE0 as other clients leave.  Its software resource is the
+    * only safe destination until acquisition succeeds. */
+   if (wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
+       !wvr->cs.hidden_draw)
+      return WC_MAP_HIDDEN_UNBOUND;
 
    if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
       return WC_MAP_NO_SCANOUT;
@@ -2054,6 +2068,8 @@ wildcat_vbuf_target(struct wildcat_vbuf_render *wvr,
    case WC_MAP_OK:
       return true;
    case WC_MAP_EMPTY:
+      return false;
+   case WC_MAP_HIDDEN_UNBOUND:
       return false;
    case WC_MAP_NO_SCANOUT:
       wildcat_drops.drops_framebuffer++;
@@ -13090,6 +13106,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool writes_stencil = wildcat_vbuf_draw_writes_stencil(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
+      bool hidden_unavailable =
+         wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
+         !wvr->cs.hidden_draw;
       bool software_depth = uses_depth && fb->zsbuf.texture &&
                             wvr->software_depth == fb->zsbuf.texture;
 
@@ -13195,7 +13214,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * the one reason that depends on whether the geometry path takes the
        * draw.
        */
-      other_divert = logicop || stencil || poly_stipple || second_color ||
+      other_divert = hidden_unavailable || logicop || stencil ||
+                     poly_stipple || second_color ||
                      blend_equation_split || texture_program || cube_mipmap ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
@@ -13268,6 +13288,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_samples_depth++;
          if (stencil_depth_equal)
             wildcat_drops.soft_stencil_depth_equal++;
+         if (hidden_unavailable)
+            wildcat_drops.soft_hidden_unavailable++;
          if (software_color)
             wildcat_drops.soft_owned_color++;
          if (software_depth)
@@ -14462,8 +14484,19 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
        * exclusive request, and an FBO bind above releases everything
        * through wildcat_cs_set_target(offscreen).
        */
-      if (wildcat_vbuf_fb_is_windowed_display(wvr, fb))
+      if (wildcat_vbuf_fb_is_windowed_display(wvr, fb)) {
+         /* A fullscreen owner that shrank its drawable must relinquish
+          * exclusive presentation before it may claim the shared hidden
+          * image.  A failed release leaves hidden_draw false, and the
+          * software gate below keeps the new window safe. */
+         if (wvr->cs.double_buffered)
+            (void)wildcat_cs_set_double_buffer(&wvr->cs, false);
          (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
+      } else if (wvr->cs.hidden_draw) {
+         /* The file stays open after a drawable changes size or a context
+          * changes target; release its table slot at that transition. */
+         (void)wildcat_cs_set_hidden_draw(&wvr->cs, false);
+      }
    }
 
    /* Unlike ordinary windows, the resolver must target a hidden image from
@@ -14706,7 +14739,9 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
    uint32_t zx, zy;
    int fbh, src_top, dst_top;
 
-   if (!wvr->cs.copy_supported)
+   if (!wvr->cs.copy_supported ||
+       (wildcat_vbuf_fb_is_windowed_display(
+           wvr, &wvr->softpipe->framebuffer) && !wvr->cs.hidden_draw))
       return false;
    if (info->src.resource != info->dst.resource ||
        wvr->native_color != info->src.resource)
@@ -15241,7 +15276,8 @@ wildcat_vbuf_install(struct pipe_context *context)
       wvr->tex_r_bias[u] = 0.0f;
       wvr->texture_unit[u] = u;
    }
-   wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info);
+   wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info,
+                   &screen->hidden_lease);
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
    wvr->base.max_vertex_buffer_bytes =
