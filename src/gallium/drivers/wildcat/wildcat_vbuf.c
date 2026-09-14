@@ -13963,6 +13963,8 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
 {
    const unsigned r_off = off[0], g_off = off[1];
    const unsigned b_off = off[2], a_off = off[3];
+   const bool host_argb =
+      r_off == 1 && g_off == 2 && b_off == 3 && a_off == 0;
    uint8_t *rows = ptr;
    uint32_t *raw;
    unsigned i, src_top;
@@ -14014,6 +14016,16 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
       uint8_t *dst = rows + (size_t)i * transfer->stride;
       unsigned x;
 
+      /* The kernel returns canonical ARGB words.  For the host-order ARGB
+       * window format those words already have the resource's byte layout;
+       * see docs/12-buffers-and-presentation.md section 12.6.4. */
+      if (host_argb) {
+         memcpy(dst, line, (size_t)box->width * 4);
+         if (!fmt_has_alpha)
+            for (x = 0; x < box->width; x++)
+               dst[x * 4] = 0xff;
+         continue;
+      }
       for (x = 0; x < box->width; x++) {
          uint32_t p = line[x];
 
