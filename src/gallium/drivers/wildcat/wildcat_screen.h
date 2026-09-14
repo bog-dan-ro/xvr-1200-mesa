@@ -22,6 +22,7 @@ struct wildcat_screen {
    int drm_fd;
    bool have_drm_info;
    struct drm_wildcat_get_info drm_info;
+   struct wildcat_hidden_lease hidden_lease;
 
    /*
     * Live scanout mode.  The kernel's 3D target is the currently displayed

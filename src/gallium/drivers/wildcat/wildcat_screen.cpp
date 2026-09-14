@@ -112,6 +112,7 @@ wildcat_screen_destroy(struct pipe_screen *screen)
       wildcat->fallback_destroy;
 
    screen->winsys_priv = nullptr;
+   simple_mtx_destroy(&wildcat->hidden_lease.mutex);
    FREE(wildcat);
 
    fallback_destroy(screen);
@@ -140,6 +141,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
 
    wildcat->winsys = winsys;
    wildcat->drm_fd = drm_fd;
+   simple_mtx_init(&wildcat->hidden_lease.mutex, mtx_plain);
    wildcat->have_drm_info = drm_info != nullptr;
    if (drm_info)
       wildcat->drm_info = *drm_info;
