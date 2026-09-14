@@ -328,7 +328,7 @@ struct wildcat_cs {
     * frame once.  The per-attribute emitter CANNOT do that: it writes a command
     * word before every attribute, so the floats are not contiguous in the
     * stream.  So two units stage here and pay one copy of 10-11 floats per
-    * vertex, which findings/phase7_dri/multitexture_call_chain_2026-08-17.md
+    * vertex, which docs/11-textures.md section 11.11
     * section 10b measured as affordable against halving the fragment count.
     *
     * Sized for the largest primitive the hardware takes in the widest layout:

@@ -111,7 +111,7 @@
  * ioquake3 managed 70.7 uploads for 92 draws per frame, 267 MiB over 71 frames,
  * and the CPU half of that -- mapping the image, padding it to a power of two
  * and swizzling BGRA -- cost as much again as the ioctl
- * (findings/phase7_dri/ioq3_perf_breakdown_2026-08-07.md).  Keeping the working
+ * (docs/16-testing-and-instruments.md section 16.11).  Keeping the working
  * set resident removes both halves, because a hit does no work at all beyond
  * pointing the sampler at an address it already holds.
  *
@@ -176,7 +176,7 @@ struct wc_hwtl_slot {
    /*
     * A texture coordinate may be affine in TWO inputs: fixed-function texgen
     * on S and T takes them from the position while R and Q still come from
-    * the texcoord attribute (glwctexgen, 2026-08-30 -- object- and eye-linear
+    * the texcoord attribute (glwctexgen -- object- and eye-linear
     * generation fell back on exactly this).  `two`/`src2` name the second
     * input; its matrix lives beside the slot (wc_hwtl_cache.tex_a2, the
     * draw's tex_a2[]) so that this struct, which every cache hit copies four
@@ -194,7 +194,7 @@ struct wc_hwtl_slot {
  * WAYS, and why TWO and not eight.
  *
  * The note above measured the interpreter at ~12% of an ioquake3 frame; the
- * 2026-08-18 profile (`q3profile.sh cg`) confirms it -- the cluster
+ * profile (`q3profile.sh cg`) confirms it -- the cluster
  * fetch_src_file_channel + fetch_source + get_index_registers + store_dest +
  * exec_instruction + wc_hwtl_extract is 11.7% with one texture unit and **17.0%
  * with two**, still the largest driver cost after the pack loop.
@@ -433,7 +433,7 @@ struct wc_fs_memo {
 #define WC_VS_SEM_LIGHTS 8u
 
 /*
- * A19: what the packer must do to the vertex normal before the engine dots
+ * What the packer must do to the vertex normal before the engine dots
  * it with the light table.  RAW is every form shipped before this: GL's
  * normal is already the one the engine wants.  The others compute the
  * shader's OWN normal on the CPU -- exactly, in float -- which is what lets
@@ -500,7 +500,7 @@ struct wc_vs_semantics {
    bool texgen_normalize;
    bool texgen_rescale;
    /*
-    * A21: whether the LIGHTING normal is wrapped in normalize, read exactly
+    * Whether the LIGHTING normal is wrapped in normalize, read exactly
     * from the frsq instructions instead of inferred from "an frsq exists"
     * -- a positional-light program normalizes its light vector too, so the
     * marker alone cannot tell GL_NORMALIZE there.  `known` is true only when
@@ -556,7 +556,7 @@ struct wildcat_vbuf_render {
     * recognizer -- texenv, two-unit modulate, bitmap mask, fog -- is a pure
     * function of the variant's immutable tokens, yet each used to re-parse
     * per DRAW: Quake III paid ~2.3% of its cycles parsing the same three
-    * programs 155 times a frame (perf 2026-08-31, tgsi_parse_token 1.05% +
+    * programs 155 times a frame (perf: tgsi_parse_token 1.05% +
     * next_token 0.76% + the recognizers).  This supersedes the C5 one-shot
     * gate memo, which only folded the two parses of a single draw into one.
     *
@@ -694,10 +694,10 @@ struct wildcat_vbuf_render {
     * The same deferral for COLOUR.  softpipe_clear() only flags tiles; the
     * cost lands in the next flush, which packs every flagged tile
     * float->UNORM8 through util_format_x8r8g8b8_unorm_pack_rgba_float.
-    * Measured on 2026-08-17 at 89% of a clearing frame -- 39.2 ms for one
+    * Measured at 89% of a clearing frame -- 39.2 ms for one
     * fullscreen glClear at 1024x768, about 20 MPixel/s against the 417
     * MPixel/s the hardware CLEAR does.  See
-    * findings/profile/q3_profile_2026-08-17.md.
+    * docs/16-testing-and-instruments.md section 16.11.
     */
    /*
     * ONE ENTRY PER RESOURCE, not one per context.  A deferred clear belongs to
@@ -814,15 +814,15 @@ struct wildcat_vbuf_render {
     */
    int hwtl_nan_ok_slot;
    /*
-    * A19: the packer's lighting-normal transform.  It lives here, not on
+    * The packer's lighting-normal transform.  It lives here, not on
     * wildcat_hwtl_draw's stack: a 128-byte local in that function cost 2-5%
     * of glwcscene through the pack loop's register allocation
-    * (A14 section 3), and this is read through the wvr pointer the loop
+    * (docs/09-geometry-engine.md section 9.16), and this is read through the wvr pointer the loop
     * already has.
     */
    float lit_nm[9];
    unsigned lit_normal_mode;
-   /* A21: eye-space positions for position-dependent lighting under the
+   /* Eye-space positions for position-dependent lighting under the
     * CPU-normal form -- the modelview rows the packer applies, and the
     * inverse the engine's transform is right-multiplied by. */
    float lit_mv[12];
@@ -1028,7 +1028,7 @@ static void wildcat_report_drops(void)
    /*
     * The divert counters are the Track A instrument, so a run that diverted
     * EVERYTHING has to report -- that is precisely when the counters matter, and
-    * bailing on frames/draws alone hid them.  Found on 2026-08-22: fog-modes
+    * bailing on frames/draws alone hid them.  Found: fog-modes
     * diverts every draw and printed nothing at all.
     */
    if (!wildcat_drops.frames && !wildcat_drops.draws_submitted &&
@@ -1419,7 +1419,7 @@ wildcat_texenv_enabled(void)
  * revoking the ownership it just established.
  *
  * WILDCAT_STENCIL=0 remains the exact pre-1.34 reference arm.
- * findings/phase8_go_wild/enablement/A2_A3_stencil_ownership.md.
+ * docs/10-fragment-pipeline.md section 10.7.
  */
 static bool
 wildcat_stencil_enabled(void)
@@ -1834,7 +1834,7 @@ wildcat_vbuf_fb_is_offscreen(struct wildcat_vbuf_render *wvr,
       return false;
    color = fb->cbufs[0].texture;
    /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
-    * Ordinary FBO textures and the GLX pbuffer allocation proved by A9 carry
+    * Ordinary FBO textures and the proven GLX pbuffer allocation carry
     * none of those presentation binds.  Keeping SHARED out also leaves DRI3
     * pixmaps isolated for B2 rather than enabling them accidentally here. */
    return !(color->bind & (PIPE_BIND_DISPLAY_TARGET |
@@ -1858,7 +1858,7 @@ wildcat_vbuf_offscreen_format(enum pipe_format format)
 }
 
 /*
- * The first A9 target is deliberately narrow: one level-0, one-layer colour
+ * The first offscreen target is deliberately narrow: one level-0, one-layer colour
  * attachment and no ZS attachment.  Every wider Gallium shape remains in
  * softpipe until its storage and readback lifetime is independently proved.
  * WILDCAT_NATIVE=2 retains the old scanout-stretch laboratory behaviour.
@@ -2498,7 +2498,7 @@ wildcat_vbuf_hw_stride(const struct wildcat_vbuf_render *wvr, bool rgba)
  * GL's effective coordinate is s/q -- that is what glTexCoord4f's fourth
  * component and TGSI's TXP mean -- so the divide has to happen before the
  * power-of-two scale and bias the packers apply.  Ignoring q, which this driver
- * did until 2026-08-19, samples q times the intended coordinate.
+ * did until later, samples q times the intended coordinate.
  *
  * Dividing HERE, at the vertex, is EXACT whenever q is constant across the
  * primitive, and that is what projective GL 1.x code actually produces: piglit's
@@ -2772,7 +2772,7 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  * two-unit texture environment.
  *
  * The exact program, dumped with WILDCAT_DUMP_FS=1 from matrix_square_rotating
- * (GL_LINEAR, start 75, end 165) and re-dumped 2026-08-31 after the mesa
+ * (GL_LINEAR, start 75, end 165) and re-dumped after the mesa
  * #15407 fix put the |fogc| here:
  *
  *   DCL IN[0].x, FOG, PERSPECTIVE
@@ -2787,7 +2787,7 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  * here -- they keep diverting until their tokens have been read, because the
  * ramp this driver would upload depends on which curve it is.
  *
- * A7 adds the two exact one-sampler GL_MODULATE shapes dumped by glwcfog:
+ * This adds the two exact one-sampler GL_MODULATE shapes dumped by glwcfog:
  *
  *   MOV sample, texcoord; TXP sample, sample, SAMP[0], 2D
  *   MUL sample, sample, primary
@@ -2871,7 +2871,7 @@ wildcat_vbuf_textured_fog_program(
        /*
         * Seven instructions with a 2D sampler (a coordinate MOV first), six
         * with a 3D or cube sampler, which st/mesa feeds from the input
-        * directly (dumped 2026-08-30: `TXP TEMP[0], IN[1], SAMP[0], 3D` and
+        * directly (dumped: `TXP TEMP[0], IN[1], SAMP[0], 3D` and
         * `TEX TEMP[0], IN[1].xyzz, SAMP[0], CUBE`).
         */
        (info->num_instructions != 7 && info->num_instructions != 6) ||
@@ -3110,7 +3110,7 @@ wildcat_vbuf_textured_fog_program(
 /*
  * ABI 1.53: the two-unit GL_MODULATE program with the fog tail -- the shape
  * st builds for Quake III's lightmapped world under fog (host softpipe dump,
- * 2026-09-02; A7 section 6's factoring, confirmed):
+ * (the fog-selector factoring, confirmed):
  *
  *   0: MOV T0, IN[t0].xyxw          1: TXP T0, T0, SAMP[0], 2D
  *   2: MOV T1, IN[t1].xyxw          3: TXP T1, T1, SAMP[1], 2D
@@ -3124,7 +3124,7 @@ wildcat_vbuf_textured_fog_program(
  * i.e. wildcat_vbuf_two_unit_modulate_shader's two arms with the product
  * landing in a TEMP instead of OUT and the single-unit fog tail after it.
  * THE ALPHA PINS THE ARM exactly as it does unfogged: instruction 4 unmasked
- * and OUT.w from T0 is the RGBA arm (the blade's dump, 2026-09-02, RGBA
+ * and OUT.w from T0 is the RGBA arm (the blade's dump, RGBA
  * textures), masked .xyz and OUT.w from the vertex colour the RGB arm (host
  * dump, RGB textures -- Quake III's).  The engine fogs the two-unit product
  * the same way it fogs one unit once register 50 carries 0x88 (tests/wc3dfog
@@ -3536,7 +3536,7 @@ wildcat_vbuf_fog_state(struct wildcat_vbuf_render *wvr,
     * converging, because the engine was deriving the coordinate from a
     * transformed z rather than eye space.  A fourth constant was deliberately
     * not fitted; the missing input was the matrix, and this is the form that
-    * goes with it.  See findings/phase7_dri/handoff_fog_2026-08-22.md.
+    * goes with it.  See docs/09-geometry-engine.md section 9.15.
     *
     * A GL_LINEAR range always has end > start, so c.x is strictly negative; a
     * zero or positive c.x is not a fog range this recogniser understands and
@@ -3574,7 +3574,7 @@ wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
  * framebuffer coordinates has to be scaled by target/framebuffer and, when the
  * framebuffer is a window, flipped -- device y is bottom-origin, which is what
  * the vendor's positive viewport y scale and raw glimViewportY prove
- * (__CGValidateGeometry@000fc48a; findings scissor_call_chain_2026-08-07.md).
+ * (__CGValidateGeometry@000fc48a; docs/10-fragment-pipeline.md section 10.11).
  *
  * pipe_scissor_state arrives already in framebuffer space with maxx/maxy
  * exclusive: st_atom_scissor.c:89-93 does the GL-to-framebuffer flip itself,
@@ -3785,7 +3785,7 @@ wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
       goto invalidate;
    /*
     * The engine's float bias path returned the ABSOLUTE value of a negative
-    * constant on hardware (glwcaccum section A, 2026-08-28: a -0.25 clear
+    * constant on hardware (glwcaccum section A: a -0.25 clear
     * came back as +0.25).  CLEAR now goes through the sign-exact RHEL3 fill,
     * but ADD's bias and MULT's coefficient still travel that path, so a
     * negative operand stays in the exact software shadow.
@@ -3822,7 +3822,7 @@ wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
     * lands on the opposite rows.  Both halves are invisible whenever the
     * rectangle is the whole framebuffer, which is why a full-screen probe
     * could not see either of them -- `clear-accum` in a 400x200 window
-    * could (2026-08-28).
+    * could.
     */
    hw_y = map.y_off + (wvr->last_flip_y ? y : map.fb_height - y - height);
    ret = wildcat_cs_accum(&wvr->cs, drm_op, value, clear_rgba,
@@ -4993,7 +4993,7 @@ wildcat_tgsi_writes(const struct tgsi_full_instruction *inst, unsigned mask)
 
 /*
  * ABI 1.52: GL_MODULATE with GL_SEPARATE_SPECULAR_COLOR, exactly as st builds
- * it (SOFTPIPE_DEBUG=fs on the host, 2026-09-02):
+ * it (SOFTPIPE_DEBUG=fs on the host):
  *
  *   [MOV Tc, IN[tex]]            the optional coordinate copy
  *   TEX/TXP T0, Tc|IN, SAMP[u], 2D
@@ -5407,7 +5407,7 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
  * tell a two-unit GL_MODULATE from any other two-sampler shader, and the tokens
  * cannot be derived.  These are the ones Quake III really emits, captured with
  * WILDCAT_DUMP_FS=1 and recorded in
- * findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10d:
+ * docs/11-textures.md section 11.11:
  *
  *   0: MOV TEMP[0], IN[1].xyxw          coordinate for unit 0
  *   1: TXP TEMP[0], TEMP[0], SAMP[0], 2D
@@ -5602,7 +5602,7 @@ wildcat_vbuf_two_unit_modulate_shader(
  * The SECOND recognized two-sampler shape: Quake II's single-pass world --
  * GL_REPLACE base times GL_MODULATE lightmap, no colour varying, the alpha
  * folded into an FS constant (st/mesa folds the current colour the way it
- * folds glColor for one unit).  Captured with WILDCAT_DUMP_FS, 2026-09-01:
+ * folds glColor for one unit).  Captured with WILDCAT_DUMP_FS:
  *
  *   0: MOV TEMP[0], IN[0].xyxw
  *   1: TXP TEMP[0], TEMP[0], SAMP[0], 2D
@@ -6425,7 +6425,7 @@ unsupported:
     * is resident.  Gating the upload on it made the entry's level count depend
     * on which draw created it, and the two-unit bind then found an 8-level
     * chain under a texture a one-unit draw had uploaded -- a 48-word frame
-    * the kernel refuses (Quake III's whole multitextured world, 2026-09-02).
+    * the kernel refuses (Quake III's whole multitextured world).
     */
    levels = wildcat_vbuf_mip_levels(view, samp, target, width, height,
                                     pot_w, pot_h, mode);
@@ -6665,7 +6665,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
        * GL_DECAL and every GL_COMBINE rendered wrong without a single
        * divert being counted: gl-1.3-texture-env's ADD/DECAL subtests and
        * all of texture-env-combine failed natively with `texture-program=0`
-       * (2026-08-31, GL13_C5_texenv_divert_2026-08-31.md).  An environment
+       * (docs/11-textures.md section 11.10).  An environment
        * the recognizer has not read now DIVERTS -- correct-and-slow, the
        * same discipline as every other unexpressible program -- and is
        * counted by the texture-program counter at the call site.
@@ -6708,7 +6708,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    /*
     * The C5 divert fires HERE, before sync_texture's WILDCAT_DUMP_FS branch
     * can ever see the program -- which hid Quake II's rejected two-unit
-    * shape behind 913 counted diverts and zero dumps (2026-09-01).  Dump the
+    * shape behind 913 counted diverts and zero dumps.  Dump the
     * rejected program at the point of rejection instead.
     */
    if (sp->fs_variant && sp->fs_variant->tokens &&
@@ -7248,7 +7248,7 @@ wildcat_vbuf_draw_arrays(struct vbuf_render *vbr, unsigned start, unsigned nr)
  *
  * Everything above this line goes through the draw module, which runs the
  * vertex shader in the TGSI bytecode interpreter -- 27.6% of an ioquake3 frame
- * (findings/profile/profile_2026-08-09.md) -- clips, culls, divides and viewport
+ * (profiled) -- clips, culls, divides and viewport
  * maps, and hands us window coordinates we convert back to NDC.  The geometry
  * engine does all of that in hardware and has done all along; the driver simply
  * fed it an identity matrix.  What is now proved on hardware:
@@ -7303,7 +7303,7 @@ static void (*wildcat_orig_delete_vs_state)(struct pipe_context *, void *);
  * build_reflect_texgen / get_transformed_normal), so unlike the lighting
  * reader this one has to recognize INSTRUCTIONS: the exact DAG st hands the
  * driver ("NIR before handing off to driver", captured on host softpipe
- * 2026-09-01 -- the shape is driver-independent).  The pieces, with %names
+ * the shape is driver-independent).  The pieces, with %names
  * from that dump:
  *
  *   n'    = vec3(fdot3(n, IT_row0), fdot3(n, IT_row1), fdot3(n, IT_row2))
@@ -7825,7 +7825,7 @@ wc_tg_is_sphere(const struct wc_vs_semantics *sem, nir_def *def,
  * stays on the draw module.
  */
 /*
- * A21: classify every frsq.  ffvertex normalizes exactly three kinds of
+ * Classify every frsq.  ffvertex normalizes exactly three kinds of
  * vector: the lighting normal (GL_NORMALIZE -- after the inverse-transpose in
  * the eye-space form, the raw attribute or the current-normal uniform in the
  * object-space one), a positional light's vector VP = L - P, and the half
@@ -8001,7 +8001,7 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
           * piglit's gl-1.0-dlist-materials does it) becomes a per-vertex
           * MATERIAL attribute, which the engine cannot take -- it reads the
           * material from registers, so every vertex would light with the
-          * last one.  The hole predates A19; the flat-shading refusal
+          * last one.  The hole predates it; the flat-shading refusal
           * happened to mask it, and allowing flat lit draws exposed it.
           */
          sem->unsupported = true;
@@ -8212,7 +8212,7 @@ wc_vs_semantics_find(struct wildcat_vbuf_render *wvr, const void *tokens)
  * or spot lights, local viewer, several lights, GL_NORMALIZE beside them),
  * the draw falls back to the draw module and Mesa interprets the generated
  * vertex program ONE TGSI INSTRUCTION AT A TIME -- 75% of every
- * planet_asteroid_belt_bench cycle (perf 2026-08-31: fetch_src_file_channel
+ * planet_asteroid_belt_bench cycle (perf: fetch_src_file_channel
  * 26.6%...).  The program is not arbitrary: it is ffvertex_prog.c's
  * fixed-function formula over state-tagged uniforms this driver already
  * captures (wc_vs_semantics).  So execute the FORMULA in plain C instead of
@@ -8228,7 +8228,7 @@ wc_vs_semantics_find(struct wildcat_vbuf_render *wvr, const void *tokens)
  * ARBITRATED BY MEASUREMENT, never trusted.
  *
  * This accelerates the FALLBACK without reclassifying anything: the
- * hardware-T&L refusal counters (which the gate's twolights/normalize arms
+ * hardware-T&L refusal counters (which the twolights/normalize probe arms
  * require) count exactly as before.
  */
 #define WC_FFL_MAX	16
@@ -8832,13 +8832,13 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    unsigned i, n = 0;
    bool amb_tracked = false, dif_tracked = false, spec_tracked = false;
    bool emis_tracked = false;
-   /* A15 s9 experiment: the isotropic object-space light transform. */
+   /* The isotropic object-space light transform. */
    const float *mv_col[4] = { NULL, NULL, NULL, NULL };
    float mv_s2 = 1.0f;
    bool light_to_object = false;
    bool lv_shape = false, lv_ok = false;
    /*
-    * A19: the LIGHTING NORMAL is computed on the CPU when the shader's own
+    * The LIGHTING NORMAL is computed on the CPU when the shader's own
     * normal is not the raw attribute -- GL_NORMALIZE's unit normal, or the
     * eye-space inverse-transpose of an anisotropic modelview.  The engine
     * then dots a normal that already lives in the light table's space, so
@@ -8847,7 +8847,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * GL's.  See wc_lit_normal_mode.
     */
    bool cpu_unit = false;
-   /* A19: the anisotropic form is in force -- the packer sends EYE-space
+   /* The anisotropic form is in force -- the packer sends EYE-space
     * normals and the engine's matrices stay at identity, so anything that
     * needs the engine's own eye POSITION (a local viewer; positional,
     * attenuated and spot lights are refused where the form is chosen) is
@@ -8870,7 +8870,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       lv_shape_early = any;
    }
    /*
-    * A19/ABI 1.52: what the frsq marker means HERE.  sem->normalize is "the
+    * ABI 1.52: what the frsq marker means HERE.  sem->normalize is "the
     * program contains an frsq", which a texgen program does anyway -- its
     * eye vector and its sphere denominator are both normalized.  When the
     * texgen reader recognized the program it also recorded the wrap it saw
@@ -8891,7 +8891,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    }
    if (sem->eye_space) {
       /*
-       * A15 s9 experiment: the vendor's own rule (section 6) -- while the
+       * The vendor's own rule (docs/09-geometry-engine.md section 9.11) -- while the
        * modelview is ISOTROPIC (rotation + uniform scale + translation),
        * transform the lights INTO OBJECT space on the CPU and keep the
        * engine's object-space math; nothing else reaches the hardware.
@@ -8974,7 +8974,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       }
       if (!obj_ok) {
          /*
-          * A19: the anisotropic form.  The isotropic trick above cannot
+          * The anisotropic form.  The isotropic trick above cannot
           * work here -- |INVTRANS * N| varies per vertex, so no constant
           * rescale of the light restores it -- but the identity
           * (IT*N) . L_eye == N . (MV^-1 * L_eye) is not what saves it
@@ -8999,7 +8999,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             *why = "eye-space lighting without the full inverse-transpose";
             return false;
          }
-         /* A22: the local viewer is position-dependent too -- the engine
+         /* The local viewer is position-dependent too -- the engine
           * puts the viewer at the origin of the space it is handed, which
           * with eye-space positions IS the eye. */
          bool pos_form = sem->positional || sem->attenuated || sem->spot ||
@@ -9008,7 +9008,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
 
          if (pos_form) {
             /*
-             * A21: a position-dependent light under the eye-space form.
+             * A position-dependent light under the eye-space form.
              * The engine takes the light vector from the vertex POSITION it
              * is handed, so the packer hands it the EYE-space position
              * (MV x P) and the engine's transform becomes the projection
@@ -9142,9 +9142,9 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * while the modelview carries no translation.
     */
    lv_shape = lv_shape_early;
-   /* A19 refused this under the anisotropic form: the engine's viewer sits
+   /* This was refused under the anisotropic form: the engine's viewer sits
     * at the origin of the space it is handed, and that was object space.
-    * A22 hands it EYE-space positions there (*pos_eye), so the origin is the
+    * The packer hands it EYE-space positions there (*pos_eye), so the origin is the
     * eye and the engine's own half vector is GL's. */
    lv_ok = lv_shape && complex_ok && (!eye_cpu_normal || *pos_eye) &&
            (!light_to_object ||
@@ -9160,8 +9160,9 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       return false;
    }
    /*
-    * A19: GL_NORMALIZE.  This used to refuse -- the engine's normalize is a
-    * table rsqrt, ~14% off a non-unit normal (A15 section 9.4 E5).  The
+    * GL_NORMALIZE.  This used to refuse -- the engine's normalize is a
+    * table rsqrt, ~14% off a non-unit normal (docs/09-geometry-engine.md
+    * section 9.12).  The
     * packer can produce the unit normal itself, exactly, so the draw stays
     * native and the engine's own normalize is left OFF.  The condition is
     * unchanged: it is what makes the frsq marker mean GL_NORMALIZE rather
@@ -9273,7 +9274,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       }
       if (posl) {
          /* The table's direction words carry the negated spot direction;
-          * (0,0,1) is the GL default (A15 s9 experiment). */
+          * (0,0,1) is the GL default. */
          lt->half[0] = 0.0f;
          lt->half[1] = 0.0f;
          lt->half[2] = 1.0f;
@@ -9287,7 +9288,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
           * direction would silently mis-light the specular -- shielded by
           * the eye-space refusal until ABI 1.48 started accepting
           * identity/isotropic eye-space shapes, so refuse it by name.
-          * WILDCAT_X_LV (A15 s9.8 bring-up): send the INFINITE-viewer half
+          * WILDCAT_X_LV (bring-up switch): send the INFINITE-viewer half
           * as the table placeholder, arm register 27 bit 2 + the 0x85 row,
           * and let the engine compute the real one.
           */
@@ -9337,7 +9338,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
    }
    /*
     * __TC3ValidateFunctions moves `dwActiveLightCount != 1` to the complex
-    * routine class (0x20 / 0x22), which this driver cannot drive yet (A15
+    * routine class (0x20 / 0x22), which this driver cannot drive yet (docs/09-geometry-engine.md
     * section 9).  The single-light routines 0x12 / 0x13 read one light: a
     * two-light table sent to them lit light 0 only (glwclight twolights
     * measured 153/25/76 for 153/128/77), so the draw goes to the CPU.
@@ -9355,7 +9356,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * these forms from mis-lighting. */
    if ((sem->positional || sem->attenuated || sem->spot ||
         out->local_viewer) &&
-       /* A21: under the CPU-normal form the packer's normal is final;
+       /* Under the CPU-normal form the packer's normal is final;
         * the engine's rsqrt would re-scale a deliberately non-unit one. */
        !eye_cpu_normal)
       out->normalize = 1;
@@ -9876,9 +9877,9 @@ wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
  * READ the transform out of the tokens instead of interpreting the shader.
  *
  * The probe above is ~100 us and runs 34-38 times per ioquake3 frame; the
- * 2026-08-18 profile put the TGSI interpreter cluster at 10-11% of the frame in
+ * profile put the TGSI interpreter cluster at 10-11% of the frame in
  * both cvar settings, the largest driver cost after the pack loop
- * (findings/profile/hwtl_probe_cost_2026-08-18.md).  A fixed-function GL 1.x
+ * (docs/16-testing-and-instruments.md section 16.11).  A fixed-function GL 1.x
  * transform is not an opaque program: it is a MUL/MAD chain over four constant
  * columns plus a MOV per passthrough varying, and the matrix can simply be READ
  * out of the constant buffer.
@@ -9887,7 +9888,7 @@ wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
  * and so is the discipline: the tokens cannot be guessed, so they were captured
  * with WILDCAT_DUMP_VS=1 (below) from ioquake3.  Three distinct vertex programs
  * appear in `demo four`, recorded in
- * findings/profile/hwtl_token_read_2026-08-18.md:
+ * docs/13-linux-reference-drivers.md section 13.6:
  *
  *   #0  3 in, 3 out, 7 instructions -- position, colour, one texcoord
  *         0: MUL TEMP[0], CONST[0][0], IN[0].xxxx
@@ -9932,7 +9933,7 @@ struct wc_hwtl_prog {
     * Fixed-function fog.  The engine derives the fog coordinate in EYE space,
     * so it needs the modelview on its own rather than folded into the MVP
     * (proved from __TC3ValidateModelView@0013a628; see
-    * findings/phase7_dri/handoff_fog_2026-08-22.md).  st/mesa puts the
+    * docs/09-geometry-engine.md section 9.15).  st/mesa puts the
     * modelview in this same constant buffer and the fog chain names it, so it
     * is read here rather than probed.  Both are -1/NULL with no fog chain.
     */
@@ -10091,7 +10092,7 @@ wc_hwtl_matrix_at(const struct draw_buffer_info *cb, unsigned base)
  * produces eye z.  The engine needs the whole matrix, and the whole matrix is
  * what sits in the buffer.
  *
- * Re-dumped 2026-08-31 (SOFTPIPE_DEBUG=vs on gl-1.0-fog-linear-floor) after
+ * Re-dumped (SOFTPIPE_DEBUG=vs on gl-1.0-fog-linear-floor) after
  * the #15407 fix; the transform chain in
  * the same program is at CONST[0][b+4..b+7] and is byte-identical to the MVP an
  * unfogged program carries at CONST[0][0..3], which is the cross-check that
@@ -10171,7 +10172,7 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
     * Everything the straight-line reading below cannot account for.  The
     * per-instruction checks would reject most of these anyway (an immediate or
     * a system value is a source file this walk never accepts); stating them up
-    * front is cheap and makes the accepted set explicit rather than implied.
+    * front is cheap and makes the behaviour explicit rather than implied.
     */
    if (info->immediate_count || info->num_system_values || info->uses_kill ||
        info->uses_instanceid || info->uses_vertexid ||
@@ -10378,7 +10379,7 @@ wc_hwtl_prog_slot(const struct wc_hwtl_prog *prog, int slot,
  *
  * A tolerance rather than bit equality.  The two are expected to agree
  * exactly -- the interpreter's basis vertex multiplies one column by 1.0f and
- * adds three products with 0.0f, which is exact -- but pinning the gate to the
+ * adds three products with 0.0f, which is exact -- but pinning the check to the
  * last bit would make a compiler's contraction choice, not a wrong matrix, the
  * thing that poisons a program.
  */
@@ -10450,7 +10451,7 @@ wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
  * WILDCAT_DUMP_VS -- the vertex-side counterpart of WILDCAT_DUMP_FS.
  *
  * The probe above costs ~100 us and runs 34-38 times per ioquake3 frame, which
- * the 2026-08-18 profile measured at 10-11% of the frame.  A fixed-function GL
+ * a profile measured at 10-11% of the frame.  A fixed-function GL
  * 1.x transform is a handful of DP4/MUL/MAD instructions over a constant
  * matrix, so it can be READ instead of interpreted -- but only against the
  * tokens the Mesa state tracker really emits, and exactly as with the fragment
@@ -10558,7 +10559,7 @@ wc_hwtl_dump_vs(const struct draw_context *draw,
  *
  * `always_inline` is not decoration.  This is called three times per vertex --
  * about 63000 times per ioquake3 frame -- and left out of line it showed up in
- * the 2026-08-17 profile as 7.52% of the frame in `wc_hwtl_fetch.isra.0`,
+ * a profile as 7.52% of the frame in `wc_hwtl_fetch.isra.0`,
  * on top of 10.15% in the caller.  Inlined, the format switch and the
  * alignment test below are loop-invariant and GCC hoists them out of the
  * per-vertex loop entirely.
@@ -10566,7 +10567,7 @@ wc_hwtl_dump_vs(const struct draw_context *draw,
  * The float cases used to be `memcpy`, because sparc64 traps on an unaligned
  * load and a GL vertex array may be packed to any offset.  But SPARC GCC emits
  * those small copies OUT OF LINE (the same trap the direct-pack work hit in
- * 2026-08-09), so every vertex paid three calls into libc.  `a->aligned` is
+ * profiled), so every vertex paid three calls into libc.  `a->aligned` is
  * computed once per draw, so the common aligned array now takes plain loads
  * and only a genuinely misaligned one pays memcpy.
  */
@@ -10794,7 +10795,7 @@ wc_hwtl_provoking(enum mesa_prim mode, unsigned tri, bool first)
       return first ? tri + 1u : tri + 2u;
    case MESA_PRIM_POLYGON:
       /* GL: a polygon's provoking vertex is its FIRST under either
-       * convention (piglit clipflat, 2026-09-02: 540 subtests). */
+       * convention (piglit clipflat: 540 subtests). */
       return 0u;
    case MESA_PRIM_QUADS:
       /* This screen reports GL_QUADS_FOLLOW_PROVOKING_VERTEX_CONVENTION
@@ -10880,7 +10881,7 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
  * wildcat_hwtl_draw decides every alternative (units, passthrough, lit,
  * texgen, eye-space position, clamp, index width) per vertex and carries all
  * of their state across the loop; perf put 18.9% of Quake III's cycles in it
- * (2026-09-02).  Here the shape is proved once per draw (the pack_fast test
+ * Here the shape is proved once per draw (the pack_fast test
  * in wildcat_hwtl_draw) and the loop is instantiated per index width, so a
  * vertex is: resolve the index, two texcoord loads, the colour (a constant,
  * four table lookups, or four loads), three position loads, and the packed
@@ -11023,7 +11024,7 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
  * softpipe_update_derived rebinds softpipe's software sampler tile caches on
  * SP_NEW_SAMPLER / SP_NEW_TEXTURE (and after any texture upload, via the
  * screen timestamp) -- work the native path never consumes, 4.3% of Quake
- * III's cycles (perf, 2026-09-02); what it does need is the fragment-shader
+ * III's cycles (perf); what it does need is the fragment-shader
  * variant and the vertex layout.  So hold the sampler/texture bits back while
  * draws go native and hand them to softpipe before anything draws through it
  * (the fallback call sites below).  A FS/VS change makes softpipe rebind its
@@ -11149,11 +11150,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc3c_lighting_state light;
    bool lit = false, lit_attr = false;
    float cur_normal[3] = { 0.0f, 0.0f, 1.0f }, normal_scale = 1.0f;
-   /* A19: RAW unless a lit draw's reader asked for the CPU normal (a texgen
+   /* RAW unless a lit draw's reader asked for the CPU normal (a texgen
     * draw always sends the raw normal -- its transform is the engine's own
     * normal-matrix register). */
    unsigned lit_normal_mode = WC_LIT_N_RAW;
-   bool pos_eye = false;	/* A21: positions leave the packer in eye space */
+   bool pos_eye = false;	/* positions leave the packer in eye space */
    /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
    uint32_t texgen_codes = 0;
    struct wildcat_vbuf_map map;
@@ -11632,7 +11633,7 @@ probed:
          return false;
       }
       /*
-       * A19: GL_FLAT is allowed once the primitive's lit colour cannot vary
+       * GL_FLAT is allowed once the primitive's lit colour cannot vary
        * across it -- the per-primitive uniformity check below does the
        * NORMAL as well as the colour.  That argument needs the light vector
        * to be the same at every vertex too, so the position-dependent forms
@@ -11702,7 +11703,7 @@ probed:
     * ordinary "not affine" refusal below.
     */
    /* Unlit only: lighting beside texgen draws black on this firmware,
-    * measured four ways with a verified stream (A19 section 4). */
+    * measured four ways with a verified stream. */
    if (!lit && sem && sem->texgen_codes &&
        wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
        wildcat_texgen_enabled() &&
@@ -11905,7 +11906,7 @@ probed:
    if (rast->flatshade && ((lit && (lit_attr || sem->in_color >= 0)) ||
                           (!lit && col_slot >= 0 && col.linear))) {
       /*
-       * A19: the same argument for a LIT draw.  The engine lights per vertex
+       * The same argument for a LIT draw.  The engine lights per vertex
        * and the rasterizer interpolates; GL_FLAT wants the provoking
        * vertex's colour across the primitive.  Those agree exactly when
        * every vertex of the primitive lights to the same value, which holds
@@ -11914,7 +11915,7 @@ probed:
        * faceted geometry has.  Position-dependent lighting is excluded
        * below, so the light vector is the same at every vertex too.
        *
-       * This is the lit twin of the 2026-08-18 flat-shading win: refusing
+       * This is the lit twin of the flat-shading win: refusing
        * every flat lit draw put ~12500 of planet's draws a run on the
        * software interpreter.
        */
@@ -11922,7 +11923,7 @@ probed:
       /* The aligned flag guarantees every element sits on a 4-byte boundary,
        * so the equality test can run on whole words instead of a memcmp PLT
        * call per corner -- which perf put at 3% of matrix_square_rotating
-       * (memcmp under wildcat_draw_vbo, 2026-08-31). */
+       * (memcmp under wildcat_draw_vbo). */
       const bool words = col_attr.aligned && !(esize & 3u);
       /* Which arrays decide the primitive's colour: for a lit draw the
        * normal (always, when it is an array) and the colour only where it
@@ -11933,7 +11934,7 @@ probed:
       unsigned t, a;
 
       /*
-       * 2026-09-02: when the lit colour is position-free (or the draw is
+       * Measured: when the lit colour is position-free (or the draw is
        * unlit), the provoking vertex's normal and colour packed at all three
        * corners IS GL_FLAT, uniform or not -- so replicate instead of
        * scanning for uniformity and refusing.  planet's asteroids (per-vertex
@@ -12076,7 +12077,7 @@ probed:
    hw[15] = pos.a[3][3] + pos.bias[3];
    if (pos_eye) {
       /*
-       * A21: the packer hands the engine MV x P, so the engine's transform
+       * The packer hands the engine MV x P, so the engine's transform
        * is hw x MV^-1 -- the same clip-space result, from an eye-space
        * vertex.  A 2D attribute has no probed z column to carry through
        * the product, so it stays on the CPU.
@@ -12120,7 +12121,7 @@ probed:
     * st/mesa hands over _ClipUserPlane, i.e. planes in CLIP space.  The vendor
     * loads its EYE-space planes and sends no modelview for a pure clip state,
     * which left the routine's input space open; the Blade settled it on
-    * 2026-08-30 (probe glwcclip): the routine dots the planes with the RAW
+    * Measured (probe glwcclip): the routine dots the planes with the RAW
     * VERTEX and ignores the modelview register -- identity modelview plus
     * object-space planes cut at the exact eye-space column, while the real
     * modelview plus eye-space planes cut where those numbers read as an
@@ -12287,7 +12288,7 @@ probed:
       /* See the pack loop: passthrough two-float texcoords with identity POT
        * scale/bias skip the per-vertex q test and scale/bias math.  The
        * two-float format is what pins q == 1 (wc_hwtl_fetch fills it). */
-      /* 2026-09-02: two 2D units carry four words (two pairs), and each
+      /* Two 2D units carry four words (two pairs), and each
        * pair is passthrough on its own -- Quake II's whole world. */
       tex_fast2f[i] = tex_slot[i] >= 0 && tex_is_passthrough[i] &&
          texcoords == 2u * units &&
@@ -12577,7 +12578,7 @@ probed:
                 * Written as two single-sided ternaries per channel so sparc
                 * GCC emits fcmps+fmovs (conditional moves) instead of the
                 * fcmp+branch SATURATE compiled to: perf put 14.5% of this
-                * function on that one `fbule` (glwcscene, 2026-08-31) -- an
+                * function on that one `fbule` (glwcscene) -- an
                 * fcc-to-branch bubble four times per vertex, paid by every
                 * float-colour app (Quake III's unorm8 colours skip the clamp
                 * entirely). */
@@ -12616,7 +12617,7 @@ probed:
                   wildcat_pack_float(&on[2], nv[2] * normal_scale);
                } else {
                   /*
-                   * A19: the shader's own lighting normal, computed here so
+                   * The shader's own lighting normal, computed here so
                    * the engine dots a normal that is already right --
                    * GL_NORMALIZE's unit normal, or an anisotropic
                    * modelview's eye-space inverse-transpose.  Both are
@@ -12651,7 +12652,7 @@ probed:
             if (!wc_hwtl_fetch(&pos_attr, vi, in))
                goto unsupported_format;
             if (pos_eye) {
-               /* A21: the eye-space position, MV x (x, y, z, 1). */
+               /* The eye-space position, MV x (x, y, z, 1). */
                const float *m = wvr->lit_mv;
                float x = in[0], y = in[1], z = in[2];
 
@@ -13002,7 +13003,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * the code -- so this diverts only against an older kernel, or with
        * WILDCAT_LOGICOP=0, which is the reference arm.
        *
-       * Retired the way A1 retired polygon stipple: the term stays, the
+       * Retired the way polygon stipple was: the term stays, the
        * fallback stays, and one build can A/B the two.
        */
       bool logicop_state = blend && blend->logicop_enable;
@@ -13151,7 +13152,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * minification.  There is no vendor mipmapped-cube hardware path --
        * Solaris's bind forces the cube's max-level field to 0 and its
        * allocator sizes texel*W*H*6, one level per face; RHEL3's cube arm
-       * likewise pins slots 0..5 as faces (GL13_C3_cubemap_2026-08-31.md) --
+       * likewise pins slots 0..5 as faces (docs/11-textures.md section 11.7) --
        * and this driver's own mip chain spends the very map slots the six
        * faces occupy.  Sampling level 0 under a mipmap filter is silently
        * wrong (arb_texture_cube_map@cubemap: 216 wrong probes), so such
@@ -13176,7 +13177,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /*
        * Hardware fog, ABI 1.31/1.32, plus ABI 1.37 for a textured program.
        * Everything has to line up: the applicable kernel feature, the
-       * recognized fragment token pattern, readable constants, the gate, and
+       * recognized fragment token pattern, readable constants, and
        * -- since 1.32 -- a modelview recovered from the VERTEX program.  If any
        * of them is missing the draw diverts exactly as before, which is what
        * keeps this a strict improvement.
@@ -13480,7 +13481,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
     *
     * Measured at 14.1% of a 1280x720 ioquake3 frame -- the largest single
     * symbol in the profile (util_fill_zs_rect).  See
-    * findings/profile/profile_2026-08-09.md.
+    * docs/16-testing-and-instruments.md section 16.11.
     *
     * The COLOUR shadow is deliberately still cleared: wildcat_readback_into_map()
     * falls back to software content when the framebuffer is not the scanout
@@ -13883,7 +13884,7 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
     * carry alpha 8 and dozens of windowed tests read meaningful destination
     * alpha back (blend-func, texwrap, draw-pixels...), so it must be
     * reported raw.  A rule that forced 1.0 for windowed framebuffers was
-    * tried on 2026-08-31 and regressed 72 tests in one profile run.  The
+    * tried and regressed 72 tests in one profile run.  The
     * one genuine casualty stays lost for now: a SINGLE-buffered client's
     * front flush makes X copy the drawable into the window, and X preserves
     * its shadow's fourth byte (zero) rather than the source's, so glass
@@ -13982,7 +13983,7 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * stale reads in gl-1.0-read-cache-stress-test, draw-sync,
     * draw-copypixels-sync and gl-1.1-read-pixels-after-display-list all survive
     * it unchanged.  Those have a separate cause below Mesa -- see
-    * findings/profile/gl13_conformance_2026-08-19.md, and glnativereadpixels'
+    * docs/16-testing-and-instruments.md section 16.9, and glnativereadpixels'
     * repeated-draw phase, which reproduces them with the readback ioctl taken
     * out of the loop entirely.
     *
@@ -14416,7 +14417,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * correct.  gl-1.0-drawbuffer-modes is the witness: draw FRONT, then
     * read BACK; the back must show its own earlier content, not the
     * front's drawing (a read plan that handed every sibling the glass
-    * regressed exactly that, 2026-08-31).  Cost: one small readback per
+    * regressed exactly that).  Cost: one small readback per
     * draw-buffer switch, which real workloads do rarely.
     */
    if (wvr->native_color && fb && fb->nr_cbufs &&
@@ -14848,7 +14849,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * untransferred glCopyPixels, and exactly the shape the dst_bound arm
     * below gets wrong: softpipe's CPU blit copies a software shadow the
     * hardware never wrote (gl-1.0-scissor-copypixels,
-    * GL13_C1_copypixels_triage_2026-08-30.md).
+    * docs/12-buffers-and-presentation.md section 12.8).
     */
    if (dst_bound && !(info->mask & PIPE_MASK_ZS) &&
        wildcat_native_copy_rect(wvr, info))
@@ -15158,7 +15159,7 @@ wildcat_flush_frontbuffer(struct pipe_screen *screen,
  * shadow-damage upload, painting the buffer's bytes at the WINDOW'S POSITION
  * on the very glass this driver renders to.
  *
- * Measured 2026-08-31 (findings/phase8_go_wild/GL13_C4_*): the buffer was
+ * Measured (docs/12-buffers-and-presentation.md section 12.5): the buffer was
  * only ever as fresh as the last readback fill -- a freshly-created fake
  * front is ZEROED -- so the copy painted black, then one-materialization-old
  * pixels, over the just-rendered band whenever the window overlapped it.
