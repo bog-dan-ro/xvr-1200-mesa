@@ -265,7 +265,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * the register is already at its default and emits nothing, so it silently
     * INHERITS whatever the last client left.
     *
-    * Measured, on 2026-08-22: `probe/glwcstipple` exits with a stipple armed,
+    * Measured: `probe/glwcstipple` exits with a stipple armed,
     * and every GL client started after it in the same X session then had its
     * draws stippled.  `probe/glwclogicop` reads one centre pixel, the leftover
     * pattern rejected it, and all 16 of its cases failed while GL_NOOP
@@ -273,7 +273,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * was sticky across processes and survived until something rewrote the
     * register.  The gate caught it; nothing else could have.
     *
-    * Measured again on 2026-08-24: `probe/glwctexenv` left a GL_BLEND combiner
+    * Measured again: `probe/glwctexenv` left a GL_BLEND combiner
     * live, and the next fresh untextured GLX pbuffer returned 1ae64dcc instead
     * of its d050a0ff triangle until the module was reloaded.  The enabled ->
     * disabled texture frame is the proved explicit teardown for both 0x6d
@@ -660,7 +660,7 @@ wildcat_cs_units(const struct wildcat_cs *cs)
    return cs->texture1.enabled ? 2u : 1u;
 }
 
-/* A15 s9 experiment: does this lit draw need the vendor's complex routine
+/* Does this lit draw need the vendor's complex routine
  * class (two or more lights, or a positional / attenuated one)? */
 static bool
 wildcat_cs_lit_complex(const struct wildcat_cs *cs)
@@ -1151,7 +1151,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
           cs->clip.enabled || fragment->fog ||
-          /* Lighting stays out: measured black on this firmware (A19 s4). */
+          /* Lighting stays out: measured black on this firmware. */
           (cs->lighting.enabled && cs->lighting_supported) ||
           cs->texture1.enabled || !cs->texture.enabled ||
           (cs->texture.target != WC3C_TEX_TARGET_2D &&
@@ -1298,7 +1298,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * skipped; when the texture and fragment state match as well, nothing at
     * all goes out ahead of the primitive.  An all-or-nothing memo of every
     * input was measured a LOSS (its copy-and-compare cost more than it
-    * saved, ledger 2026-09-02 s13): this compares the small core key and
+    * saved): this compares the small core key and
     * the two state structs the remaining sections read, and leaves the rare
     * blocks to the full path.
     */
@@ -1705,7 +1705,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * Two units take the per-attribute stream, which is the ONLY one that carries
     * two coordinate sets: the packed four-component code is a single projective
     * (s,t,r,q) and unit 1 gets nothing from it, measured on hardware
-    * (findings/phase7_dri/multitexture_call_chain_2026-08-17.md section 10).
+    * (docs/11-textures.md section 11.11).
     * Its execution routine is 0x20 without culling and 0x22 with it, from
     * __TC3VertexFunctionTable[0x84] and [0x8c]; 0x22 also needs the 0xc6 per-face
     * cull function wildcat_cs_begin emits, and neither half culls alone.
@@ -2214,8 +2214,8 @@ wildcat_cs_submit(struct wildcat_cs *cs)
     * drains the ring itself, so blocking now would only stop the CPU from
     * building the next batch while this one transfers.
     *
-    * This is NOT the 2026-08-09 experiment that deleted the wait outright and
-    * made a matched scene twice as slow (triangle_feed_resolved_2026-08-09.md):
+    * This is NOT the earlier experiment that deleted the wait outright and
+    * made a matched scene twice as slow:
     * that one kept a single command buffer, so the fence it removed was the one
     * protecting the buffer it was about to overwrite.  The fence is still here,
     * it has just moved to the point where it is actually needed.
@@ -2661,7 +2661,7 @@ wildcat_cs_clear(struct wildcat_cs *cs, uint32_t buffers,
     * sits behind the previous swap's held display-select FILL, which the
     * kernel releases at the vertical-blank edge.  Waiting it here therefore
     * parked the client until the edge on EVERY frame (matrix: 10.9 ms of a
-    * 26.5 ms frame in a WAIT ioctl, measured 2026-09-02) and re-quantized the
+    * 26.5 ms frame in a WAIT ioctl, measured) and re-quantized the
     * frame clock.  Nothing consumes the clear's sequence: draws are ordered
     * behind it by the ring, readbacks and glFinish wait their own sequence,
     * and the arena reuse is fenced per span in wildcat_cs_reserve.  Kept only
