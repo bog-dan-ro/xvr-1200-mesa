@@ -9,6 +9,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "util/simple_mtx.h"
+
 #include "drm-uapi/wildcat_drm.h"
 
 #include "wildcat_3d_client.h"
@@ -60,6 +62,15 @@ extern "C" {
 struct wildcat_cs_fence {
    uint64_t end;		/* monotonic word position just past the span */
    uint64_t seq;		/* its source-consumed sequence */
+};
+
+/* Contexts created from one pipe_screen use the same drm_file.  The kernel
+ * has one hidden-draw table entry per file, so its ioctl lease must survive
+ * until the last context using that file releases it. */
+struct wildcat_hidden_lease {
+   simple_mtx_t mutex;
+   unsigned refs;
+   bool exclusive;
 };
 
 /*
@@ -269,6 +280,7 @@ struct wildcat_cs {
     * is a single-glass rule and keeps applying; only the image moved. */
    bool hidden_draw_supported;
    bool hidden_draw;
+   struct wildcat_hidden_lease *hidden_lease;
    /* ABI 1.39 native-window 4x multisample store/resolver ownership. */
    bool msaa_supported;
    bool msaa_active;
@@ -408,7 +420,8 @@ struct wildcat_cs {
 bool wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height);
 
 void wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
-                     const struct drm_wildcat_get_info *info);
+                     const struct drm_wildcat_get_info *info,
+                     struct wildcat_hidden_lease *hidden_lease);
 void wildcat_cs_fini(struct wildcat_cs *cs);
 
 /* Reset the stream and emit the shared state block for a `width`x`height`
