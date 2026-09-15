@@ -406,7 +406,7 @@ struct wc_fs_memo {
       struct wildcat_texenv_program texenv;
       struct {
          unsigned coord_input[2];
-         bool base_rgb;
+         bool base_rgb[2];
          int rgb_slot;	/* >= 0: the REPLACE form's folded rgb */
          int alpha_slot;	/* >= 0: the REPLACE form's folded alpha */
       } two_unit;
@@ -5431,7 +5431,8 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
  *
  * i.e. out.rgb = tex1(coord1) * (tex0(coord0) * colour), out.a = colour.a.
  *
- * THE ALPHA IS WHAT PINS THE ENVIRONMENT, and there are exactly two forms:
+ * THE ALPHA IS WHAT PINS EACH UNIT'S ENVIRONMENT.  Three forms have been
+ * observed:
  *
  *   8 instructions, both MULs masked .xyz plus `MOV OUT[0].w, IN[colour].w`
  *       The RGB/LUMINANCE arm.  Passing the incoming alpha through unchanged is
@@ -5440,11 +5441,15 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
  *   7 instructions, both MULs unmasked and no alpha MOV
  *       The RGBA arm, alpha_operand 0x21: the textures' alpha is multiplied in
  *       like every other channel.  This is what an RGBA texture gives.
+ *   8 instructions, unit 0's MUL unmasked, unit 1's MUL masked .xyz, then
+ *       `MOV OUT[0].w, TEMP[0].w`
+ *       The mixed arm Quake III emits for an RGBA base texture under an RGB
+ *       lightmap: unit 0 multiplies alpha and unit 1 passes it through.
  *
  * So the environment comes from the SHADER, not from the sampler views -- an
  * RGBA8 upload of an RGB texture still takes the RGB equation, because it is the
- * state tracker that decided whether alpha participates.  `*base_rgb` reports
- * which arm matched.
+ * state tracker that decided whether alpha participates.  `base_rgb[u]`
+ * reports the answer independently for each unit.
  *
  * On success `coord_input[u]` is the fragment INPUT index carrying hardware unit
  * u's coordinate, so the caller can resolve its semantic rather than assume one.
@@ -5458,14 +5463,15 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
 static bool
 wildcat_vbuf_two_unit_modulate_shader(
    const struct sp_fragment_shader_variant *fs, unsigned coord_input[2],
-   bool *base_rgb)
+   bool base_rgb[2])
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
-   unsigned instruction = 0, product_mask;
+   unsigned instruction = 0;
    int temp[2] = { -1, -1 };
    int colour_input = -1;
    bool alpha_from_vertex;
+   bool unit0_alpha = false;
    bool match = true;
 
    if (!fs || !fs->tokens)
@@ -5480,8 +5486,6 @@ wildcat_vbuf_two_unit_modulate_shader(
        (info->num_instructions != 8 && info->num_instructions != 7))
       return false;
    alpha_from_vertex = info->num_instructions == 8;
-   product_mask = alpha_from_vertex ? TGSI_WRITEMASK_XYZ :
-                                      TGSI_WRITEMASK_XYZW;
    if (info->opcode_count[TGSI_OPCODE_MOV] !=
           (alpha_from_vertex ? 3u : 2u) ||
        info->opcode_count[TGSI_OPCODE_TEX] +
@@ -5552,17 +5556,25 @@ wildcat_vbuf_two_unit_modulate_shader(
                  inst->Src[1].Register.Index == unit;
          break;
       case 4:
-         /* unit 0 * vertex colour.  The write mask is the arm: masked .xyz
-          * leaves alpha for instruction 6, unmasked consumes it here. */
+         /* Unit 0 * vertex colour.  Seven instructions is the all-RGBA arm.
+          * With eight, either RGB leaves vertex alpha for instruction 6 or
+          * RGBA leaves the unit-0 product there for the mixed Quake III arm. */
          match = op->Opcode == TGSI_OPCODE_MUL &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Dst[0].Register.Index == temp[0] &&
-                 inst->Dst[0].Register.WriteMask == product_mask &&
+                 (inst->Dst[0].Register.WriteMask ==
+                     (alpha_from_vertex ? TGSI_WRITEMASK_XYZ :
+                                          TGSI_WRITEMASK_XYZW) ||
+                  (alpha_from_vertex && inst->Dst[0].Register.WriteMask ==
+                                           TGSI_WRITEMASK_XYZW)) &&
                  inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Src[0].Register.Index == temp[0] &&
                  inst->Src[1].Register.File == TGSI_FILE_INPUT &&
                  inst->Src[1].Register.Index == (unsigned)colour_input;
+         if (match)
+            unit0_alpha = inst->Dst[0].Register.WriteMask ==
+                             TGSI_WRITEMASK_XYZW;
          break;
       case 5:
          /* unit 1 * that, into the output. */
@@ -5570,7 +5582,9 @@ wildcat_vbuf_two_unit_modulate_shader(
                  op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
                  inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
                  inst->Dst[0].Register.Index == 0 &&
-                 inst->Dst[0].Register.WriteMask == product_mask &&
+                 inst->Dst[0].Register.WriteMask ==
+                    (alpha_from_vertex ? TGSI_WRITEMASK_XYZ :
+                                         TGSI_WRITEMASK_XYZW) &&
                  inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Src[0].Register.Index == temp[1] &&
                  inst->Src[1].Register.File == TGSI_FILE_TEMPORARY &&
@@ -5582,16 +5596,19 @@ wildcat_vbuf_two_unit_modulate_shader(
                     op->NumDstRegs == 0 && op->NumSrcRegs == 0;
             break;
          }
-         /* Alpha passed through from the vertex colour.  THIS is the RGB
-          * MODULATE arm's 0x81 operand; the RGBA arm multiplied it above. */
+         /* The RGB/RGB form passes vertex alpha.  The mixed RGBA/RGB form
+          * passes unit 0's already-modulated alpha. */
          match = op->Opcode == TGSI_OPCODE_MOV &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
                  inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
                  inst->Dst[0].Register.Index == 0 &&
                  inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
-                 inst->Src[0].Register.File == TGSI_FILE_INPUT &&
-                 inst->Src[0].Register.Index == (unsigned)colour_input &&
-                 inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
+                 wildcat_tgsi_src_w(&inst->Src[0]) &&
+                 (unit0_alpha ?
+                    wildcat_tgsi_is_temp(&inst->Src[0], temp[0]) :
+                    (inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                     inst->Src[0].Register.Index ==
+                        (unsigned)colour_input));
          break;
       case 7:
          match = alpha_from_vertex && op->Opcode == TGSI_OPCODE_END &&
@@ -5605,7 +5622,8 @@ wildcat_vbuf_two_unit_modulate_shader(
    tgsi_parse_free(&parse);
    if (!match || instruction != info->num_instructions)
       return false;
-   *base_rgb = alpha_from_vertex;
+   base_rgb[0] = !unit0_alpha;
+   base_rgb[1] = alpha_from_vertex;
    return true;
 }
 
@@ -6035,7 +6053,7 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
                                     const struct sp_fragment_shader_variant *fs,
-                                    unsigned coord_input[2], bool *base_rgb,
+                                    unsigned coord_input[2], bool base_rgb[2],
                                     int *rgb_slot, int *alpha_slot)
 {
    bool hit;
@@ -6048,13 +6066,14 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
       m->u.two_unit.rgb_slot = -1;
       m->u.two_unit.alpha_slot = -1;
       m->ok = wildcat_vbuf_two_unit_modulate_shader(fs, m->u.two_unit.coord_input,
-                                                    &m->u.two_unit.base_rgb);
+                                                    m->u.two_unit.base_rgb);
       if (!m->ok &&
           wildcat_vbuf_two_unit_replace_shader(fs, m->u.two_unit.coord_input,
                                                &m->u.two_unit.rgb_slot,
                                                &m->u.two_unit.alpha_slot)) {
          /* The replace form is the RGBA product arm with colour (1,1,1,A). */
-         m->u.two_unit.base_rgb = false;
+         m->u.two_unit.base_rgb[0] = false;
+         m->u.two_unit.base_rgb[1] = false;
          m->ok = true;
       }
       if (!m->ok) {
@@ -6065,7 +6084,8 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
          if (wildcat_vbuf_two_unit_fog_program(fs, &fp)) {
             m->u.two_unit.coord_input[0] = fp.coord_input[0];
             m->u.two_unit.coord_input[1] = fp.coord_input[1];
-            m->u.two_unit.base_rgb = fp.base_rgb;
+            m->u.two_unit.base_rgb[0] = fp.base_rgb;
+            m->u.two_unit.base_rgb[1] = fp.base_rgb;
             m->ok = true;
          }
       }
@@ -6073,7 +6093,8 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
    if (m->ok) {
       coord_input[0] = m->u.two_unit.coord_input[0];
       coord_input[1] = m->u.two_unit.coord_input[1];
-      *base_rgb = m->u.two_unit.base_rgb;
+      base_rgb[0] = m->u.two_unit.base_rgb[0];
+      base_rgb[1] = m->u.two_unit.base_rgb[1];
       *rgb_slot = m->u.two_unit.rgb_slot;
       *alpha_slot = m->u.two_unit.alpha_slot;
    }
@@ -6659,7 +6680,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
                                       enum mesa_prim prim)
 {
    unsigned coord_input[2] = { 0, 0 };
-   bool base_format_rgb = false;
+   bool base_format_rgb[2] = { false, false };
    int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
    unsigned mask;
 
@@ -6711,7 +6732,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    if (mask == 3u && prim == MESA_PRIM_TRIANGLES &&
        wvr->cs.two_unit_supported &&
        wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant, coord_input,
-                                           &base_format_rgb,
+                                           base_format_rgb,
                                            &two_unit_rgb_slot,
                                            &two_unit_alpha_slot) &&
        wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot))
@@ -6746,7 +6767,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    struct wildcat_texenv_program texenv;
    unsigned mask, coord_input[2] = { 0, 0 };
    uint32_t env_mode, base_format = WC3C_TEX_BASE_RGBA, env_color = 0;
-   bool two_units, texenv_ok = false, base_format_rgb = false;
+   bool two_units, texenv_ok = false;
+   bool base_format_rgb[2] = { false, false };
    int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
 
    wvr->bitmap_mask = false;
@@ -6764,7 +6786,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                wvr->cs.two_unit_supported &&
                wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant,
                                                    coord_input,
-                                                   &base_format_rgb,
+                                                   base_format_rgb,
                                                    &two_unit_rgb_slot,
                                                    &two_unit_alpha_slot) &&
                wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot);
@@ -6802,6 +6824,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    }
 
    if (two_units) {
+      uint32_t unit_base_format[2] = {
+         base_format_rgb[0] ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA,
+         base_format_rgb[1] ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA,
+      };
+
       /*
        * Both units MODULATE; whether over base format RGB or RGBA is what the
        * recognizer just decided from the program's alpha handling, not from the
@@ -6809,7 +6836,6 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
        * inputs' semantics, not assumed.
        */
       env_mode = WC3C_TEXENV_MODULATE;
-      base_format = base_format_rgb ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA;
       for (unsigned u = 0; u < 2; u++) {
          unsigned in = coord_input[u];
          const struct tgsi_shader_info *info = &sp->fs_variant->info;
@@ -6825,9 +6851,11 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          wvr->coord_index[u] = info->input_semantic_index[in];
       }
       if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
-                                          env_mode, &base_format, 0u, false) ||
+                                          env_mode, &unit_base_format[0], 0u,
+                                          false) ||
           !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
-                                          env_mode, &base_format, 0u, false)) {
+                                          env_mode, &unit_base_format[1], 0u,
+                                          false)) {
          /* One good unit is not this program: fall back to untextured rather
           * than paint half the equation. */
          wildcat_drops.untextured_draws++;

@@ -2096,7 +2096,14 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    cs->batch_draws = 0;
 
    wc3c_emit_flush_trailer(&cs->stream);
-   if (cs->stream.failed || !cs->stream.count || !cs->stream.entry_count)
+   if (cs->stream.failed) {
+      mesa_logw("wildcat: local DRAW stream construction failed "
+                "(%u/%u words, %u/%u entries)\n",
+                cs->stream.count, cs->stream.capacity, cs->stream.entry_count,
+                cs->stream.entry_capacity);
+      return -1;
+   }
+   if (!cs->stream.count || !cs->stream.entry_count)
       return -1;
 
    if (wildcat_cs_dump_enabled())
