@@ -81,11 +81,12 @@ wildcat_screen_from_pipe(struct pipe_screen *screen)
  * bring-up probe does.
  *
  * A mode *change* after the first successful query is picked up by
- * wildcat_screen_invalidate_scanout(), which the driver calls on every
- * framebuffer bind.  Before that existed a stale value made the kernel reject
- * every stream -- its 3D target follows the live CRTC, so a viewport packet
- * built from the old size disagrees with target->window_extent.  Quake II hit
- * this on every draw: it creates its screen, then modesets to 640x480.
+ * wildcat_screen_invalidate_scanout(), which the driver calls around a newly
+ * sized display framebuffer's first renders.  Before that existed a stale
+ * value made the kernel reject every stream -- its 3D target follows the live
+ * CRTC, so a viewport packet built from the old size disagrees with
+ * target->window_extent.  Quake II hits the bind case; ioquake3 needs the
+ * post-flush recheck because X completes its fullscreen mode switch later.
  */
 static inline bool
 wildcat_screen_scanout(struct wildcat_screen *wildcat,
