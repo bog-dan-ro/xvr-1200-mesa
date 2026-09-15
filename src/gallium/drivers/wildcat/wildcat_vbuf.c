@@ -745,6 +745,17 @@ struct wildcat_vbuf_render {
     */
    bool binding_framebuffer;
 
+   /*
+    * A fullscreen drawable can be resized before X commits its CRTC mode.
+    * Recheck once before rendering and once after its first window-system
+    * flush; ordinary rebinds of the same display drawable leave these clear.
+    * See docs/12-buffers-and-presentation.md section 12.2.4.
+    */
+   unsigned scanout_fb_width;
+   unsigned scanout_fb_height;
+   bool scanout_recheck_before_render;
+   bool scanout_transition_pending;
+
    void *(*fallback_texture_map)(struct pipe_context *pipe,
                                  struct pipe_resource *resource,
                                  unsigned level, unsigned usage,
@@ -12912,6 +12923,21 @@ wildcat_vbuf_materialize_shadow_depth(struct pipe_context *pipe,
 }
 
 static void
+wildcat_vbuf_invalidate_mismatched_scanout(
+   struct wildcat_vbuf_render *wvr,
+   const struct pipe_framebuffer_state *fb);
+
+static void
+wildcat_vbuf_recheck_scanout_before_render(struct wildcat_vbuf_render *wvr)
+{
+   if (!wvr->scanout_recheck_before_render)
+      return;
+   wvr->scanout_recheck_before_render = false;
+   wildcat_vbuf_invalidate_mismatched_scanout(
+      wvr, &wvr->softpipe->framebuffer);
+}
+
+static void
 wildcat_vbuf_sync_native_zs(struct pipe_context *pipe,
                             struct wildcat_vbuf_render *wvr)
 {
@@ -12991,6 +13017,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                              num_draws);
       return;
    }
+
+   if (wvr)
+      wildcat_vbuf_recheck_scanout_before_render(wvr);
 
    if (wvr) {
       struct softpipe_context *sp = wvr->softpipe;
@@ -13453,6 +13482,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
 
    if (!wvr)
       return;
+   wildcat_vbuf_recheck_scanout_before_render(wvr);
    alpha_buffer = wvr->cs.dest_alpha_supported &&
       wildcat_vbuf_color_buffer_has_alpha(wvr);
 
@@ -14394,6 +14424,16 @@ static void wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
                                           unsigned level, unsigned layer);
 
 static void
+wildcat_vbuf_invalidate_mismatched_scanout(
+   struct wildcat_vbuf_render *wvr,
+   const struct pipe_framebuffer_state *fb)
+{
+   if (fb && (fb->width != wvr->screen->scanout_width ||
+              fb->height != wvr->screen->scanout_height))
+      wildcat_screen_invalidate_scanout(wvr->screen);
+}
+
+static void
 wildcat_set_framebuffer_state(struct pipe_context *pipe,
                               const struct pipe_framebuffer_state *fb)
 {
@@ -14418,6 +14458,16 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    old_fb = &wvr->softpipe->framebuffer;
+   if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
+       (fb->cbufs[0].texture->bind &
+        (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+       (fb->width != wvr->scanout_fb_width ||
+        fb->height != wvr->scanout_fb_height)) {
+      wvr->scanout_fb_width = fb->width;
+      wvr->scanout_fb_height = fb->height;
+      wvr->scanout_recheck_before_render = true;
+      wvr->scanout_transition_pending = true;
+   }
    /*
     * CHECKPOINT-ON-SWITCH (the C4/C5 final form).  One physical glass
     * serves both window-system attachments of a windowed drawable, so the
@@ -14446,9 +14496,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
    /* Native-MS eligibility compares against the live scanout, so invalidate a
     * mismatched cached mode before that comparison rather than afterwards. */
-   if (fb && (fb->width != wvr->screen->scanout_width ||
-              fb->height != wvr->screen->scanout_height))
-      wildcat_screen_invalidate_scanout(wvr->screen);
+   wildcat_vbuf_invalidate_mismatched_scanout(wvr, fb);
    new_msaa = wildcat_vbuf_native_msaa_eligible(wvr, fb);
    old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
                    wildcat_vbuf_fb_is_offscreen(wvr, old_fb);
@@ -14524,10 +14572,11 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    /*
-    * A bind is the one place a mode change reliably becomes visible, so this
-    * is where the cached scanout size is rechecked.  The kernel's 3D target
-    * follows the live CRTC; a viewport built from a stale size makes it reject
-    * every draw.
+    * A bind is the first place a mode change can become visible, so this is
+    * where the cached scanout size is rechecked.  The end-of-frame path has a
+    * second check for window systems that complete the mode switch later.
+    * The kernel's 3D target follows the live CRTC; a viewport built from a
+    * stale size makes it reject every draw.
     *
     * Only when the incoming framebuffer disagrees with the cached size,
     * because that is the only case that can be wrong: a fullscreen client's
@@ -14981,6 +15030,18 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    wvr->disp_last = NULL;
 
    wvr->fallback_flush(pipe, fence, flags);
+   /*
+    * X may complete a fullscreen mode switch while processing this first
+    * window-system flush.  Give a newly sized display drawable one more
+    * one-shot check before its next render.  A normal window pays two mode
+    * queries when it is created or resized; steady-state frames pay none.
+    * See docs/12-buffers-and-presentation.md section 12.2.4.
+    */
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
+       wvr->scanout_transition_pending) {
+      wvr->scanout_transition_pending = false;
+      wvr->scanout_recheck_before_render = true;
+   }
    if (flags & PIPE_FLUSH_END_OF_FRAME) {
       if (wildcat_drops.last_frame_end)
          wildcat_drops.outside_ns +=
