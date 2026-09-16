@@ -22,6 +22,11 @@ files_wildcat = files(
   'wildcat_vbuf.h',
 )
 
+wildcat_c_args = []
+if meson.project_version().version_compare('>= 26.2')
+  wildcat_c_args += '-DWILDCAT_DRAW_RUN_LINEAR_TAKES_CTX'
+endif
+
 libwildcat = static_library(
   'wildcat',
   files_wildcat,
@@ -29,6 +34,7 @@ libwildcat = static_library(
     inc_include, inc_src, inc_gallium, inc_gallium_aux,
     inc_gallium_drivers, inc_gallium_winsys,
   ],
+  c_args : wildcat_c_args,
   gnu_symbol_visibility : 'hidden',
   dependencies : [idep_mesautil, idep_nir, dep_libdrm, dep_xvr1200_drm],
   override_options : ['cpp_std=c++23'],
