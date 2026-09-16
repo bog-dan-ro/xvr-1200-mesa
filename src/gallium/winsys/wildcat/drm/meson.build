@@ -9,5 +9,5 @@ libwildcatwinsys = static_library(
     inc_gallium_drivers, inc_gallium_winsys,
   ],
   gnu_symbol_visibility : 'hidden',
-  dependencies : [dep_libdrm, idep_mesautil],
+  dependencies : [dep_libdrm, idep_mesautil, dep_xvr1200_drm],
 )

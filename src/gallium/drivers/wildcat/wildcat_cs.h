@@ -11,7 +11,7 @@
 
 #include "util/simple_mtx.h"
 
-#include "drm-uapi/wildcat_drm.h"
+#include <wildcat_drm.h>
 
 #include "wildcat_3d_client.h"
 
