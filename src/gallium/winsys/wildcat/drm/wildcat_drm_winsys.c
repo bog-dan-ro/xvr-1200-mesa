@@ -8,7 +8,7 @@
 
 #include <xf86drm.h>
 
-#include "drm-uapi/wildcat_drm.h"
+#include <wildcat_drm.h>
 #include "frontend/sw_winsys.h"
 #include "sw/kms-dri/kms_dri_sw_winsys.h"
 

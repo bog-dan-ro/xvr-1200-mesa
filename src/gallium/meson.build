@@ -185,6 +185,9 @@ else
   driver_lima = declare_dependency()
 endif
 if with_gallium_wildcat
+  # The DRM interface header is the kernel driver's (xvr-1200-drm-dev),
+  # not a copy carried in this tree.
+  dep_xvr1200_drm = dependency('xvr-1200-drm', version : '>= 1.55')
   subdir('winsys/wildcat/drm')
   subdir('drivers/wildcat')
 else

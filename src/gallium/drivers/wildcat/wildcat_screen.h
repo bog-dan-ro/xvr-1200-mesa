@@ -6,7 +6,7 @@
 #ifndef WILDCAT_SCREEN_H
 #define WILDCAT_SCREEN_H
 
-#include "drm-uapi/wildcat_drm.h"
+#include <wildcat_drm.h>
 #include "pipe/p_screen.h"
 
 #include "wildcat_cs.h"
