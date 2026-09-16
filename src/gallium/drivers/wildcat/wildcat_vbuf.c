@@ -61,6 +61,23 @@
 #include "draw/draw_private.h"
 #include "draw/draw_vbuf.h"
 #include "draw/draw_vertex.h"
+/*
+ * Mesa 26.2 passes the draw context to run_linear() explicitly and dropped
+ * draw_vertex_shader::draw.  Same hook either way; only the prototype moved.
+ * WILDCAT_DRAW_RUN_LINEAR_TAKES_CTX is set by meson from the mesa version.
+ */
+#ifdef WILDCAT_DRAW_RUN_LINEAR_TAKES_CTX
+#define WC_DRAW_RUN_LINEAR_CTX_PARM        struct draw_context *,
+#define WC_DRAW_RUN_LINEAR_CTX_PARM_NAMED  struct draw_context *draw,
+#define WC_DRAW_RUN_LINEAR_CTX_ARG         draw,
+#define WC_DRAW_RASTERIZER(shader)         (draw)->rasterizer
+#else
+#define WC_DRAW_RUN_LINEAR_CTX_PARM
+#define WC_DRAW_RUN_LINEAR_CTX_PARM_NAMED
+#define WC_DRAW_RUN_LINEAR_CTX_ARG
+#define WC_DRAW_RASTERIZER(shader)         (shader)->draw->rasterizer
+#endif
+
 /* draw_vs.h defines struct draw_vertex_shader, whose run_linear() is what the
  * hardware-T&L matrix probe evaluates.  See the HWTL section below. */
 #include "draw/draw_vs.h"
@@ -8280,7 +8297,8 @@ struct wc_ffl {
    unsigned npass;
    unsigned max_slot;			/* highest constant slot read */
    int verified;			/* <0 poisoned, >=WC_FFL_VERIFY trusted */
-   void (*orig_run_linear)(struct draw_vertex_shader *,
+   void (*orig_run_linear)(WC_DRAW_RUN_LINEAR_CTX_PARM
+                           struct draw_vertex_shader *,
                            const float (*)[4], float (*)[4],
                            const struct draw_buffer_info *,
                            unsigned, unsigned, unsigned, const unsigned *);
@@ -8488,7 +8506,8 @@ wc_ffl_run_batch(const struct wc_ffl *f, const float (*C)[4],
 }
 
 static void
-wc_ffl_run_linear(struct draw_vertex_shader *shader,
+wc_ffl_run_linear(WC_DRAW_RUN_LINEAR_CTX_PARM_NAMED
+                  struct draw_vertex_shader *shader,
                   const float (*input)[4], float (*output)[4],
                   const struct draw_buffer_info *constants,
                   unsigned count, unsigned input_stride,
@@ -8496,7 +8515,7 @@ wc_ffl_run_linear(struct draw_vertex_shader *shader,
 {
    struct wc_ffl *f;
    const float (*C)[4];
-   bool clamp_color = shader->draw->rasterizer->clamp_vertex_color;
+   bool clamp_color = WC_DRAW_RASTERIZER(shader)->clamp_vertex_color;
 
    simple_mtx_lock(&wc_ffl_mtx);
    f = wc_ffl_find(shader);
@@ -8507,7 +8526,7 @@ wc_ffl_run_linear(struct draw_vertex_shader *shader,
       return;
    if (f->verified < 0 || !constants[0].ptr ||
        (size_t)(f->max_slot + 1) * 16 > constants[0].size) {
-      f->orig_run_linear(shader, input, output, constants, count,
+      f->orig_run_linear(WC_DRAW_RUN_LINEAR_CTX_ARG shader, input, output, constants, count,
                          input_stride, output_stride, fetch_elts);
       return;
    }
@@ -8522,7 +8541,7 @@ wc_ffl_run_linear(struct draw_vertex_shader *shader,
       float (*mine)[4] = malloc(bytes);
       bool ok = true;
 
-      f->orig_run_linear(shader, input, output, constants, count,
+      f->orig_run_linear(WC_DRAW_RUN_LINEAR_CTX_ARG shader, input, output, constants, count,
                          input_stride, output_stride, fetch_elts);
       if (!mine)
          return;
@@ -9719,7 +9738,7 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
                wc_hwtl_check_value(v / WC_HWTL_CHECKS, v % WC_HWTL_CHECKS, k, j);
 
    dvs->prepare(dvs, draw);
-   dvs->run_linear(dvs, (const float (*)[4])wvr->hwtl_in[0],
+   dvs->run_linear(WC_DRAW_RUN_LINEAR_CTX_ARG dvs, (const float (*)[4])wvr->hwtl_in[0],
                    (float (*)[4])wvr->hwtl_out[0],
                    draw->pt.user.constants[MESA_SHADER_VERTEX], np,
                    sizeof(wvr->hwtl_in[0]), sizeof(wvr->hwtl_out[0]), NULL);
