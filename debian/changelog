@@ -1,3 +1,10 @@
+mesa (26.2.2+xvr1-2) unstable; urgency=medium
+
+  * Disable LLVM and llvmpipe on sparc64: LLVM has no JIT for this target and
+    its draw path aborts otherwise valid fixed-function Wildcat operations.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 17 Sep 2026 16:20:00 +0300
+
 mesa (26.2.2+xvr1-1) unstable; urgency=medium
 
   * Build from the mesa git tree's debian branch. The wildcat driver and
