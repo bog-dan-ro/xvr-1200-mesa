@@ -52,10 +52,8 @@ VULKAN_LAYERS =
 confflags_TEFLON = -Dteflon=false
 confflags_TESTS = -Dbuild-tests=true
 
-LLVM_ARCHS     = amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x sparc64 x32
-# sparc64 wants LLVM (llvmpipe is the fallback above GL 1.3) but builds no Vulkan
-# driver at all, so it must not appear in mesa-vulkan-drivers' architecture list.
-VULKAN_ARCHS   = $(filter-out sparc64,$(LLVM_ARCHS))
+LLVM_ARCHS     = amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32
+VULKAN_ARCHS   = $(LLVM_ARCHS)
 RUSTICL_ARCHS  = amd64 arm64 armhf i386 loong64 ppc64el riscv64 x32
 NVK_ARCHS      = amd64 arm64 armhf i386 riscv64
 VALGRIND_ARCHS = amd64 arm64 armhf i386 powerpc ppc64 ppc64el riscv64 s390x
@@ -184,10 +182,12 @@ endif
 # The Sun XVR-1200 is the only GPU this port exists for: a GL 1.3 card with no
 # Vulkan, no video decode, and no AMD or NVIDIA silicon anywhere in the machine.
 # Those drivers are most of the build time and all of them are dead weight here,
-# so sparc64 builds the three that can actually run -- the card's own driver and
-# the two software rasterizers behind it.
+# so sparc64 builds the two that can actually run -- the card's own driver and
+# softpipe behind it.  LLVM's sparc64 target has no JIT, so llvmpipe exits with
+# "Target has no JIT support" and merely compiling Gallium with LLVM lets that
+# unusable path leak into fixed-function state-tracker operations.
 ifneq (,$(filter $(DEB_HOST_ARCH), sparc64))
-GALLIUM_DRIVERS   = softpipe llvmpipe wildcat
+GALLIUM_DRIVERS   = softpipe wildcat
 GALLIUM_DEFAULTS  =
 VULKAN_DRIVERS    =
 VULKAN_DEFAULTS   =
