@@ -1,3 +1,10 @@
+mesa (26.2.3+xvr1-1) unstable; urgency=medium
+
+  * Rebase onto 26.2.3, which is what Debian ships now; a clean rebase of
+    all 158 commits, no conflicts touched wildcat or the packaging.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Sep 2026 15:00:00 +0300
+
 mesa (26.2.2+xvr1-2) unstable; urgency=medium
 
   * Disable LLVM and llvmpipe on sparc64: LLVM has no JIT for this target and
