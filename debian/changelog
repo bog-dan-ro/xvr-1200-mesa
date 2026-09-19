@@ -1,3 +1,12 @@
+mesa (26.2.3+xvr1-3) unstable; urgency=medium
+
+  * wildcat: render into an owned target on a render node -- the ABI 1.57
+    cookie interface instead of the DRM_AUTH target ioctl, FINISH instead
+    of SWAP, and a staged materialise into the winsys buffer at end of
+    frame.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 13:30:00 +0300
+
 mesa (26.2.3+xvr1-2) unstable; urgency=medium
 
   * wildcat: allocate through the render-safe GEM ABI on a render node.
