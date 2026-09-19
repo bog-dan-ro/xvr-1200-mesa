@@ -1,3 +1,10 @@
+mesa (26.2.3+xvr1-5) unstable; urgency=medium
+
+  * wildcat: name the reason a framebuffer is ineligible for the native
+    offscreen path, under WILDCAT_TRACE.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 15:00:00 +0300
+
 mesa (26.2.3+xvr1-4) unstable; urgency=medium
 
   * wildcat: answer WINSYS_HANDLE_TYPE_KMS with the GEM handle and set
