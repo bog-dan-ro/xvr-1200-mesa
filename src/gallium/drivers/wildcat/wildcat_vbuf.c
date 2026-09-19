@@ -993,6 +993,7 @@ static struct {
    unsigned frames;
    unsigned tex_uploads;
    unsigned tex_hits;		/* resident, unchanged: no work at all */
+   unsigned tex_engine_copies;	/* filled by the engine, never mapped */
    unsigned tex_evictions;
    unsigned tex_resident_failures;
    /* Hardware T&L: draws the geometry engine transformed, the triangles in
@@ -4588,6 +4589,47 @@ wildcat_vbuf_tex_dump(unsigned index, unsigned w, unsigned h, uint32_t address,
    fclose(f);
 }
 
+/*
+ * The GEM handle naming a resource, or 0. Only a shared resource has one, and
+ * whether it names a render target is the kernel's business: the caller asks for
+ * the copy and falls back on ENOENT.
+ */
+static uint32_t
+wildcat_vbuf_resource_gem_handle(struct wildcat_vbuf_render *wvr,
+                                 struct pipe_resource *res)
+{
+   struct pipe_screen *screen = wvr->softpipe->pipe.screen;
+   struct winsys_handle whandle;
+
+   if (!res || !(res->bind & PIPE_BIND_SHARED) || !screen->resource_get_handle)
+      return 0;
+
+   memset(&whandle, 0, sizeof(whandle));
+   whandle.type = WINSYS_HANDLE_TYPE_KMS;
+   if (!screen->resource_get_handle(screen, NULL, res, &whandle, 0))
+      return 0;
+   return whandle.handle;
+}
+
+/*
+ * Put one map's pixels in place, either from a CPU buffer or -- when the source
+ * is another process's render target -- with the engine, which never touches
+ * system memory. The upload path costs a map, a format conversion and a
+ * power-of-two repack per frame; that was 88% of a compositor's CPU.
+ */
+static bool
+wildcat_vbuf_tex_fill(struct wildcat_vbuf_render *wvr, uint32_t allocation_target,
+                      uint32_t address, unsigned w, unsigned h, unsigned depth,
+                      const uint8_t *bytes, uint32_t texcopy_src,
+                      unsigned copy_w, unsigned copy_h)
+{
+   if (texcopy_src)
+      return wildcat_cs_texcopy(&wvr->cs, texcopy_src, address, w, h,
+                                copy_w, copy_h) == 0;
+   return wildcat_cs_tex_upload(&wvr->cs, allocation_target, address, w, h,
+                                depth, bytes) == 0;
+}
+
 static struct wildcat_tex_entry *
 wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         const struct pipe_sampler_view *view,
@@ -4596,6 +4638,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         unsigned map_count, unsigned mirror_axes,
                         enum wildcat_tex_mode mode,
                         const void *rgba,
+                        uint32_t texcopy_src, unsigned copy_w, unsigned copy_h,
                         unsigned levels, const size_t *level_offset,
                         float s_scale, float t_scale, float r_scale,
                         float s_bias, float t_bias, float r_bias)
@@ -4614,10 +4657,10 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
 
    if (e) {
       for (unsigned i = 0; i < e->map_count; i++) {
-         if (wildcat_cs_tex_upload(&wvr->cs, allocation_target,
-                                   e->address[i], e->width, e->height,
-                                   allocation_depth,
-                                   bytes + (size_t)i * map_bytes)) {
+         if (!wildcat_vbuf_tex_fill(wvr, allocation_target, e->address[i],
+                                    e->width, e->height, allocation_depth,
+                                    bytes + (size_t)i * map_bytes,
+                                    texcopy_src, copy_w, copy_h)) {
             wildcat_vbuf_tex_drop(wvr, e);
             return NULL;
          }
@@ -4681,12 +4724,14 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    }
 
    for (unsigned i = 0; i < map_count; i++) {
-      if (wildcat_cs_tex_upload(&wvr->cs, allocation_target, address[i],
-                                pot_w, pot_h, allocation_depth,
-                                bytes + (size_t)i * map_bytes))
+      if (!wildcat_vbuf_tex_fill(wvr, allocation_target, address[i],
+                                 pot_w, pot_h, allocation_depth,
+                                 bytes + (size_t)i * map_bytes,
+                                 texcopy_src, copy_w, copy_h))
          goto fail;
-      wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h,
-                            address[i], bytes + (size_t)i * map_bytes);
+      if (!texcopy_src)
+         wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h,
+                               address[i], bytes + (size_t)i * map_bytes);
    }
 
    /*
@@ -6508,6 +6553,53 @@ unsupported:
       return false;
    }
 
+   /*
+    * The engine path, before any CPU work: when this resource is another
+    * process's render target -- a compositor sampling a client -- the pixels are
+    * already in VRAM and the engine can move them into texture memory itself,
+    * doing the split-across-two-Cougars to mirrored transform in silicon.
+    *
+    * The alternative below maps the producer's buffer, converts every pixel and
+    * repacks it to a power of two, once per frame. Measured on a 1024x768
+    * client that was 88% of the compositor's CPU and held it to 10.2 fps.
+    *
+    * Restricted to the plain single-map level-0 2D case: a copy fills one level
+    * of one map, and a mirrored or bitmap-mask texture is not what it produces.
+    * ENOENT simply means the buffer is ordinary memory, so fall through.
+    */
+   if (wvr->cs.texcopy_supported && target == WC3C_TEX_TARGET_2D &&
+       map_count == 1u && mirror_axes == 0u &&
+       mode == WILDCAT_TEX_MODE_RGBA && level == 0u) {
+      const uint32_t src = wildcat_vbuf_resource_gem_handle(wvr, res);
+
+      if (src) {
+         struct wildcat_tex_entry *copied = wildcat_vbuf_tex_upload(
+            wvr, view, generation, target, pot_w, pot_h, 1u, 1u,
+            mirror_axes, mode, NULL, src, width, height, 1u, NULL,
+            (float)width / (float)pot_w, (float)height / (float)pot_h, 1.0f,
+            0.0f, 0.0f, 0.0f);
+
+         if (copied) {
+            wildcat_cs_bind_texture(&wvr->cs, hw_unit, copied->target,
+                                    copied->address, copied->width,
+                                    copied->height, copied->depth,
+                                    min_filter, mag_filter, wrap_s, wrap_t,
+                                    wrap_r, border_color, env_mode,
+                                    base_format, env_color);
+            wvr->tex_s_scale[hw_unit] = copied->s_scale;
+            wvr->tex_t_scale[hw_unit] = copied->t_scale;
+            wvr->tex_r_scale[hw_unit] = copied->r_scale;
+            wvr->tex_s_bias[hw_unit] = copied->s_bias;
+            wvr->tex_t_bias[hw_unit] = copied->t_bias;
+            wvr->tex_r_bias[hw_unit] = copied->r_bias;
+            if (!hw_unit)
+               wvr->bitmap_mask = false;
+            wildcat_drops.tex_engine_copies++;
+            return true;
+         }
+      }
+   }
+
    plane_bytes = (size_t)pot_w * pot_h * 4u;
    map_bytes = plane_bytes * (target == WC3C_TEX_TARGET_3D ? pot_d : 1u);
    total_bytes = map_bytes * map_count;
@@ -6640,7 +6732,7 @@ unsupported:
    int64_t upload_t0 = os_time_get_nano();
    entry = converted ? wildcat_vbuf_tex_upload(
       wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
-      mirror_axes, mode, rgba, levels, level_offset,
+      mirror_axes, mode, rgba, 0u, 0u, 0u, levels, level_offset,
       s_scale, t_scale, r_scale, s_bias, t_bias, r_bias) : NULL;
    wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
    free(rgba);
@@ -14627,10 +14719,23 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    if (old_offscreen && !keep_native)
       staged = wildcat_vbuf_stage_offscreen_color(pipe, wvr);
 
-   if (eligible && staged)
+   if (eligible && staged) {
       target_bound = wildcat_cs_set_target(&wvr->cs, true,
                                             fb->width, fb->height) == 0;
-   else {
+      /*
+       * Name the target with the object a consumer will import, so a compositor
+       * can have the engine copy out of it rather than map these pixels and
+       * upload them again. Costs one ioctl per framebuffer bind and nothing if
+       * the buffer is never shared.
+       */
+      if (target_bound && wvr->cs.texcopy_supported && fb->nr_cbufs) {
+         const uint32_t named =
+            wildcat_vbuf_resource_gem_handle(wvr, fb->cbufs[0].texture);
+
+         if (named)
+            (void)wildcat_cs_render_target_attach_gem(&wvr->cs, named);
+      }
+   } else {
       (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
       target_bound = false;
       /*
