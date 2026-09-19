@@ -686,16 +686,25 @@ dri_init_screen(struct dri_screen *screen,
                          &screen->max_gl_es1_version,
                          &screen->max_gl_es2_version);
 
-   /* GL 2.0 and GLES 2.0 support normalized sampling from level-zero NPOT
-    * textures, which is sufficient for window-system images.
+   /*
+    * The target given to every imported EGLImage.  RECT was chosen here for a
+    * driver without non-power-of-two textures, but an image with that target
+    * cannot be bound at all below OpenGL 4.2: glEGLImageTargetTexture2DOES
+    * takes GL_TEXTURE_2D and GL_TEXTURE_EXTERNAL_OES and rejects everything
+    * else with GL_INVALID_ENUM, while binding the RECT resource to
+    * GL_TEXTURE_2D fails the target comparison in st_bind_egl_image with
+    * GL_INVALID_OPERATION.  glEGLImageTargetTexStorageEXT accepts more targets
+    * but needs GL 4.2 or ARB_texture_storage.  So on a fixed-function driver
+    * RECT left dma-buf import with no working path at all, and a Wayland
+    * compositor on one composited an empty window while the client rendered
+    * perfectly.
+    *
+    * npot_textures also says less than it appears to: a driver may decline it
+    * to keep non-power-of-two textures out of its GL contract while still
+    * sampling such an image by padding it, which is what the Wildcat driver
+    * does.  Choose the target a client can actually bind.
     */
-   if (pscreen->caps.npot_textures ||
-       screen->max_gl_compat_version >= 20 ||
-       screen->max_gl_core_version >= 31 ||
-       screen->max_gl_es2_version >= 20)
-      screen->target = PIPE_TEXTURE_2D;
-   else
-      screen->target = PIPE_TEXTURE_RECT;
+   screen->target = PIPE_TEXTURE_2D;
 
    screen->throttle = pscreen->caps.throttle;
    if (pscreen->caps.device_protected_context)

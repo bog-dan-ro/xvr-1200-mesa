@@ -35,6 +35,7 @@
 #include <unistd.h>
 #include <xf86drm.h>
 
+#include "util/log.h"
 #include "util/compiler.h"
 #include "util/format/u_format.h"
 #include "drm-uapi/drm_fourcc.h"
@@ -243,15 +244,31 @@ wildcat_gem_dt_from_handle(struct sw_winsys *ws,
    struct wildcat_gem_dt *dt;
    uint32_t handle = 0;
 
-   /* PRIME only.  A KMS handle means someone is still assuming the display
-    * path, which is exactly what this winsys exists to stop doing. */
-   if (whandle->type != WINSYS_HANDLE_TYPE_FD)
+   /*
+    * PRIME only.  A KMS handle means someone is still assuming the display
+    * path, which is exactly what this winsys exists to stop doing.
+    *
+    * Every refusal here surfaces as GL_INVALID_OPERATION from
+    * glEGLImageTargetTexture2DOES with nothing to say which one it was, so say
+    * it: an unexplained 0x502 on a dma-buf import cost a long detour through
+    * the compositor before the fault was found to be on this side at all.
+    */
+   if (whandle->type != WINSYS_HANDLE_TYPE_FD) {
+      mesa_logw("wildcat: dma-buf import refused: handle type %u is not PRIME\n",
+                whandle->type);
       return NULL;
-   if (whandle->offset != 0 || whandle->plane != 0)
+   }
+   if (whandle->offset != 0 || whandle->plane != 0) {
+      mesa_logw("wildcat: dma-buf import refused: offset %u plane %u, only 0/0 "
+                "is supported\n", whandle->offset, whandle->plane);
       return NULL;
+   }
 
-   if (drmPrimeFDToHandle(wgw->fd, (int)whandle->handle, &handle))
+   if (drmPrimeFDToHandle(wgw->fd, (int)whandle->handle, &handle)) {
+      mesa_logw("wildcat: dma-buf import refused: PrimeFDToHandle(%d): %s\n",
+                (int)whandle->handle, strerror(errno));
       return NULL;
+   }
 
    simple_mtx_lock(&wgw->bo_lock);
    list_for_each_entry(struct wildcat_gem_dt, dt, &wgw->bo_list, link) {
