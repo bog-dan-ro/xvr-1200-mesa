@@ -388,6 +388,9 @@ struct wildcat_cs {
 
    /* Circular command arena, created lazily and never reallocated. */
    uint32_t bo_handle;
+   /* True when it is a wildcat GEM object rather than a KMS dumb buffer: a
+    * render node cannot call CREATE_DUMB, so it closes with GEM_CLOSE. */
+   bool bo_is_gem;
    uint32_t bo_words;		/* arena capacity in words */
    void *bo_map;
    uint64_t bo_map_size;
