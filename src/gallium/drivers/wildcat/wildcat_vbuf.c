@@ -14729,8 +14729,22 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    if (wvr->cs.msaa_active && !new_msaa)
       (void)wildcat_cs_set_msaa(&wvr->cs, false);
 
-   if (old_offscreen && !keep_native)
-      staged = wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+   if (old_offscreen && !keep_native) {
+      /*
+       * Staging reads the whole colour attachment back into the shared buffer
+       * so a CPU consumer can see it. Once a consumer is copying out of the
+       * target with the engine that buffer is never read, and the readback is
+       * the single most expensive thing this process does: perf put 93% of the
+       * producer's CPU in it (wildcat_texture_map plus
+       * wc_color_readback_locked).
+       *
+       * The kernel counts those copies, so this adapts rather than assumes:
+       * a consumer that is not this driver never copies, the count stays zero,
+       * and the staged path continues for it.
+       */
+      staged = wvr->cs.target_copied ?
+         true : wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+   }
 
    if (eligible && staged) {
       target_bound = wildcat_cs_set_target(&wvr->cs, true,
@@ -14746,8 +14760,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
             wildcat_vbuf_resource_gem_handle(wvr, fb->cbufs[0].texture);
 
          if (wildcat_trace_enabled())
-            mesa_logw("wildcat: naming the target with gem %u (bind %#x)\n",
-                      named, fb->cbufs[0].texture->bind);
+            mesa_logw("wildcat: naming the target with gem %u (bind %#x), "
+                      "copies so far %u\n", named,
+                      fb->cbufs[0].texture->bind, wvr->cs.target_copied);
          if (named &&
              wildcat_cs_render_target_attach_gem(&wvr->cs, named) &&
              wildcat_trace_enabled())

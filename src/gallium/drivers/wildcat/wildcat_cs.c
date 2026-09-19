@@ -2715,12 +2715,17 @@ wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs, uint32_t gem_handle)
    rt.op = DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM;
    rt.cookie = cs->render_target_cookie;
    rt.gem_handle = gem_handle;
-   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt) ? -1 : 0;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
+      return -1;
+   /* How many times a consumer has taken the pixels straight out of VRAM. */
+   cs->target_copied = rt.copies;
+   return 0;
 }
 
 static void
 wildcat_cs_render_target_release(struct wildcat_cs *cs)
 {
+   cs->target_copied = 0;
    if (!cs->render_target_cookie)
       return;
    /* Unbind before destroy: the kernel refuses to destroy a bound object, and
