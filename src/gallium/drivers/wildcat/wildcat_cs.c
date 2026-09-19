@@ -885,12 +885,66 @@ wildcat_cs_fini(struct wildcat_cs *cs)
       cs->bo_map = NULL;
    }
    if (cs->bo_handle) {
-      struct drm_mode_destroy_dumb dreq = {0};
+      if (cs->bo_is_gem) {
+         struct drm_gem_close close_req = {0};
 
-      dreq.handle = cs->bo_handle;
-      drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+         close_req.handle = cs->bo_handle;
+         drmIoctl(cs->drm_fd, DRM_IOCTL_GEM_CLOSE, &close_req);
+      } else {
+         struct drm_mode_destroy_dumb dreq = {0};
+
+         dreq.handle = cs->bo_handle;
+         drmIoctl(cs->drm_fd, DRM_IOCTL_MODE_DESTROY_DUMB, &dreq);
+      }
       cs->bo_handle = 0;
+      cs->bo_is_gem = false;
    }
+}
+
+/*
+ * The command BO as a plain GEM object.  A render node cannot call CREATE_DUMB
+ * -- that is a KMS ioctl and DRM refuses it with EACCES -- so without this a
+ * render client had no command buffer at all: every wildcat_cs_submit() bailed
+ * before the ioctl and not one DRAW reached the kernel, while the CLEAR ioctl,
+ * which needs no command BO, kept working.  The result looked like a driver
+ * that accepted draws and drew nothing.
+ */
+static bool
+wildcat_cs_ensure_bo_gem(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_gem_create create = {0};
+   struct drm_wildcat_gem_mmap_offset mmap_offset = {0};
+   struct drm_gem_close close_req = {0};
+   void *map;
+
+   create.size = (uint64_t)cs->bo_words * 4;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_GEM_CREATE, &create)) {
+      mesa_logw("wildcat: command BO GEM_CREATE failed: %s\n",
+                strerror(errno));
+      return false;
+   }
+
+   mmap_offset.handle = create.handle;
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_GEM_MMAP_OFFSET, &mmap_offset))
+      goto close;
+
+   map = mmap(NULL, create.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+              cs->drm_fd, mmap_offset.offset);
+   if (map == MAP_FAILED)
+      goto close;
+
+   cs->bo_handle = create.handle;
+   cs->bo_is_gem = true;
+   cs->bo_map = map;
+   cs->bo_map_size = create.size;
+   cs->bo_words = (uint32_t)(create.size / 4);
+   return true;
+
+close:
+   mesa_logw("wildcat: command BO GEM map failed: %s\n", strerror(errno));
+   close_req.handle = create.handle;
+   drmIoctl(cs->drm_fd, DRM_IOCTL_GEM_CLOSE, &close_req);
+   return false;
 }
 
 /* One 32-bit-per-pixel single-row dumb BO is exactly a word array. */
@@ -903,6 +957,9 @@ wildcat_cs_ensure_bo(struct wildcat_cs *cs)
 
    if (cs->bo_handle)
       return true;
+
+   if (cs->render_node)
+      return wildcat_cs_ensure_bo_gem(cs);
 
    creq.width = cs->bo_words;
    creq.height = 1;
