@@ -1,3 +1,15 @@
+mesa (26.2.3+xvr1-6) unstable; urgency=medium
+
+  * egl/wayland: name array formats in dri2_wl_visuals[] instead of the packed
+    PIPE_FORMAT_xxxx8888 aliases, which mean a different byte order on each
+    endianness.  On sparc64 the XRGB8888 row described memory B,G,R,X in its
+    fourcc and X,R,G,B in its pipe format, so every eglSwapBuffers() on the
+    server's native visual indexed the modifier array with -1 and took SIGBUS.
+  * egl/wayland: refuse a wl_buffer whose fourcc has no visual row rather than
+    indexing the table with it.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 15:40:00 +0300
+
 mesa (26.2.3+xvr1-5) unstable; urgency=medium
 
   * wildcat: name the reason a framebuffer is ineligible for the native
