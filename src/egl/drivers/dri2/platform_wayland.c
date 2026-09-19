@@ -80,6 +80,19 @@ static const struct dri2_wl_visual {
     */
    int alt_pipe_format;
    int opaque_wl_drm_format;
+
+   /*
+    * Both format columns name *array* formats deliberately.  A fourcc denotes
+    * a byte order in memory, so the packed PIPE_FORMAT_xxxx8888 aliases cannot
+    * appear here: they are #defined to a different array format on each
+    * endianness, and on a big-endian host they paired DRM_FORMAT_XRGB8888
+    * (memory B,G,R,X) with PIPE_FORMAT_X8R8G8B8_UNORM (memory X,R,G,B).  EGL
+    * then advertised an XR24 config whose images came back as BX24, which is
+    * what loader_pipe_format_to_fourcc() has always called that array format,
+    * and dri2_wl_visual_idx_from_fourcc() found no row for it.  Naming the
+    * array formats is a no-op on little-endian, where the aliases expand to
+    * exactly these.
+    */
 } dri2_wl_visuals[] = {
    {
       DRM_FORMAT_ABGR16161616F,
@@ -131,13 +144,13 @@ static const struct dri2_wl_visual {
    },
    {
       DRM_FORMAT_XRGB8888,
-      PIPE_FORMAT_BGRX8888_UNORM,
+      PIPE_FORMAT_B8G8R8X8_UNORM,
       PIPE_FORMAT_NONE,
       DRM_FORMAT_XRGB8888,
    },
    {
       DRM_FORMAT_ARGB8888,
-      PIPE_FORMAT_BGRA8888_UNORM,
+      PIPE_FORMAT_B8G8R8A8_UNORM,
       PIPE_FORMAT_NONE,
       DRM_FORMAT_XRGB8888,
    },
@@ -149,13 +162,13 @@ static const struct dri2_wl_visual {
    },
    {
       DRM_FORMAT_ABGR8888,
-      PIPE_FORMAT_RGBA8888_UNORM,
+      PIPE_FORMAT_R8G8B8A8_UNORM,
       PIPE_FORMAT_NONE,
       DRM_FORMAT_XBGR8888,
    },
    {
       DRM_FORMAT_XBGR8888,
-      PIPE_FORMAT_RGBX8888_UNORM,
+      PIPE_FORMAT_R8G8B8X8_UNORM,
       PIPE_FORMAT_NONE,
       DRM_FORMAT_XBGR8888,
    },
@@ -1681,6 +1694,15 @@ create_wl_buffer(struct dri2_egl_display *dri2_dpy,
    bool mod_invalid_supported = false;
    int visual_idx = dri2_wl_visual_idx_from_fourcc(fourcc);
    assert(visual_idx != -1);
+   /*
+    * The assert is compiled out of a release build, and the image's fourcc
+    * comes from the format tables rather than from this one, so a mismatch
+    * between them reached formats.modifiers[-1] and dereferenced whatever it
+    * held -- a SIGBUS on an alignment-strict host.  Refusing the buffer turns
+    * that into an ordinary EGL_BAD_ALLOC from eglSwapBuffers.
+    */
+   if (visual_idx == -1)
+      return NULL;
 
    uint64_t *mod;
    u_vector_foreach(mod, &dri2_dpy->formats.modifiers[visual_idx])
