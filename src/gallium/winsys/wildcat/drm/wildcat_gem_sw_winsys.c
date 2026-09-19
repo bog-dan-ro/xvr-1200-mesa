@@ -24,7 +24,8 @@
  *   - no displaytarget_display.  A render node never presents -- the loader's
  *     window-system copy does that -- so the hook asserts rather than pretending.
  *   - no scanout assumptions.  Nothing here asks KMS anything, which is the
- *     whole point.
+ *     whole point.  Note that WINSYS_HANDLE_TYPE_KMS is NOT such an assumption:
+ *     it is a GEM handle on this file, and the loader needs it.
  */
 
 #include <errno.h>
@@ -36,6 +37,7 @@
 
 #include "util/compiler.h"
 #include "util/format/u_format.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/list.h"
 #include "util/simple_mtx.h"
 #include "util/u_math.h"
@@ -295,12 +297,26 @@ wildcat_gem_dt_get_handle(struct sw_winsys *ws, struct sw_displaytarget *sdt,
 
    whandle->stride = dt->stride;
    whandle->offset = 0;
+   /*
+    * The buffer is linear by construction -- this winsys allocates a plain
+    * shmem GEM with a stride it chose itself.  Saying so is not optional: the
+    * dmabuf path carries the modifier to the compositor, and an unset one is
+    * not "linear", it is garbage.
+    */
+   whandle->modifier = DRM_FORMAT_MOD_LINEAR;
 
    switch (whandle->type) {
    case WINSYS_HANDLE_TYPE_KMS:
-      /* Refused on purpose: a KMS handle from a render node is meaningless,
-       * and handing one out is how a caller ends up assuming it can scan out. */
-      return false;
+      /*
+       * WINSYS_HANDLE_TYPE_KMS is a GEM handle on this DRM file.  It is NOT a
+       * statement about scanout, which is what an earlier version of this
+       * function assumed when it refused the request "on principle" -- and
+       * that refusal was enough to fail eglSwapBuffers with EGL_BAD_ALLOC,
+       * because the loader asks for exactly this when it builds the buffer it
+       * hands the compositor.  kms-dri answers it the same way.
+       */
+      whandle->handle = dt->handle;
+      return true;
    case WINSYS_HANDLE_TYPE_FD:
       if (drmPrimeHandleToFD(wgw->fd, dt->handle, DRM_CLOEXEC | DRM_RDWR, &fd))
          return false;
