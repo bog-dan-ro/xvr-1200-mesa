@@ -61,6 +61,16 @@ wildcat_cs_query_scanout(int drm_fd, unsigned *width, unsigned *height)
 
    if (drm_fd < 0)
       return false;
+   /*
+    * A render node has no KMS at all: drmModeGetResources() is refused with
+    * EACCES by construction, and asking is the other half of gap M1.  It was
+    * harmless -- the caller treats a failure as "no scanout yet" -- but a
+    * client that never has a scanout asked 16 times in a 20 s run, and a
+    * refusal repeated is indistinguishable in a log from a refusal that
+    * matters.  Do not ask.
+    */
+   if (drmGetNodeTypeFromFd(drm_fd) == DRM_NODE_RENDER)
+      return false;
 
    res = drmModeGetResources(drm_fd);
    if (!res)
