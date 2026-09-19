@@ -4601,7 +4601,14 @@ wildcat_vbuf_resource_gem_handle(struct wildcat_vbuf_render *wvr,
    struct pipe_screen *screen = wvr->softpipe->pipe.screen;
    struct winsys_handle whandle;
 
-   if (!res || !(res->bind & PIPE_BIND_SHARED) || !screen->resource_get_handle)
+   /*
+    * A winsys displaytarget is the exact condition: only such a resource has a
+    * handle at all, and softpipe_resource_get_handle() asserts on one without.
+    * PIPE_BIND_SHARED is NOT the test -- an imported EGLImage arrives with bind
+    * 0xa (render target | sampler view) and no SHARED bit, so gating on it
+    * rejected precisely the resources this path exists for.
+    */
+   if (!res || !softpipe_resource(res)->dt || !screen->resource_get_handle)
       return 0;
 
    memset(&whandle, 0, sizeof(whandle));
@@ -6572,6 +6579,9 @@ unsupported:
        mode == WILDCAT_TEX_MODE_RGBA && level == 0u) {
       const uint32_t src = wildcat_vbuf_resource_gem_handle(wvr, res);
 
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: engine-copy candidate %ux%u bind %#x -> gem %u\n",
+                   width, height, res->bind, src);
       if (src) {
          struct wildcat_tex_entry *copied = wildcat_vbuf_tex_upload(
             wvr, view, generation, target, pot_w, pot_h, 1u, 1u,
@@ -6579,6 +6589,9 @@ unsupported:
             (float)width / (float)pot_w, (float)height / (float)pot_h, 1.0f,
             0.0f, 0.0f, 0.0f);
 
+         if (!copied && wildcat_trace_enabled())
+            mesa_logw("wildcat: engine copy from gem %u declined: %s\n",
+                      src, strerror(errno));
          if (copied) {
             wildcat_cs_bind_texture(&wvr->cs, hw_unit, copied->target,
                                     copied->address, copied->width,
@@ -14732,8 +14745,13 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
          const uint32_t named =
             wildcat_vbuf_resource_gem_handle(wvr, fb->cbufs[0].texture);
 
-         if (named)
-            (void)wildcat_cs_render_target_attach_gem(&wvr->cs, named);
+         if (wildcat_trace_enabled())
+            mesa_logw("wildcat: naming the target with gem %u (bind %#x)\n",
+                      named, fb->cbufs[0].texture->bind);
+         if (named &&
+             wildcat_cs_render_target_attach_gem(&wvr->cs, named) &&
+             wildcat_trace_enabled())
+            mesa_logw("wildcat: ATTACH_GEM failed: %s\n", strerror(errno));
       }
    } else {
       (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
