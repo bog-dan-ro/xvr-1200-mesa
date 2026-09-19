@@ -1,3 +1,18 @@
+mesa (26.2.3+xvr2-1) unstable; urgency=medium
+
+  * dri: give an imported EGLImage a target a client can bind.  Imported images
+    were created as PIPE_TEXTURE_RECT whenever the driver declines
+    npot_textures, and nothing can bind such an image below OpenGL 4.2, so
+    dma-buf import had no working path at all and a Wayland compositor
+    composited an empty window while the client rendered correctly.
+  * wildcat: say why a dma-buf import was refused instead of surfacing every
+    refusal as a bare GL_INVALID_OPERATION.
+  * New upstream marker rather than a Debian revision: our changes live in the
+    orig tarball, so a code change IS an upstream change.  See
+    packages/debian/README.md.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 19:40:00 +0300
+
 mesa (26.2.3+xvr1-8) unstable; urgency=medium
 
   * wildcat: allocate the command BO as a GEM object on a render node.
