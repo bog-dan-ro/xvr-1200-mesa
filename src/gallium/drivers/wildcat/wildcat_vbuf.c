@@ -1901,6 +1901,22 @@ wildcat_vbuf_offscreen_format(enum pipe_format format)
  * softpipe until its storage and readback lifetime is independently proved.
  * WILDCAT_NATIVE=2 retains the old scanout-stretch laboratory behaviour.
  */
+/*
+ * Say WHY, not just no.
+ *
+ * This predicate has eight ways to answer false and the caller only ever saw
+ * "(software)".  Narrowing it by elimination from the outside cost two wrong
+ * conclusions -- depth, then the feature bits -- before anyone thought to ask
+ * the function.  One trace line ends that, and it costs nothing when the trace
+ * is off, which is the same bargain docs/16 section 16.2.6 rule 4 asks for.
+ */
+#define WC_OFFSCREEN_NO(reason)                                               \
+   do {                                                                       \
+      if (wildcat_trace_enabled())                                            \
+         mesa_logw("wildcat: offscreen ineligible: %s\n", (reason));          \
+      return false;                                                           \
+   } while (0)
+
 static bool
 wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
                                 const struct pipe_framebuffer_state *fb)
@@ -1908,17 +1924,24 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
    const struct pipe_surface *cbuf;
    unsigned sw, sh;
 
-   if (wildcat_native_mode() != WILDCAT_NATIVE_ON ||
-       !wvr->cs.offscreen_target_supported ||
-       !wildcat_vbuf_fb_is_offscreen(wvr, fb) || fb->zsbuf.texture ||
-       fb->cbufs[0].texture->nr_samples > 1 ||
+   if (wildcat_native_mode() != WILDCAT_NATIVE_ON)
+      WC_OFFSCREEN_NO("WILDCAT_NATIVE is not 1");
+   if (!wvr->cs.offscreen_target_supported)
+      WC_OFFSCREEN_NO("the kernel does not offer an explicit colour target");
+   if (!wildcat_vbuf_fb_is_offscreen(wvr, fb))
+      WC_OFFSCREEN_NO("the framebuffer is a presentation target, not offscreen");
+   if (fb->zsbuf.texture)
+      WC_OFFSCREEN_NO("it has a depth/stencil attachment");
+   if (fb->cbufs[0].texture->nr_samples > 1 ||
        fb->cbufs[0].texture->nr_storage_samples > 1)
-      return false;
+      WC_OFFSCREEN_NO("it is multisampled");
    cbuf = &fb->cbufs[0];
-   if (cbuf->level || cbuf->first_layer || cbuf->last_layer ||
-       cbuf->format != cbuf->texture->format ||
-       !wildcat_vbuf_offscreen_format(cbuf->format))
-      return false;
+   if (cbuf->level || cbuf->first_layer || cbuf->last_layer)
+      WC_OFFSCREEN_NO("the colour surface is not level 0, layer 0");
+   if (cbuf->format != cbuf->texture->format)
+      WC_OFFSCREEN_NO("the surface format is a view of a different texture format");
+   if (!wildcat_vbuf_offscreen_format(cbuf->format))
+      WC_OFFSCREEN_NO("the colour format is not one of the 8888 shapes");
    /*
     * A render node has no scanout to be bounded by, and asking KMS is refused
     * there anyway.  The kernel's own target planner is the bound that matters:
@@ -1926,12 +1949,20 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
     * fit, and a refusal drops this frame back to softpipe rather than
     * rendering it wrong.
     */
-   if (wvr->cs.render_node)
-      return fb->width && fb->height;
+   if (wvr->cs.render_node) {
+      if (!fb->width || !fb->height)
+         WC_OFFSCREEN_NO("zero-sized framebuffer");
+      return true;
+   }
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
-      return false;
-   return fb->width && fb->height && fb->width <= sw && fb->height <= sh;
+      WC_OFFSCREEN_NO("nothing is scanning out");
+   if (!fb->width || !fb->height)
+      WC_OFFSCREEN_NO("zero-sized framebuffer");
+   if (fb->width > sw || fb->height > sh)
+      WC_OFFSCREEN_NO("larger than the scanout");
+   return true;
 }
+#undef WC_OFFSCREEN_NO
 
 static bool
 wildcat_vbuf_fb_is_scanout(struct wildcat_vbuf_render *wvr)
