@@ -2121,7 +2121,21 @@ wildcat_cs_submit(struct wildcat_cs *cs)
                 cs->stream.entry_capacity);
       return -1;
    }
-   if (!cs->stream.count || !cs->stream.entry_count)
+   if (!cs->stream.entry_count) {
+      /*
+       * Nothing was built since the last submit, which is not a failure.  The
+       * swap path finishes twice -- once for the frame's draws, and again
+       * while staging the colour target for sampling -- and the second call
+       * finds the stream already consumed.  Returning -1 for it failed
+       * wildcat_cs_finish(), which the staging read took for a readback
+       * failure and answered by keeping the whole frame in softpipe.
+       *
+       * stream_open was cleared above, so the next wildcat_cs_begin() resets
+       * the buffer and discards the trailer just emitted into it.
+       */
+      return 0;
+   }
+   if (!cs->stream.count)
       return -1;
 
    if (wildcat_cs_dump_enabled())
