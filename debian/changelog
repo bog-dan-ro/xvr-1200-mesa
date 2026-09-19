@@ -1,3 +1,11 @@
+mesa (26.2.3+xvr1-4) unstable; urgency=medium
+
+  * wildcat: answer WINSYS_HANDLE_TYPE_KMS with the GEM handle and set
+    DRM_FORMAT_MOD_LINEAR on exported buffers; without either, a render-node
+    client failed eglSwapBuffers with EGL_BAD_ALLOC.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 14:30:00 +0300
+
 mesa (26.2.3+xvr1-3) unstable; urgency=medium
 
   * wildcat: render into an owned target on a render node -- the ABI 1.57
