@@ -1,3 +1,14 @@
+mesa (26.2.3+xvr3-1) unstable; urgency=medium
+
+  * wildcat: fill a sampled texture from another process's render target with
+    the engine (ABI 1.60) instead of mapping that process's pixels, converting
+    every one and repacking to a power of two.  That upload was 88% of a
+    compositor's CPU and held a 1024x768 client to 10.2 fps.
+  * wildcat: name a bound render target with the shared object a consumer will
+    import, so the copy has a source to resolve.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 21:40:00 +0300
+
 mesa (26.2.3+xvr2-1) unstable; urgency=medium
 
   * dri: give an imported EGLImage a target a client can bind.  Imported images
