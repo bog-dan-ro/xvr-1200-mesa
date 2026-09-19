@@ -375,6 +375,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->render_target_supported =
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
+   cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY);
    /* On a render node the cookie interface is the ONLY way to get a target, so
     * offscreen support means that, not the ABI 1.36 ioctl. */
    if (cs->render_node)
@@ -499,6 +500,28 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
       return -1;
    *out_address = req.address;
    return 0;
+}
+
+int
+wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
+                   uint32_t dst_address, uint32_t tex_w, uint32_t tex_h,
+                   uint32_t width, uint32_t height)
+{
+   struct drm_wildcat_texcopy req = {0};
+
+   if (!cs->texcopy_supported) {
+      errno = ENOTSUP;
+      return -1;
+   }
+
+   req.size = sizeof(req);
+   req.src_gem_handle = src_gem_handle;
+   req.dst_address = dst_address;
+   req.tex_width = tex_w;
+   req.tex_height = tex_h;
+   req.width = width;
+   req.height = height;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXCOPY, &req) ? -1 : 0;
 }
 
 int
@@ -2673,6 +2696,26 @@ wildcat_cs_render_target_op(struct wildcat_cs *cs, uint32_t op,
    if (!ret && out_cookie)
       *out_cookie = rt.cookie;
    return ret;
+}
+
+/*
+ * ABI 1.60.  Name the bound target with a shared object, so a consumer holding
+ * that object's PRIME fd can have the engine copy out of it instead of mapping
+ * our pixels.  Harmless when nobody imports it.
+ */
+int
+wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs, uint32_t gem_handle)
+{
+   struct drm_wildcat_render_target rt = {0};
+
+   if (!cs->texcopy_supported || !cs->render_target_cookie || !gem_handle)
+      return -1;
+
+   rt.size = sizeof(rt);
+   rt.op = DRM_WILDCAT_RENDER_TARGET_ATTACH_GEM;
+   rt.cookie = cs->render_target_cookie;
+   rt.gem_handle = gem_handle;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt) ? -1 : 0;
 }
 
 static void

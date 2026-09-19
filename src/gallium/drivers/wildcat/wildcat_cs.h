@@ -309,6 +309,9 @@ struct wildcat_cs {
     */
    bool render_node;
    bool render_target_supported;
+   /* ABI 1.60: a producer's render target can be copied into one of this
+    * file's textures by the engine, instead of being read back and uploaded. */
+   bool texcopy_supported;
    uint32_t render_target_cookie;
    /* Bytes of texture memory the kernel will hand out (ABI 1.15); 0 means the
     * kernel is older and only one texture can be live, at address 0. */
@@ -483,6 +486,20 @@ int wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
 int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target,
                          uint32_t width, uint32_t height, uint32_t depth,
                          uint32_t level, uint32_t *out_address);
+/*
+ * ABI 1.60.  Fill an already-allocated texture from another process's render
+ * target with the engine, instead of mapping that process's pixels and
+ * uploading them.  `src_gem_handle` is a handle in THIS file's table, imported
+ * from the producer, which named its target with it.
+ *
+ * Returns 0, or -1 with errno set; ENOENT means the object names no target,
+ * which is the ordinary "that buffer is just memory" case and wants the upload
+ * path instead.
+ */
+int wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
+                       uint32_t dst_address, uint32_t tex_w, uint32_t tex_h,
+                       uint32_t width, uint32_t height);
+
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
                           uint32_t depth, const void *rgba8);
@@ -681,6 +698,8 @@ int wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl);
 /* Select the live display or a bounded kernel-owned offscreen target.  Target
  * switches are render-finished boundaries and OFFSCREEN disables the display
  * double buffer first. */
+int wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs,
+                                        uint32_t gem_handle);
 int wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
                           uint32_t width, uint32_t height);
 
