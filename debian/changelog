@@ -1,3 +1,14 @@
+mesa (26.2.3+xvr1-8) unstable; urgency=medium
+
+  * wildcat: allocate the command BO as a GEM object on a render node.
+    CREATE_DUMB is a KMS ioctl and DRM refuses it there, and there was no
+    fallback, so wildcat_cs_submit() bailed before the ioctl and not one DRAW
+    reached the kernel.  The CLEAR ioctl needs no command BO and kept working,
+    so a Wayland client cleared correctly, counted its draws, and rendered
+    nothing.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 19:05:00 +0300
+
 mesa (26.2.3+xvr1-7) unstable; urgency=medium
 
   * wildcat: an open command stream with no entries is nothing to do, not a
