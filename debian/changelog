@@ -1,3 +1,13 @@
+mesa (26.2.3+xvr1-7) unstable; urgency=medium
+
+  * wildcat: an open command stream with no entries is nothing to do, not a
+    failure.  The swap path finishes twice for an offscreen target -- once for
+    the frame's draws and again while staging the colour attachment for
+    sampling -- and the second call failed, which the staging read reported as
+    a readback failure and answered by keeping the frame in softpipe.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 16:30:00 +0300
+
 mesa (26.2.3+xvr1-6) unstable; urgency=medium
 
   * egl/wayland: name array formats in dri2_wl_visuals[] instead of the packed
