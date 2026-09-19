@@ -297,6 +297,19 @@ struct wildcat_cs {
    bool offscreen_target;
    uint32_t target_width;
    uint32_t target_height;
+   /*
+    * ABI 1.57/1.58: the same explicit colour target, reached the other way.
+    *
+    * A render node cannot use DRM_IOCTL_WILDCAT_TARGET -- it is DRM_AUTH, and
+    * a Wayland client has no way to be authenticated since Mesa removed
+    * wl_drm.  It uses the cookie interface instead: CREATE an owned target
+    * object, BIND it, and the kernel's ownership gate then lets that file, and
+    * only that file, draw into it.  Same hardware target underneath; different
+    * door, because the render-node door is the only one a client can open.
+    */
+   bool render_node;
+   bool render_target_supported;
+   uint32_t render_target_cookie;
    /* Bytes of texture memory the kernel will hand out (ABI 1.15); 0 means the
     * kernel is older and only one texture can be live, at address 0. */
    uint64_t tex_pool_bytes;
