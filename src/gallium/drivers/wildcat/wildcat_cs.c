@@ -361,6 +361,14 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    cs->offscreen_target_supported =
       features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
+   cs->render_node = drmGetNodeTypeFromFd(cs->drm_fd) == DRM_NODE_RENDER;
+   cs->render_target_supported =
+      (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
+      (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
+   /* On a render node the cookie interface is the ONLY way to get a target, so
+    * offscreen support means that, not the ABI 1.36 ioctl. */
+   if (cs->render_node)
+      cs->offscreen_target_supported = cs->render_target_supported;
    cs->hidden_draw_supported =
       cs->double_buffer_supported &&
       (features & DRM_WILDCAT_FEATURE_HIDDEN_DRAW) != 0;
@@ -2479,6 +2487,11 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
    return 0;
 }
 
+static int wildcat_cs_render_target_select(struct wildcat_cs *cs,
+                                          bool offscreen, uint32_t width,
+                                          uint32_t height);
+static void wildcat_cs_render_target_release(struct wildcat_cs *cs);
+
 int
 wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
                       uint32_t width, uint32_t height)
@@ -2523,23 +2536,111 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
    if (wildcat_cs_finish(cs))
       return -1;
 
-   target.size = sizeof(target);
-   target.op = offscreen ? DRM_WILDCAT_TARGET_OFFSCREEN :
-                           DRM_WILDCAT_TARGET_DISPLAY;
-   target.width = offscreen ? width : 0;
-   target.height = offscreen ? height : 0;
-   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TARGET, &target);
-   if (ret) {
-      mesa_logw("wildcat: TARGET/%s %ux%u failed: %s\n",
-                offscreen ? "OFFSCREEN" : "DISPLAY", width, height,
-                strerror(errno));
-      return ret;
+   if (cs->render_node) {
+      ret = wildcat_cs_render_target_select(cs, offscreen, width, height);
+      if (ret)
+         return ret;
+   } else {
+      target.size = sizeof(target);
+      target.op = offscreen ? DRM_WILDCAT_TARGET_OFFSCREEN :
+                              DRM_WILDCAT_TARGET_DISPLAY;
+      target.width = offscreen ? width : 0;
+      target.height = offscreen ? height : 0;
+      ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TARGET, &target);
+      if (ret) {
+         mesa_logw("wildcat: TARGET/%s %ux%u failed: %s\n",
+                   offscreen ? "OFFSCREEN" : "DISPLAY", width, height,
+                   strerror(errno));
+         return ret;
+      }
    }
 
    cs->offscreen_target = offscreen;
    cs->target_width = offscreen ? width : 0;
    cs->target_height = offscreen ? height : 0;
    cs->render_pending = false;
+   return 0;
+}
+
+/*
+ * The render-node door to the same explicit colour target.
+ *
+ * DRM_IOCTL_WILDCAT_RENDER_TARGET is CREATE / BIND / UNBIND / DESTROY over
+ * opaque cookies, and the kernel refuses any of them for a cookie this file
+ * does not own.  Binding is what makes the ownership gate admit this file's
+ * DRAWs, so a bound target is not an optimisation here -- it is the whole
+ * permission.
+ *
+ * One object at a time: a size change destroys and recreates rather than
+ * keeping a cache, because at most one target may be bound device-wide and a
+ * stale object would hold that slot against every other client.
+ */
+static int
+wildcat_cs_render_target_op(struct wildcat_cs *cs, uint32_t op,
+                            uint32_t cookie, uint32_t width, uint32_t height,
+                            uint32_t *out_cookie)
+{
+   struct drm_wildcat_render_target rt = {0};
+   int ret;
+
+   rt.size = sizeof(rt);
+   rt.op = op;
+   rt.cookie = cookie;
+   rt.width = width;
+   rt.height = height;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt);
+   if (!ret && out_cookie)
+      *out_cookie = rt.cookie;
+   return ret;
+}
+
+static void
+wildcat_cs_render_target_release(struct wildcat_cs *cs)
+{
+   if (!cs->render_target_cookie)
+      return;
+   /* Unbind before destroy: the kernel refuses to destroy a bound object, and
+    * that refusal is deliberate -- it is what stops a client dropping the
+    * target out from under work still queued against it. */
+   (void)wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_UNBIND,
+                                     cs->render_target_cookie, 0, 0, NULL);
+   (void)wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_DESTROY,
+                                     cs->render_target_cookie, 0, 0, NULL);
+   cs->render_target_cookie = 0;
+}
+
+static int
+wildcat_cs_render_target_select(struct wildcat_cs *cs, bool offscreen,
+                                uint32_t width, uint32_t height)
+{
+   uint32_t cookie = 0;
+
+   if (!offscreen) {
+      /* There is no display target for a render node to go back to; dropping
+       * the object is the whole of "deselect". */
+      wildcat_cs_render_target_release(cs);
+      return 0;
+   }
+   if (cs->render_target_cookie &&
+       cs->target_width == width && cs->target_height == height)
+      return 0;
+
+   wildcat_cs_render_target_release(cs);
+   if (wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_CREATE, 0,
+                                   width, height, &cookie)) {
+      mesa_logw("wildcat: RENDER_TARGET/CREATE %ux%u failed: %s\n",
+                width, height, strerror(errno));
+      return -1;
+   }
+   if (wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_BIND, cookie,
+                                   0, 0, NULL)) {
+      mesa_logw("wildcat: RENDER_TARGET/BIND %ux%u failed: %s\n",
+                width, height, strerror(errno));
+      (void)wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_DESTROY,
+                                        cookie, 0, 0, NULL);
+      return -1;
+   }
+   cs->render_target_cookie = cookie;
    return 0;
 }
 
@@ -2556,7 +2657,14 @@ wildcat_cs_swap(struct wildcat_cs *cs)
       return -1;
 
    submit.size = sizeof(submit);
-   submit.op = DRM_WILDCAT_SUBMIT_SWAP;
+   /*
+    * A render node never presents: ABI 1.58 refuses SUBMIT_SWAP to it, because
+    * SWAP can select the displayed IMAGE.  The end of a frame there is the
+    * render-finished boundary and nothing more -- the compositor does the
+    * presenting, from the buffer the winsys handed it.
+    */
+   submit.op = cs->render_node ? DRM_WILDCAT_SUBMIT_FINISH
+                               : DRM_WILDCAT_SUBMIT_SWAP;
    /* Split, because the kernel's own accounting for these two ioctls came to
     * 0.3 s against the 6.4 s measured here -- so which of the two the client
     * actually sits in is the question, and it cannot be answered from inside

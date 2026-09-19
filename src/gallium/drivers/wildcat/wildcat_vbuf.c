@@ -1861,6 +1861,16 @@ wildcat_vbuf_fb_is_offscreen(struct wildcat_vbuf_render *wvr,
    if (wildcat_vbuf_native_msaa_eligible(wvr, fb))
       return false;
    color = fb->cbufs[0].texture;
+   /*
+    * On a render node every drawable is offscreen, window or not.  There is no
+    * display to be a display target OF: the client cannot select the display
+    * target (ABI 1.57/1.58 refuse it) and cannot present (SWAP is refused), so
+    * a window's colour buffer is storage like any other and renders into the
+    * owned target.  Getting the result to the compositor is the winsys's job,
+    * not the target's.
+    */
+   if (wvr->cs.render_node)
+      return true;
    /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
     * Ordinary FBO textures and the proven GLX pbuffer allocation carry
     * none of those presentation binds.  Keeping SHARED out also leaves DRI3
@@ -1909,6 +1919,15 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
        cbuf->format != cbuf->texture->format ||
        !wildcat_vbuf_offscreen_format(cbuf->format))
       return false;
+   /*
+    * A render node has no scanout to be bounded by, and asking KMS is refused
+    * there anyway.  The kernel's own target planner is the bound that matters:
+    * RENDER_TARGET/CREATE validates the dimensions and refuses what will not
+    * fit, and a refusal drops this frame back to softpipe rather than
+    * rendering it wrong.
+    */
+   if (wvr->cs.render_node)
+      return fb->width && fb->height;
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
       return false;
    return fb->width && fb->height && fb->width <= sw && fb->height <= sh;
@@ -15075,6 +15094,24 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                 (void *)wvr->disp_last);
    }
    wvr->disp_last = NULL;
+
+   /*
+    * A render node's drawable is rendered into an owned kernel target, so at
+    * end of frame the winsys buffer the compositor will import still holds
+    * nothing.  Materialise the target into it before the loader looks.
+    *
+    * This is the STAGED path, and it is labelled as such deliberately: it
+    * performs the GPU -> RAM leg every frame, which is the thing the B.QS hot
+    * path exists to avoid.  It is here because it is the shortest route to a
+    * correct pixel and it reuses components that are already proved; it is not
+    * the accelerated hot path and must never be reported as one.  The
+    * replacement is the engine-side copy proved in
+    * findings/phase7_dri/w2_5_direct_import_feasibility_2026-09-19.md, whose
+    * remaining question is how the result crosses to another process.
+    */
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
+       wvr->cs.offscreen_target)
+      (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
 
    wvr->fallback_flush(pipe, fence, flags);
    /*
