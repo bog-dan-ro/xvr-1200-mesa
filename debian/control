@@ -19,7 +19,7 @@ Build-Depends:
  libclc-21-dev [amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32],
  libdisplay-info-dev [amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32],
  libdrm-dev (>= 2.4.134-3~),
- xvr-1200-drm-dev (>= 1.55) [sparc64],
+ xvr-1200-drm-dev (>= 1.58) [sparc64],
  libelf-dev [amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32],
  libexpat1-dev,
  libflatbuffers-dev [linux-arm64],
