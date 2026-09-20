@@ -14823,7 +14823,17 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    if (wvr->cs.msaa_active && !new_msaa)
       (void)wildcat_cs_set_msaa(&wvr->cs, false);
 
-   if (old_offscreen && !keep_native) {
+   /*
+    * `wvr->cs.offscreen_target` is the third condition, and it is the one that
+    * cost a debugging session: staging READS the hardware target, so when there
+    * is no longer a target bound there is nothing to read.  The kernel drops
+    * every binding on a modeset, and the readback then failed, `staged` went
+    * false, the bind below was skipped -- and the client stayed in softpipe for
+    * the rest of its life because nothing ever re-bound.  A lost target is
+    * precisely the case where the old contents are gone and staging is
+    * meaningless.
+    */
+   if (old_offscreen && !keep_native && wvr->cs.offscreen_target) {
       /*
        * Staging reads the whole colour attachment back into the shared buffer
        * so a CPU consumer can see it. Once a consumer is copying out of the
