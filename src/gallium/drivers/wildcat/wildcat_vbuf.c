@@ -670,6 +670,18 @@ struct wildcat_vbuf_render {
     * until a successful native clear re-establishes hardware ownership. */
    struct pipe_resource *software_color;
 
+   /*
+    * A frame has just ended and no framebuffer has been bound since.
+    *
+    * The next window-system colour buffer bound in that state is a back buffer
+    * the window system has just recycled, and EGL_SWAP_BEHAVIOR defaults to
+    * EGL_BUFFER_DESTROYED -- its previous pixels are undefined by the
+    * specification, so nothing has to be loaded into the hardware target
+    * before drawing into it.  See the adoption site in
+    * wildcat_set_framebuffer_state().
+    */
+   bool frame_boundary;
+
    /* The hardware accumulation half mirrors Mesa's signed-16 software shadow
     * only while every successful operation has reached both copies. */
    bool accum_hw_valid;
@@ -1931,7 +1943,27 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
       WC_OFFSCREEN_NO("the kernel does not offer an explicit colour target");
    if (!wildcat_vbuf_fb_is_offscreen(wvr, fb))
       WC_OFFSCREEN_NO("the framebuffer is a presentation target, not offscreen");
-   if (fb->zsbuf.texture)
+   /*
+    * Depth on an offscreen target, opt-in under WILDCAT_OFFSCREEN_DEPTH=1.
+    *
+    * The refusal here was conservative rather than measured, and it is what
+    * holds every real game to softpipe on a render node: Quake III asks for a
+    * depth buffer, so its framebuffer is rejected and the whole frame diverts
+    * (0 draws, 0 batches, DROPPED framebuffer=1, 11 frames in 97 s).
+    *
+    * There may be nothing to allocate. CG_DEPTHBUFBASE (0x2022) lives in the
+    * display/scanout register block beside CG_IMGBUFBASE0/1, so the depth
+    * buffer is device-global and positioned by the modeset, not per target --
+    * which is exactly why a fullscreen GL client on the X display target gets
+    * depth and runs at ~40 fps on the same hardware. A compositor asks for no
+    * depth of its own, so that buffer is idle while a Wayland game draws.
+    *
+    * Unproven: whether depth addressing stays consistent when the colour
+    * target is repointed and the depth buffer is not. Wrong pixels would be the
+    * symptom, which is why this is a switch and not yet a default.
+    */
+   if (fb->zsbuf.texture && !debug_get_bool_option("WILDCAT_OFFSCREEN_DEPTH",
+                                                   false))
       WC_OFFSCREEN_NO("it has a depth/stencil attachment");
    if (fb->cbufs[0].texture->nr_samples > 1 ||
        fb->cbufs[0].texture->nr_storage_samples > 1)
@@ -14645,6 +14677,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
    bool new_msaa;
    bool target_bound = false;
+   bool adopt_window;
 
    /*
     * The call must always go through: dropping a framebuffer bind would leave
@@ -14843,18 +14876,60 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    wvr->fallback_set_framebuffer_state(pipe, fb);
    wvr->binding_framebuffer = false;
 
+   /*
+    * ADOPTING A RECYCLED WINDOW-SYSTEM BACK BUFFER.
+    *
+    * The kernel's offscreen target is one scratch region per client, not
+    * storage per resource, so binding a different colour resource leaves the
+    * region holding the previous one's pixels and the new resource's pixels
+    * elsewhere.  That is why a rebind normally hands ownership back to
+    * software: the hardware cannot be authoritative for content it does not
+    * hold.
+    *
+    * A window-system back buffer at a frame boundary is the exception, and it
+    * is the whole game.  EGL_SWAP_BEHAVIOR defaults to EGL_BUFFER_DESTROYED
+    * and GLX says the same of an undefined back buffer, so after a swap that
+    * buffer HAS no defined previous content -- there is nothing to load, and
+    * the hardware target is as authoritative as anything else.
+    *
+    * Without this, a client that rotates buffers is software-authoritative on
+    * every single frame, and only a full native colour clear could win it back.
+    * Quake III clears depth alone (RB_BeginDrawingView draws the sky over the
+    * colour buffer instead), so it never did: measured under B.QS at 640x480,
+    * five draws went native and every one after that diverted with
+    * sw-owned-color, 12 frames in 45 s.
+    *
+    * The three conditions are all load-bearing:
+    *   - softpipe_resource()->dt is what makes this a WINDOW-SYSTEM buffer and
+    *     not an FBO.  An FBO's content must survive a rebind, and on a render
+    *     node every framebuffer looks offscreen, so this is the only thing
+    *     separating them.
+    *   - frame_boundary means the bind follows a swap rather than a return
+    *     from an FBO excursion in the middle of a frame, where the window
+    *     buffer's earlier drawing is real and lives in the shadow.
+    *   - target_bound means there is a hardware target to be authoritative.
+    */
+   adopt_window = new_offscreen && target_bound && !keep_native &&
+                  wvr->frame_boundary && new_color &&
+                  softpipe_resource(new_color)->dt != NULL;
    /* A new or unsupported offscreen resource starts software-authoritative.
     * A complete native clear is the only operation that can establish the
     * kernel reservation without needing its previous pixels; its success path
     * calls wildcat_vbuf_mark_native_color() and releases this gate. */
-   if (new_offscreen && !(keep_native && target_bound))
+   if (adopt_window)
+      wildcat_vbuf_mark_native_color(wvr);
+   else if (new_offscreen && !(keep_native && target_bound))
       wildcat_vbuf_mark_software_color(wvr, new_color);
+   /* Consumed here whatever the decision: a bind that did not adopt must not
+    * leave the flag standing for a later one that should not. */
+   wvr->frame_boundary = false;
    if (new_msaa && !wvr->cs.msaa_active)
       wildcat_vbuf_mark_software_color(wvr, fb->cbufs[0].texture);
    if (wildcat_trace_enabled() && fb && fb->nr_cbufs && fb->cbufs[0].texture)
       mesa_logw("wildcat: framebuffer %ux%u bind %#x -> %s%s\n",
                 fb->width, fb->height, fb->cbufs[0].texture->bind,
                 new_offscreen ? "offscreen" : "display",
+                adopt_window ? " (adopted)" :
                 new_offscreen && !target_bound ? " (software)" : "");
 }
 
@@ -15293,6 +15368,12 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
        wvr->cs.offscreen_target && !wvr->cs.target_copied)
       (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+
+   /* The next window-system colour buffer to be bound is a recycled back
+    * buffer with no defined content; see the adoption site in
+    * wildcat_set_framebuffer_state(). */
+   if (flags & PIPE_FLUSH_END_OF_FRAME)
+      wvr->frame_boundary = true;
 
    wvr->fallback_flush(pipe, fence, flags);
    /*
