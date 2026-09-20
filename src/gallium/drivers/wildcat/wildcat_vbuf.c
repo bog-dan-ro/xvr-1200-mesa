@@ -14742,6 +14742,10 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
        * a consumer that is not this driver never copies, the count stays zero,
        * and the staged path continues for it.
        */
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: staging decision: target_copied %u -> %s\n",
+                   wvr->cs.target_copied,
+                   wvr->cs.target_copied ? "SKIP" : "stage");
       staged = wvr->cs.target_copied ?
          true : wildcat_vbuf_stage_offscreen_color(pipe, wvr);
    }
@@ -15278,8 +15282,16 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * findings/phase7_dri/w2_5_direct_import_feasibility_2026-09-19.md, whose
     * remaining question is how the result crosses to another process.
     */
+   /*
+    * ...and the replacement has arrived: once a consumer is copying out of this
+    * target with the engine (ABI 1.60), nothing reads the staged buffer and the
+    * readback is the most expensive thing this process does -- perf put 93% of
+    * the producer's CPU in it. The kernel counts those copies, so a consumer
+    * that is not this driver never sets the count and still gets the staged
+    * pixels.
+    */
    if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
-       wvr->cs.offscreen_target)
+       wvr->cs.offscreen_target && !wvr->cs.target_copied)
       (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
 
    wvr->fallback_flush(pipe, fence, flags);
