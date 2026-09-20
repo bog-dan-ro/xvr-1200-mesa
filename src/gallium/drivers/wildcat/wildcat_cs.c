@@ -2309,6 +2309,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
          cs->target_width = 0;
          cs->target_height = 0;
          cs->target_copied = 0;
+         cs->render_target_rebind = true;
       }
       /*
        * EINVAL means the kernel validator refused a typed entry, and it does
@@ -2773,9 +2774,31 @@ wildcat_cs_render_target_select(struct wildcat_cs *cs, bool offscreen,
       wildcat_cs_render_target_release(cs);
       return 0;
    }
-   if (cs->render_target_cookie &&
+   if (cs->render_target_cookie && !cs->render_target_rebind &&
        cs->target_width == width && cs->target_height == height)
       return 0;
+
+   /*
+    * The binding went away under us but the object did not: the kernel drops
+    * every binding on a modeset and keeps the file's objects.  Bind the one we
+    * already have rather than tearing it down and building an identical one.
+    *
+    * Without this the recovery below was inert -- forgetting the cached target
+    * let set_target() run again, and this short-circuit then returned success
+    * without issuing a BIND, so the client never regained a destination and
+    * quietly stopped submitting at all.
+    */
+   if (cs->render_target_cookie && cs->render_target_rebind &&
+       cs->target_width == width && cs->target_height == height) {
+      cs->render_target_rebind = false;
+      if (!wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_BIND,
+                                       cs->render_target_cookie, 0, 0, NULL))
+         return 0;
+      /* It would not take; fall through and build a fresh one. */
+      mesa_logw("wildcat: RENDER_TARGET/BIND %ux%u after invalidation failed: "
+                "%s\n", width, height, strerror(errno));
+   }
+   cs->render_target_rebind = false;
 
    wildcat_cs_render_target_release(cs);
    if (wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_CREATE, 0,
