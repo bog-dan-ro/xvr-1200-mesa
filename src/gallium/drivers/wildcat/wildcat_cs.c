@@ -2288,6 +2288,29 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    if (ret) {
       mesa_logw("wildcat: SUBMIT/DRAW failed: %s\n", strerror(errno));
       /*
+       * EBUSY means this file may not write the destination it is pointed at,
+       * and the usual reason is that the binding beneath us is gone: the
+       * kernel drops every explicit target on a modeset, deliberately, because
+       * a re-plan moves the reservation a bound target's base came from.
+       *
+       * Nothing tells the client that happened, and the cached binding below
+       * made it unrecoverable: wildcat_cs_set_target() returns success without
+       * an ioctl when the size already matches, so the next frame re-used a
+       * binding the kernel no longer had and every draw was refused again.
+       * Observed as a game that went exclusive-fullscreen under B.QS -- which
+       * changes the mode to give it a real 640x480 screen -- and then drew
+       * nothing at all while the compositor copied a target no one had written.
+       *
+       * So forget the binding and let the next framebuffer bind re-establish
+       * it.  Costs one frame at a modeset, which is a frame nobody sees.
+       */
+      if (errno == EBUSY && cs->offscreen_target) {
+         cs->offscreen_target = false;
+         cs->target_width = 0;
+         cs->target_height = 0;
+         cs->target_copied = 0;
+      }
+      /*
        * EINVAL means the kernel validator refused a typed entry, and it does
        * not say which.  Print the entry table once so the offending packet can
        * be named without reloading the module with a debug print in it.
