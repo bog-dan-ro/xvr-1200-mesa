@@ -6,8 +6,19 @@ mesa (26.2.3+xvr3-1) unstable; urgency=medium
     compositor's CPU and held a 1024x768 client to 10.2 fps.
   * wildcat: name a bound render target with the shared object a consumer will
     import, so the copy has a source to resolve.
+  * wildcat: adopt a recycled window-system back buffer at a frame boundary.
+    The kernel's offscreen target is one scratch region per client, so binding
+    a different colour resource handed ownership back to software, and only a
+    full native colour clear won it back.  A game does not clear colour --
+    Quake III clears depth alone and draws the sky over it -- so under a
+    Wayland compositor EVERY draw after the first few diverted to softpipe: 12
+    frames in 45 s at 640x480, which looked like a frozen picture and was one.
+    EGL_SWAP_BEHAVIOR defaults to EGL_BUFFER_DESTROYED, so a just-swapped back
+    buffer has no defined content to load and the hardware target is as
+    authoritative as anything else.  Measured after: 1260 frames in 56.3 s,
+    22.4 fps, and not one softpipe divert in the whole timedemo.
 
- -- BogDan Vatra <bogdan@kde.org>  Sat, 19 Sep 2026 21:40:00 +0300
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 20 Sep 2026 12:30:00 +0300
 
 mesa (26.2.3+xvr2-1) unstable; urgency=medium
 
