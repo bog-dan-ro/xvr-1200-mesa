@@ -361,6 +361,25 @@ struct wildcat_tex_entry {
    unsigned swizzle[4];
    unsigned mirror_axes;
    enum wildcat_tex_mode mode;
+   /*
+    * The shared object this entry was filled FROM, when it was filled by the
+    * engine out of another process's render target, else 0.
+    *
+    * Such an entry cannot be identified by its pipe_resource, because a
+    * compositor makes a NEW one every frame: it imports the client's dma-buf
+    * as a fresh EGLImage per commit, so `res` is a different pointer each time
+    * even though the memory behind it is the same buffer the client keeps
+    * recycling.  Keyed on the pointer, every frame missed, allocated another
+    * padded image -- 4 MB for a 1024x768 client -- and the LRU threw the
+    * GAME's textures out to make room.  Measured: 96 732 evictions in one
+    * timedemo, 74.8 uploads per frame, 83% of the client's wall clock in the
+    * texture path, 2.7 fps.
+    *
+    * The GEM handle is stable across re-imports of the same dma-buf, because
+    * drmPrimeFDToHandle returns the same handle for the same object in the
+    * same file, so it is the identity this entry actually has.
+    */
+   uint32_t src_gem;
    /* Texcoord scale onto the padded image, recovered on a hit so the scale
     * follows the texture rather than the last upload. */
    float s_scale, t_scale, r_scale;
@@ -4484,7 +4503,8 @@ wildcat_tex_slots(void)
 static struct wildcat_tex_entry *
 wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
                       const struct pipe_sampler_view *view,
-                      unsigned mirror_axes, enum wildcat_tex_mode mode)
+                      unsigned mirror_axes, enum wildcat_tex_mode mode,
+                      uint32_t src_gem)
 {
    const unsigned swizzle[4] = {
       view ? view->swizzle_r : 0,
@@ -4501,7 +4521,10 @@ wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
             return e;
          continue;
       }
-      if (e->res == view->texture && e->view_target == view->target &&
+      /* An engine-copied entry is identified by the shared object it was
+       * filled from; see wildcat_tex_entry::src_gem. */
+      if ((src_gem ? e->src_gem == src_gem : e->res == view->texture) &&
+          e->view_target == view->target &&
           e->view_format == view->format &&
           e->first_level == view->u.tex.first_level &&
           e->last_level == view->u.tex.last_level &&
@@ -4683,7 +4706,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         float s_bias, float t_bias, float r_bias)
 {
    struct wildcat_tex_entry *e =
-      wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode);
+      wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, texcopy_src);
    const uint32_t allocation_target = target == WC3C_TEX_TARGET_3D ?
       WC3C_TEX_TARGET_3D : WC3C_TEX_TARGET_2D;
    const unsigned allocation_depth = allocation_target == WC3C_TEX_TARGET_3D ?
@@ -4693,6 +4716,20 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    const uint8_t *bytes = rgba;
    uint32_t address[6] = {0};
    unsigned allocated = 0;
+
+   /*
+    * Refilling in place uses the ENTRY's extents, so a slot whose allocation is
+    * not the shape being uploaded must be dropped rather than written into.
+    * Matching by pipe_resource made that impossible -- same resource, same
+    * size -- but an engine-filled slot is matched by GEM handle, and a handle
+    * is per-file and recyclable, so a new buffer of a different size could land
+    * on a dead one's number.
+    */
+   if (e && (e->width != pot_w || e->height != pot_h ||
+             e->depth != pot_d || e->map_count != map_count)) {
+      wildcat_vbuf_tex_drop(wvr, e);
+      e = NULL;
+   }
 
    if (e) {
       for (unsigned i = 0; i < e->map_count; i++) {
@@ -4746,7 +4783,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    if (!e) {
       if (!wildcat_vbuf_tex_evict(wvr))
          return NULL;
-      e = wildcat_vbuf_tex_find(wvr, NULL, 0, WILDCAT_TEX_MODE_RGBA);
+      e = wildcat_vbuf_tex_find(wvr, NULL, 0, WILDCAT_TEX_MODE_RGBA, 0);
       assert(e);
    }
 
@@ -4811,6 +4848,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    e->levels = levels;
 
    pipe_resource_reference(&e->res, view->texture);
+   e->src_gem = texcopy_src;
    e->generation = generation;
    memcpy(e->address, address, sizeof(e->address));
    e->target = target;
@@ -6341,6 +6379,7 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    uint32_t target;
    uint8_t *rgba = NULL, *src;
    unsigned level, width, height, depth, logical_w, logical_h, logical_d;
+   uint32_t engine_src;
    unsigned pot_w, pot_h, pot_d, pipe_wrap_s, pipe_wrap_t, pipe_wrap_r;
    unsigned generation, map_count, first_layer, mirror_axes;
    unsigned texture_unit = logical_unit;
@@ -6541,8 +6580,32 @@ unsupported:
       goto unsupported;
    generation = softpipe_resource(res)->timestamp;
 
-   entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode);
-   if (entry && entry->generation == generation) {
+   /*
+    * Is this resource one the engine can fill from -- another process's render
+    * target?  Asked HERE, before the lookup, because the answer is this
+    * entry's identity: a compositor imports the client's dma-buf as a new
+    * EGLImage every commit, so the pipe_resource differs every frame while the
+    * memory behind it is the same recycled buffer.  See
+    * wildcat_tex_entry::src_gem.
+    *
+    * The conditions are the engine-copy path's own, below: a copy fills one
+    * level of one map, and produces neither a mirrored nor a bitmap-mask
+    * texture.
+    */
+   engine_src = (wvr->cs.texcopy_supported && target == WC3C_TEX_TARGET_2D &&
+                 map_count == 1u && mirror_axes == 0u &&
+                 mode == WILDCAT_TEX_MODE_RGBA && level == 0u) ?
+      wildcat_vbuf_resource_gem_handle(wvr, res) : 0u;
+
+   entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, engine_src);
+   /*
+    * An engine-filled entry is never a hit: softpipe's timestamp cannot see a
+    * write another PROCESS made to the shared buffer, so a resident one would
+    * keep showing the frame it was filled with -- the compositor would display
+    * a still picture of a running game.  Fall through and re-copy; the
+    * allocation is reused, which is the whole point of finding the entry.
+    */
+   if (entry && !engine_src && entry->generation == generation) {
       /*
        * Resident and unchanged: no map, no swizzle, no ioctl.  The allocation
        * geometry has to be re-published because a disable transition zeroes it,
@@ -6602,16 +6665,14 @@ unsupported:
     * repacks it to a power of two, once per frame. Measured on a 1024x768
     * client that was 88% of the compositor's CPU and held it to 10.2 fps.
     *
-    * Restricted to the plain single-map level-0 2D case: a copy fills one level
-    * of one map, and a mirrored or bitmap-mask texture is not what it produces.
-    * ENOENT simply means the buffer is ordinary memory, so fall through.
+    * Whether this resource qualifies was decided above, with the cache lookup,
+    * because the answer is the entry's identity.  ENOENT from the copy simply
+    * means the buffer is ordinary memory, so fall through.
     */
-   if (wvr->cs.texcopy_supported && target == WC3C_TEX_TARGET_2D &&
-       map_count == 1u && mirror_axes == 0u &&
-       mode == WILDCAT_TEX_MODE_RGBA && level == 0u) {
-      const uint32_t src = wildcat_vbuf_resource_gem_handle(wvr, res);
+   {
+      const uint32_t src = engine_src;
 
-      if (wildcat_trace_enabled())
+      if (src && wildcat_trace_enabled())
          mesa_logw("wildcat: engine-copy candidate %ux%u bind %#x -> gem %u\n",
                    width, height, res->bind, src);
       if (src) {
