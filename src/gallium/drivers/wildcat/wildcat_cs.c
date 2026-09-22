@@ -310,6 +310,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->copy_supported = (features & DRM_WILDCAT_FEATURE_COPYPIXELS) != 0;
    cs->async_swap_supported =
       (features & DRM_WILDCAT_FEATURE_ASYNC_SWAP) != 0;
+   cs->frame_submit_supported =
+      info->abi_major == 1 && info->abi_minor >= 63;
    cs->depth_readback_supported = cs->readback_supported &&
       info->abi_major == 1 && info->abi_minor >= 22;
    cs->scissor_supported = features & DRM_WILDCAT_FEATURE_SCISSOR;
@@ -2843,8 +2845,10 @@ wildcat_cs_swap(struct wildcat_cs *cs)
     * render-finished boundary and nothing more -- the compositor does the
     * presenting, from the buffer the winsys handed it.
     */
-   submit.op = cs->render_node ? DRM_WILDCAT_SUBMIT_FINISH
-                               : DRM_WILDCAT_SUBMIT_SWAP;
+   submit.op = cs->render_node && cs->frame_submit_supported ?
+      DRM_WILDCAT_SUBMIT_FRAME :
+      (cs->render_node ? DRM_WILDCAT_SUBMIT_FINISH :
+                         DRM_WILDCAT_SUBMIT_SWAP);
    /* Split, because the kernel's own accounting for these two ioctls came to
     * 0.3 s against the 6.4 s measured here -- so which of the two the client
     * actually sits in is the question, and it cannot be answered from inside
