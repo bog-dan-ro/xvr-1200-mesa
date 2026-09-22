@@ -2306,8 +2306,6 @@ wildcat_cs_submit(struct wildcat_cs *cs)
        */
       if (errno == EBUSY && cs->offscreen_target) {
          cs->offscreen_target = false;
-         cs->target_width = 0;
-         cs->target_height = 0;
          cs->target_copied = 0;
          cs->render_target_rebind = true;
       }
@@ -2749,6 +2747,13 @@ wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs, uint32_t gem_handle)
 static void
 wildcat_cs_render_target_release(struct wildcat_cs *cs)
 {
+   /* Release invalidates the cached binding even when the replacement CREATE
+    * fails.  Otherwise a later framebuffer with the old dimensions returns
+    * success from set_target() without owning any kernel target. */
+   cs->offscreen_target = false;
+   cs->target_width = 0;
+   cs->target_height = 0;
+   cs->render_target_rebind = false;
    cs->target_copied = 0;
    if (!cs->render_target_cookie)
       return;
