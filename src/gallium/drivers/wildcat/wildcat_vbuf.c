@@ -4591,6 +4591,31 @@ wildcat_vbuf_tex_release_all(struct wildcat_vbuf_render *wvr)
          wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
 }
 
+/* The residency cache owns a resource reference, so deleting or resizing a
+ * GL texture cannot destroy its native allocation by itself. A long-lived
+ * compositor otherwise retains dead textures until its own next ENOSPC,
+ * starving other DRM files, which can evict only their own allocations.
+ * Called after flush has submitted the draws that could still sample it.
+ * A count of one proves that this entry is the sole remaining owner. Keep
+ * multiply referenced resources conservatively (including alternate views).
+ */
+static void
+wildcat_vbuf_tex_reap_unused(struct wildcat_vbuf_render *wvr)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WILDCAT_TEX_REAP_UNUSED", true);
+   if (!enabled)
+      return;
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
+      struct wildcat_tex_entry *e = &wvr->tex_cache[i];
+
+      if (e->res && p_atomic_read(&e->res->reference.count) == 1)
+         wildcat_vbuf_tex_drop(wvr, e);
+   }
+}
+
 static void
 wildcat_vbuf_tex_invalidate_resource(struct wildcat_vbuf_render *wvr,
                                      struct pipe_resource *resource)
@@ -15526,6 +15551,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          wildcat_drops.finish_ns += os_time_get_nano() - t0;
       }
    }
+   wildcat_vbuf_tex_reap_unused(wvr);
 }
 
 /*
