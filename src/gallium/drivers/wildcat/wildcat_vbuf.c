@@ -15378,11 +15378,19 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
               unsigned flags)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *fb;
+   bool window_frame;
 
    if (!wvr) {
       /* Should not happen: only installed alongside the backend. */
       return;
    }
+
+   fb = &wvr->softpipe->framebuffer;
+   window_frame = (flags & PIPE_FLUSH_END_OF_FRAME) &&
+      wvr->cs.render_node && wvr->cs.offscreen_target &&
+      fb->nr_cbufs == 1 && fb->cbufs[0].texture &&
+      softpipe_resource(fb->cbufs[0].texture)->dt != NULL;
 
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: flush%s, render %s\n",
@@ -15489,7 +15497,24 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          wildcat_drops.outside_ns +=
             os_time_get_nano() - wildcat_drops.last_frame_end;
       wildcat_drops.frames++;
-      if (wvr->cs.offscreen_target) {
+      if (window_frame) {
+         /*
+          * A render-node window is physically an explicit target, but its
+          * END_OF_FRAME is still a presentation boundary.  FRAME drains the
+          * target and publishes it to an active scanout lease; generic FINISH
+          * deliberately does not.  Treating every explicit target like an
+          * FBO left the lease in DRAWING forever, so PRESENT returned EAGAIN
+          * while the client continued rendering undisplayed frames.
+          */
+         int64_t t0 = os_time_get_nano();
+
+         wildcat_cs_swap(&wvr->cs);
+         wildcat_drops.swap_ns += os_time_get_nano() - t0;
+         wildcat_drops.swap_count = wvr->cs.swap_count;
+         wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
+         wildcat_drops.draw_ns = wvr->cs.submit_ns;
+         wildcat_drops.submit_count = wvr->cs.submit_count;
+      } else if (wvr->cs.offscreen_target) {
          int64_t t0 = os_time_get_nano();
 
          /* A pbuffer/FBO is never presented.  Its end-of-frame operation is

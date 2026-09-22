@@ -230,6 +230,8 @@ struct wildcat_cs {
    /* ABI 1.47: SUBMIT_SWAP queues the flip; its sequence publishes at the
     * present, so the client must not wait it for pacing. */
    bool async_swap_supported;
+   /* ABI 1.63: render-node end-of-frame is distinct from generic FINISH. */
+   bool frame_submit_supported;
    bool depth_readback_supported;
    bool scissor_supported;
    /* ABI 1.31: hardware fog, untextured. */
