@@ -1,3 +1,14 @@
+mesa (26.2.3+xvr4-1) unstable; urgency=medium
+
+  * wildcat: publish render-node frame boundaries via DRM_WILDCAT_SUBMIT_FRAME
+    (ABI 1.63).
+  * wildcat: recover resized targets and reclaim unused texture residency.
+  * wildcat: make the explicit target re-bind actually happen on modeset
+    invalidation and do not stage lost targets.
+  * wildcat: key engine-filled textures by their underlying GEM handle.
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 23 Sep 2026 10:30:00 +0300
+
 mesa (26.2.3+xvr3-1) unstable; urgency=medium
 
   * wildcat: fill a sampled texture from another process's render target with
