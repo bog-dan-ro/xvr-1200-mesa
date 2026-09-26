@@ -378,6 +378,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
    cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY);
+   cs->stable_texcopy_supported = cs->texcopy_supported &&
+      info->abi_major == 1 && info->abi_minor >= 64;
    /* On a render node the cookie interface is the ONLY way to get a target, so
     * offscreen support means that, not the ABI 1.36 ioctl. */
    if (cs->render_node)
@@ -2741,8 +2743,10 @@ wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs, uint32_t gem_handle)
    rt.gem_handle = gem_handle;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_RENDER_TARGET, &rt))
       return -1;
-   /* How many times a consumer has taken the pixels straight out of VRAM. */
-   cs->target_copied = rt.copies;
+   /* ABI 1.64 reports whether a scanout lease keeps every completed hardware
+    * frame independently persistent.  Older kernels returned a cumulative
+    * TEXCOPY count, which cannot make the reused private target stable. */
+   cs->target_copied = cs->stable_texcopy_supported ? rt.copies : 0;
    return 0;
 }
 
