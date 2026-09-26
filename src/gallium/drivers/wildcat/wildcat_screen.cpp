@@ -7,6 +7,8 @@
 #include "softpipe/sp_public.h"
 #include "util/u_memory.h"
 
+#include <xf86drm.h>
+
 #include "wildcat_context.h"
 #include "wildcat_cs.h"
 #include "wildcat_fence.h"
@@ -73,7 +75,7 @@ wildcat_is_native_window_msaa_supported(struct pipe_screen *screen,
 {
    struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
 
-   if (!wildcat->have_drm_info ||
+   if (wildcat->render_node || !wildcat->have_drm_info ||
        wildcat->drm_info.abi_major != DRM_WILDCAT_ABI_MAJOR ||
        wildcat->drm_info.abi_minor < 39 ||
        !(wildcat->drm_info.features & DRM_WILDCAT_FEATURE_MSAA4) ||
@@ -141,6 +143,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
 
    wildcat->winsys = winsys;
    wildcat->drm_fd = drm_fd;
+   wildcat->render_node = drmGetNodeTypeFromFd(drm_fd) == DRM_NODE_RENDER;
    simple_mtx_init(&wildcat->hidden_lease.mutex, mtx_plain);
    wildcat->have_drm_info = drm_info != nullptr;
    if (drm_info)
@@ -152,8 +155,9 @@ wildcat_screen_create(struct sw_winsys *winsys,
 
    /* Best effort: nothing may have set a mode yet, in which case the draw
     * path re-asks (see wildcat_screen_scanout). */
-   wildcat_cs_query_scanout(drm_fd, &wildcat->scanout_width,
-                            &wildcat->scanout_height);
+   if (!wildcat->render_node)
+      wildcat_cs_query_scanout(drm_fd, &wildcat->scanout_width,
+                               &wildcat->scanout_height);
 
    screen->destroy = wildcat_screen_destroy;
    screen->get_name = wildcat_get_name;

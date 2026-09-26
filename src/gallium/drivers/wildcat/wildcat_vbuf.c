@@ -1836,7 +1836,8 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
    const struct pipe_surface *color, *zs;
    unsigned sw, sh;
 
-   if (!fb || wildcat_native_mode() != WILDCAT_NATIVE_ON ||
+   if (!fb || wvr->cs.render_node ||
+       wildcat_native_mode() != WILDCAT_NATIVE_ON ||
        !wvr->cs.msaa_supported || fb->nr_cbufs != 1 ||
        !fb->cbufs[0].texture ||
        !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
@@ -1963,26 +1964,14 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
    if (!wildcat_vbuf_fb_is_offscreen(wvr, fb))
       WC_OFFSCREEN_NO("the framebuffer is a presentation target, not offscreen");
    /*
-    * Depth on an offscreen target, opt-in under WILDCAT_OFFSCREEN_DEPTH=1.
-    *
-    * The refusal here was conservative rather than measured, and it is what
-    * holds every real game to softpipe on a render node: Quake III asks for a
-    * depth buffer, so its framebuffer is rejected and the whole frame diverts
-    * (0 draws, 0 batches, DROPPED framebuffer=1, 11 frames in 97 s).
-    *
-    * There may be nothing to allocate. CG_DEPTHBUFBASE (0x2022) lives in the
-    * display/scanout register block beside CG_IMGBUFBASE0/1, so the depth
-    * buffer is device-global and positioned by the modeset, not per target --
-    * which is exactly why a fullscreen GL client on the X display target gets
-    * depth and runs at ~40 fps on the same hardware. A compositor asks for no
-    * depth of its own, so that buffer is idle while a Wayland game draws.
-    *
-    * Unproven: whether depth addressing stays consistent when the colour
-    * target is repointed and the depth buffer is not. Wrong pixels would be the
-    * symptom, which is why this is a switch and not yet a default.
+    * The depth buffer is device-global and positioned by the modeset, not per
+    * colour target.  glwcoffdepth validates depth, packed stencil, readback and
+    * 200 leave/rebind transitions in both mixed and fully native rendering;
+    * real Wayland games require this path.  Retain an environment opt-out for
+    * fail-closed diagnosis without making the validated path opt-in.
     */
    if (fb->zsbuf.texture && !debug_get_bool_option("WILDCAT_OFFSCREEN_DEPTH",
-                                                   false))
+                                                   true))
       WC_OFFSCREEN_NO("it has a depth/stencil attachment");
    if (fb->cbufs[0].texture->nr_samples > 1 ||
        fb->cbufs[0].texture->nr_storage_samples > 1)
