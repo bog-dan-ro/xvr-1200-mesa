@@ -4751,7 +4751,10 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                                     e->width, e->height, allocation_depth,
                                     bytes + (size_t)i * map_bytes,
                                     texcopy_src, copy_w, copy_h)) {
+            const int saved_errno = errno;
+
             wildcat_vbuf_tex_drop(wvr, e);
+            errno = saved_errno;
             return NULL;
          }
          wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width,
@@ -4892,10 +4895,15 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    return e;
 
 fail:
-   while (allocated)
-      wildcat_cs_tex_free(&wvr->cs, allocation_target,
-                          address[--allocated], pot_w, pot_h,
-                          allocation_depth);
+   {
+      const int saved_errno = errno;
+
+      while (allocated)
+         wildcat_cs_tex_free(&wvr->cs, allocation_target,
+                             address[--allocated], pot_w, pot_h,
+                             allocation_depth);
+      errno = saved_errno;
+   }
    return NULL;
 }
 
@@ -4939,16 +4947,19 @@ wildcat_vbuf_swizzle_is_identity(const unsigned swizzle[4])
           swizzle[2] == PIPE_SWIZZLE_Z && swizzle[3] == PIPE_SWIZZLE_W;
 }
 
-/* Decode one source slice through the sampler view, optionally prepend a
- * reflected copy on S/T, then edge-pad it to POT.  The reflected+normal image
- * turns mirror wrap into an affine coordinate map that the Cougar's ordinary
- * REPEAT/CLAMP modes can sample exactly. */
+/* Decode one source slice through the sampler view, optionally reverse its
+ * rows, prepend a reflected copy on S/T, then edge-pad it to POT.  Row reversal
+ * normalizes a staged render-target snapshot to the bottom-up order produced
+ * by engine TEXCOPY, so the compositor sees the same texture orientation when
+ * a live target has already begun its next frame and TEXCOPY returns EBUSY.
+ * The reflected+normal image turns mirror wrap into an affine coordinate map
+ * that the Cougar's ordinary REPEAT/CLAMP modes can sample exactly. */
 static bool
 wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
                           const uint8_t *src, unsigned src_stride,
                           unsigned width, unsigned height,
                           unsigned pot_w, unsigned pot_h,
-                          bool mirror_s, bool mirror_t,
+                          bool mirror_s, bool mirror_t, bool flip_y,
                           enum wildcat_tex_mode mode, uint8_t *dst)
 {
    const struct util_format_unpack_description *unpack =
@@ -5007,8 +5018,17 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
       uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
 
       for (unsigned y = 0; y < height; y++)
-         memcpy(d + (size_t)y * dst_stride, src + (size_t)y * src_stride,
+         memcpy(d + (size_t)y * dst_stride,
+                src + (size_t)(flip_y ? height - 1u - y : y) * src_stride,
                 (size_t)width * 4u);
+   } else if (flip_y) {
+      uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
+
+      for (unsigned y = 0; y < height; y++)
+         util_format_unpack_rgba_8unorm_rect(
+            view->format, d + (size_t)y * dst_stride, dst_stride,
+            src + (size_t)(height - 1u - y) * src_stride, src_stride,
+            width, 1u);
    } else {
       util_format_unpack_rgba_8unorm_rect(
          view->format,
@@ -6403,6 +6423,7 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    float s_scale, t_scale, r_scale, s_bias, t_bias, r_bias;
    float min_lod = 0.0f, max_lod = 0.0f;
    bool converted = true, mirror_s, mirror_t, mirror_r;
+   bool texcopy_fallback_flip_y = false;
    enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
 
    if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > texture_unit)
@@ -6606,7 +6627,8 @@ unsupported:
     * level of one map, and produces neither a mirrored nor a bitmap-mask
     * texture.
     */
-   engine_src = (wvr->cs.texcopy_supported && target == WC3C_TEX_TARGET_2D &&
+   engine_src = (wvr->cs.stable_texcopy_supported &&
+                 target == WC3C_TEX_TARGET_2D &&
                  map_count == 1u && mirror_axes == 0u &&
                  mode == WILDCAT_TEX_MODE_RGBA && level == 0u) ?
       wildcat_vbuf_resource_gem_handle(wvr, res) : 0u;
@@ -6695,10 +6717,11 @@ unsupported:
             mirror_axes, mode, NULL, src, width, height, 1u, NULL,
             (float)width / (float)pot_w, (float)height / (float)pot_h, 1.0f,
             0.0f, 0.0f, 0.0f);
+         const int copy_errno = copied ? 0 : errno;
 
          if (!copied && wildcat_trace_enabled())
             mesa_logw("wildcat: engine copy from gem %u declined: %s\n",
-                      src, strerror(errno));
+                      src, strerror(copy_errno));
          if (copied) {
             wildcat_cs_bind_texture(&wvr->cs, hw_unit, copied->target,
                                     copied->address, copied->width,
@@ -6717,6 +6740,19 @@ unsupported:
             wildcat_drops.tex_engine_copies++;
             return true;
          }
+         /*
+          * EBUSY is ABI 1.64's precise signal that this GEM is a live render
+          * target but its completed-frame token was consumed or invalidated by
+          * the producer starting the next frame.  Its shared buffer still holds
+          * the stable top-first snapshot.  Flip that snapshot while uploading
+          * it so it has the same bottom-up orientation as successful TEXCOPY.
+          * ENOENT identifies ordinary memory and must retain its declared row
+          * order.
+          */
+         texcopy_fallback_flip_y = copy_errno == EBUSY;
+         if (texcopy_fallback_flip_y && wildcat_trace_enabled())
+            mesa_logw("wildcat: using row-flipped stable snapshot for gem %u\n",
+                      src);
       }
    }
 
@@ -6771,7 +6807,7 @@ unsupported:
          for (unsigned z = 0; z < depth && converted; z++)
             converted = wildcat_vbuf_unpack_plane(
                view, src + (size_t)z * xfer->layer_stride, xfer->stride,
-               width, height, pot_w, pot_h, mirror_s, mirror_t,
+               width, height, pot_w, pot_h, mirror_s, mirror_t, false,
                mode,
                rgba + (size_t)(normal_z + z) * plane_bytes);
          pipe_texture_unmap(&sp->pipe, xfer);
@@ -6797,7 +6833,7 @@ unsupported:
          }
          converted = wildcat_vbuf_unpack_plane(
             view, src, xfer->stride, width, height, pot_w, pot_h,
-            mirror_s, mirror_t, mode,
+            mirror_s, mirror_t, texcopy_fallback_flip_y, mode,
             rgba + (size_t)map * map_bytes);
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
@@ -6825,7 +6861,8 @@ unsupported:
             break;
          }
          if (!wildcat_vbuf_unpack_plane(view, src, xfer->stride, lw, lh,
-                                        lw, lh, mirror_s, mirror_t, mode,
+                                        lw, lh, mirror_s, mirror_t,
+                                        texcopy_fallback_flip_y, mode,
                                         rgba + level_offset[l]))
             levels = l;
          pipe_texture_unmap(&sp->pipe, xfer);
@@ -14850,15 +14887,12 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    if (old_offscreen && !keep_native && wvr->cs.offscreen_target) {
       /*
        * Staging reads the whole colour attachment back into the shared buffer
-       * so a CPU consumer can see it. Once a consumer is copying out of the
-       * target with the engine that buffer is never read, and the readback is
-       * the single most expensive thing this process does: perf put 93% of the
-       * producer's CPU in it (wildcat_texture_map plus
-       * wc_color_readback_locked).
-       *
-       * The kernel counts those copies, so this adapts rather than assumes:
-       * a consumer that is not this driver never copies, the count stays zero,
-       * and the staged path continues for it.
+       * so a CPU consumer sees a persistent snapshot.  ABI 1.64 lets us omit
+       * that expensive readback only while a scanout lease keeps the hardware
+       * frame independently persistent.  An opportunistic windowed TEXCOPY is
+       * not enough: the producer may begin the next frame before the compositor
+       * samples the committed buffer, in which case TEXCOPY returns EBUSY and
+       * the compositor consumes this staged snapshot.
        */
       if (wildcat_trace_enabled())
          mesa_logw("wildcat: staging decision: target_copied %u -> %s\n",
@@ -15451,12 +15485,12 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * remaining question is how the result crosses to another process.
     */
    /*
-    * ...and the replacement has arrived: once a consumer is copying out of this
-    * target with the engine (ABI 1.60), nothing reads the staged buffer and the
-    * readback is the most expensive thing this process does -- perf put 93% of
-    * the producer's CPU in it. The kernel counts those copies, so a consumer
-    * that is not this driver never sets the count and still gets the staged
-    * pixels.
+    * ...and the replacement has arrived for a scanout lease: ABI 1.64 reports
+    * that the hardware frame is independently persistent, so nothing reads the
+    * staged buffer and the producer can skip its most expensive operation.
+    * Windowed composition keeps staging because TEXCOPY is only an
+    * opportunistic fast path; if the producer wins the next-frame race, the
+    * consumer falls back to this stable buffer.
     */
    if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
        wvr->cs.offscreen_target && !wvr->cs.target_copied)

@@ -314,14 +314,17 @@ struct wildcat_cs {
    /* ABI 1.60: a producer's render target can be copied into one of this
     * file's textures by the engine, instead of being read back and uploaded. */
    bool texcopy_supported;
+   /* ABI 1.64: live TEXCOPY is accepted only while SUBMIT_FRAME proves that
+    * the named object still describes the completed private target. */
+   bool stable_texcopy_supported;
    /*
     * The kernel dropped our target binding and the object has to be bound
     * again.  The OBJECT survives -- the cookie is still ours -- so this is a
     * re-BIND, not a re-create; see the EBUSY recovery in wildcat_cs_submit().
     */
    bool render_target_rebind;
-   /* Non-zero once a consumer has copied out of the bound target with the
-    * engine: the producer can then stop staging a CPU-readable copy. */
+   /* Non-zero while a scanout lease owns an independently persistent hardware
+    * frame: only then may the producer omit its CPU-readable staging copy. */
    uint32_t target_copied;
    uint32_t render_target_cookie;
    /* Bytes of texture memory the kernel will hand out (ABI 1.15); 0 means the
