@@ -243,6 +243,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
 
    memset(cs, 0, sizeof(*cs));
    cs->drm_fd = drm_fd;
+   cs->render_node = drmGetNodeTypeFromFd(cs->drm_fd) == DRM_NODE_RENDER;
    cs->hidden_lease = hidden_lease;
    /* Zero from a pre-1.13 kernel, whose bounce was 1 MiB. */
    cs->max_texture_bytes = info->max_texture_bytes ?
@@ -358,7 +359,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
    cs->msaa_supported =
-      info->abi_major == 1 && info->abi_minor >= 39 &&
+      !cs->render_node && info->abi_major == 1 && info->abi_minor >= 39 &&
       (features & DRM_WILDCAT_FEATURE_MSAA4);
    cs->accum_supported =
       info->abi_major == 1 && info->abi_minor >= 40 &&
@@ -373,7 +374,6 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    cs->offscreen_target_supported =
       features & DRM_WILDCAT_FEATURE_OFFSCREEN_TARGET;
-   cs->render_node = drmGetNodeTypeFromFd(cs->drm_fd) == DRM_NODE_RENDER;
    cs->render_target_supported =
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
