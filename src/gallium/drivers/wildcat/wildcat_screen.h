@@ -20,6 +20,7 @@ struct sw_winsys;
 struct wildcat_screen {
    struct sw_winsys *winsys;
    int drm_fd;
+   bool render_node;
    bool have_drm_info;
    struct drm_wildcat_get_info drm_info;
    struct wildcat_hidden_lease hidden_lease;
