@@ -724,6 +724,15 @@ struct wildcat_vbuf_render {
     */
    uint64_t frame_serial;
 
+   /*
+    * The canonical-ARGB rows a colour readback returns, kept between reads.  A
+    * render-node window stages its whole target every frame, and a fresh
+    * 1.2 MB malloc for a 640x480 window is an mmap/munmap pair with first-touch
+    * faults over every page, every frame.
+    */
+   uint32_t *readback_scratch;
+   size_t readback_scratch_texels;
+
    /* The hardware accumulation half mirrors Mesa's signed-16 software shadow
     * only while every successful operation has reached both copies. */
    bool accum_hw_valid;
@@ -2577,6 +2586,23 @@ wildcat_pack_float(uint32_t *dst, float value)
    *dst = util_bswap32(fui(value));
 #else
    *dst = fui(value);
+#endif
+}
+
+/*
+ * Store a word little-endian.  On sparc64 a value-based util_cpu_to_le32()
+ * becomes an out-of-line __bswapsi2 call -- 17.7% of a render-node client's
+ * samples when the colour readback used it per texel -- so let
+ * ASI_PRIMARY_LITTLE reverse the bytes in the store instead, as
+ * wildcat_store_le32() in wildcat_cs.c does for the command stream.
+ */
+static inline void
+wildcat_vbuf_store_le32(uint32_t *dst, uint32_t value)
+{
+#if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
+   __asm__ volatile("stwa %0, [%1] 0x88" : : "r"(value), "r"(dst) : "memory");
+#else
+   *dst = util_cpu_to_le32(value);
 #endif
 }
 
@@ -14480,13 +14506,25 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
    const unsigned b_off = off[2], a_off = off[3];
    const bool host_argb =
       r_off == 1 && g_off == 2 && b_off == 3 && a_off == 0;
+   /* B,G,R,A in ascending bytes -- the XRGB8888/ARGB8888 layout every Wayland
+    * window buffer uses -- is the canonical word stored little-endian. */
+   const bool bgra_bytes =
+      r_off == 2 && g_off == 1 && b_off == 0 && a_off == 3;
+   const size_t texels = (size_t)box->width * box->height;
    uint8_t *rows = ptr;
    uint32_t *raw;
    unsigned i, src_top;
 
-   raw = malloc((size_t)box->width * box->height * sizeof(*raw));
-   if (!raw)
-      return false;
+   if (wvr->readback_scratch_texels < texels) {
+      uint32_t *grown = realloc(wvr->readback_scratch,
+                                texels * sizeof(*grown));
+
+      if (!grown)
+         return false;
+      wvr->readback_scratch = grown;
+      wvr->readback_scratch_texels = texels;
+   }
+   raw = wvr->readback_scratch;
    /*
     * Drain our own rendering first.  wildcat_cs_readback() only FLUSHES the
     * command buffer -- it hands the words to the kernel and returns without
@@ -14508,10 +14546,8 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * synchronisation point by definition.  Failing to drain leaves softpipe's
     * content in place, exactly as the readback-ioctl error path below does.
     */
-   if (wildcat_cs_finish(&wvr->cs)) {
-      free(raw);
+   if (wildcat_cs_finish(&wvr->cs))
       return false;
-   }
    /* One userspace round trip for the rectangle.  The kernel already splits
     * it into bounded 32-row DMA chunks and returns top-first rows.  Issuing an
     * ioctl per row made an otherwise small FBO stage need hundreds of engine
@@ -14519,10 +14555,8 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
    src_top = wvr->last_flip_y ? box->y :
       map->fb_height - box->y - box->height;
    if (wildcat_cs_readback(&wvr->cs, 0, box->x, src_top,
-                           box->width, box->height, raw, box->width * 4)) {
-      free(raw);
+                           box->width, box->height, raw, box->width * 4))
       return false;
-   }
    for (i = 0; i < box->height; i++) {
       /* Whether resource row 0 is the target's first or last returned row
        * depends on the orientation used by the draw. */
@@ -14541,6 +14575,18 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                dst[x * 4] = 0xff;
          continue;
       }
+      /* A word per texel for the window layout: the per-byte loop below was
+       * the largest cost of staging a render-node frame (sparc64 traps a
+       * misaligned word, so an unaligned row keeps it). */
+      if (bgra_bytes && !((uintptr_t)dst & 3u)) {
+         uint32_t *d32 = (uint32_t *)dst;
+         /* Canonical alpha is the top byte; the store puts it at byte 3. */
+         const uint32_t opaque = fmt_has_alpha ? 0 : 0xff000000u;
+
+         for (x = 0; x < box->width; x++)
+            wildcat_vbuf_store_le32(&d32[x], line[x] | opaque);
+         continue;
+      }
       for (x = 0; x < box->width; x++) {
          uint32_t p = line[x];
 
@@ -14553,7 +14599,6 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
          dst[x * 4 + a_off] = fmt_has_alpha ? (p >> 24) & 0xff : 0xff;
       }
    }
-   free(raw);
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: read back %ux%u at %u,%u (%s), first pixel "
                 "%02x%02x%02x%02x\n",
@@ -15921,6 +15966,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
    align_free(wvr->vertex_buffer);
+   free(wvr->readback_scratch);
    FREE(wvr);
 }
 
