@@ -1,3 +1,13 @@
+mesa (26.2.3+xvr5-1) unstable; urgency=medium
+
+  * wildcat: present windows through ABI 1.66 snapshot textures.
+  * wildcat: handle completed render-node frames and avoid stalling.
+  * wildcat: make the compositor's shared-buffer fallback cheap.
+  * wildcat: stage a render-node frame without a per-texel byte loop.
+  * wildcat: add WILDCAT_TEXCOPY=0 diagnostic.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 27 Sep 2026 17:20:00 +0300
+
 mesa (26.2.3+xvr4-1) unstable; urgency=medium
 
   * wildcat: publish render-node frame boundaries via DRM_WILDCAT_SUBMIT_FRAME
