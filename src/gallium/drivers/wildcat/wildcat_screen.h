@@ -24,6 +24,8 @@ struct wildcat_screen {
    bool have_drm_info;
    struct drm_wildcat_get_info drm_info;
    struct wildcat_hidden_lease hidden_lease;
+   /* ABI 1.66 window-buffer snapshots of this screen's file. */
+   struct wildcat_snapshots snapshots;
 
    /*
     * Live scanout mode.  The kernel's 3D target is the currently displayed
