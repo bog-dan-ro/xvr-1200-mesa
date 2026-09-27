@@ -799,6 +799,22 @@ struct wildcat_vbuf_render {
       uint32_t mask;
    } shadow_color[WILDCAT_SHADOW_CLEAR_SLOTS];
 
+   /*
+    * ABI 1.66, compositor side: what BIND said about an imported buffer's
+    * snapshot, good for the rest of the frame it was asked in.  Within a frame
+    * the answer cannot change -- the producer only refills a snapshot after
+    * this file releases the buffer -- and a compositor samples one buffer once
+    * per damage rectangle, so asking the kernel each time would be one ioctl
+    * per draw.  A refusal is remembered too.
+    */
+   struct wildcat_snapshot_seen {
+      uint64_t frame;
+      uint32_t gem_handle;
+      bool ok;
+      uint32_t address, width, height;
+   } snapshot_seen[4];
+   unsigned snapshot_seen_next;
+
    /* softpipe's own rasterize stage, kept alive for off-screen blits and any
     * future per-draw fallback. */
    struct draw_stage *fallback_stage;
@@ -1058,6 +1074,15 @@ static struct {
    unsigned tex_hits;		/* resident, unchanged: no work at all */
    unsigned tex_engine_copies;	/* filled by the engine, never mapped */
    unsigned tex_shared_reuses;	/* shared buffer already filled this frame */
+   /* ABI 1.66 snapshots.  Producer: engine copies, frames whose readback
+    * was skipped because a consumer samples the snapshot, software frames
+    * uploaded into it, and ones it had to be invalidated for.  Consumer:
+    * samplings straight from another file's snapshot. */
+   unsigned snapshot_copies;
+   unsigned snapshot_unstaged;
+   unsigned snapshot_uploads;
+   unsigned snapshot_invalidations;
+   unsigned snapshot_binds;
    unsigned tex_evictions;
    unsigned tex_resident_failures;
    /* Hardware T&L: draws the geometry engine transformed, the triangles in
@@ -1195,6 +1220,16 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.snapshot_copies || wildcat_drops.snapshot_uploads ||
+          wildcat_drops.snapshot_invalidations || wildcat_drops.snapshot_binds)
+         mesa_logw("wildcat: snapshots: %u engine copies (%u frames not "
+                   "staged), %u uploads, %u invalidated; %u samplings in "
+                   "place\n",
+                   wildcat_drops.snapshot_copies,
+                   wildcat_drops.snapshot_unstaged,
+                   wildcat_drops.snapshot_uploads,
+                   wildcat_drops.snapshot_invalidations,
+                   wildcat_drops.snapshot_binds);
       mesa_logw("wildcat: state blocks: %u full, %u without the core block, %u skipped (%.0f%% of draws sent less than the full block)\n",
                 wildcat_drops.state_full, wildcat_drops.state_partial,
                 wildcat_drops.state_skipped,
@@ -4752,6 +4787,37 @@ wildcat_vbuf_resource_gem_handle(struct wildcat_vbuf_render *wvr,
    return whandle.handle;
 }
 
+/* The imported buffer's snapshot, granted to this file; see snapshot_seen. */
+static bool
+wildcat_vbuf_snapshot_lookup(struct wildcat_vbuf_render *wvr,
+                             uint32_t gem_handle, uint32_t *address,
+                             uint32_t *width, uint32_t *height)
+{
+   struct wildcat_snapshot_seen *seen = NULL;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(wvr->snapshot_seen); i++)
+      if (wvr->snapshot_seen[i].gem_handle == gem_handle &&
+          wvr->snapshot_seen[i].frame == wvr->frame_serial)
+         seen = &wvr->snapshot_seen[i];
+   if (!seen) {
+      seen = &wvr->snapshot_seen[wvr->snapshot_seen_next++ %
+                                 ARRAY_SIZE(wvr->snapshot_seen)];
+      seen->frame = wvr->frame_serial;
+      seen->gem_handle = gem_handle;
+      seen->ok = !wildcat_cs_snapshot_bind(&wvr->cs, gem_handle,
+                                           &seen->address, &seen->width,
+                                           &seen->height);
+      if (!seen->ok && errno != ENOENT && errno != ENODATA &&
+          wildcat_trace_enabled())
+         mesa_logw("wildcat: SNAPSHOT/BIND gem %u: %s\n", gem_handle,
+                   strerror(errno));
+   }
+   *address = seen->address;
+   *width = seen->width;
+   *height = seen->height;
+   return seen->ok;
+}
+
 /*
  * Put one map's pixels in place, either from a CPU buffer or -- when the source
  * is another process's render target -- with the engine, which never touches
@@ -6779,6 +6845,38 @@ unsupported:
                  map_count == 1u && mirror_axes == 0u &&
                  mode == WILDCAT_TEX_MODE_RGBA && level == 0u) ?
       wildcat_vbuf_resource_gem_handle(wvr, res) : 0u;
+
+   /*
+    * ABI 1.66: the producer keeps a snapshot of this buffer -- a texture that
+    * holds exactly the frame it committed, in the orientation TEXCOPY writes
+    * -- and BIND lets this file sample it.  No copy, no map, and nothing to
+    * race: the producer refills it only after this file has released the
+    * buffer.  Without one (ENOENT), or before its first frame (ENODATA), fall
+    * through to TEXCOPY and the CPU exactly as before.
+    */
+   if (engine_src && wvr->cs.snapshot_supported) {
+      uint32_t addresses[6] = {0}, snap_w, snap_h;
+
+      if (wildcat_vbuf_snapshot_lookup(wvr, engine_src, &addresses[0],
+                                       &snap_w, &snap_h) &&
+          snap_w >= width && snap_h >= height) {
+         wildcat_cs_bind_texture(&wvr->cs, hw_unit, WC3C_TEX_TARGET_2D,
+                                 addresses, snap_w, snap_h, 1u,
+                                 min_filter, mag_filter, wrap_s, wrap_t,
+                                 wrap_r, border_color, env_mode, base_format,
+                                 env_color);
+         wvr->tex_s_scale[hw_unit] = (float)width / (float)snap_w;
+         wvr->tex_t_scale[hw_unit] = (float)height / (float)snap_h;
+         wvr->tex_r_scale[hw_unit] = 1.0f;
+         wvr->tex_s_bias[hw_unit] = 0.0f;
+         wvr->tex_t_bias[hw_unit] = 0.0f;
+         wvr->tex_r_bias[hw_unit] = 0.0f;
+         if (!hw_unit)
+            wvr->bitmap_mask = false;
+         wildcat_drops.snapshot_binds++;
+         return true;
+      }
+   }
 
    entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, engine_src);
    /*
@@ -14948,6 +15046,126 @@ wildcat_vbuf_stage_offscreen_color(struct pipe_context *pipe,
    return true;
 }
 
+/*
+ * A frame whose truth is the buffer's memory -- drawn in software, or the
+ * engine copy failed -- goes into the snapshot through the CPU: bottom row
+ * first, the orientation the engine copy writes (the consumer's TEXCOPY
+ * fallback flips a staged buffer the same way).
+ */
+static bool
+wildcat_vbuf_snapshot_upload(struct pipe_context *pipe,
+                             struct wildcat_vbuf_render *wvr,
+                             struct pipe_resource *res,
+                             const struct wildcat_snapshot_slot *slot)
+{
+   const unsigned w = MIN2(res->width0, slot->width);
+   const unsigned h = MIN2(res->height0, slot->height);
+   struct pipe_sampler_view view;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box;
+   const uint8_t *src;
+   uint8_t *rgba;
+   bool ok;
+
+   memset(&view, 0, sizeof(view));
+   view.format = res->format;
+   view.swizzle_r = PIPE_SWIZZLE_X;
+   view.swizzle_g = PIPE_SWIZZLE_Y;
+   view.swizzle_b = PIPE_SWIZZLE_Z;
+   view.swizzle_a = PIPE_SWIZZLE_W;
+   rgba = calloc((size_t)slot->width * slot->height, 4u);
+   if (!rgba)
+      return false;
+   u_box_2d(0, 0, (int)w, (int)h, &box);
+   src = pipe->texture_map(pipe, res, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!src) {
+      free(rgba);
+      return false;
+   }
+   ok = wildcat_vbuf_unpack_plane(&view, src, transfer->stride, w, h,
+                                  slot->width, slot->height, false, false,
+                                  true, WILDCAT_TEX_MODE_RGBA, rgba);
+   pipe->texture_unmap(pipe, transfer);
+   ok = ok && !wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D,
+                                     slot->address, slot->width,
+                                     slot->height, 1u, rgba);
+   free(rgba);
+   return ok;
+}
+
+/*
+ * ABI 1.66, producer side: put the frame about to be presented into its
+ * buffer's snapshot, so a compositor samples it in place rather than mapping
+ * the buffer.  Returns true when the caller must NOT stage: either a consumer
+ * samples the snapshot, so nobody reads the buffer's memory, or the staging
+ * was done here already.  false leaves presentation as it was.
+ *
+ * The buffer's memory is still staged until a consumer has BOUND the
+ * snapshot, so one that maps buffers instead is never shown missing pixels.
+ */
+static bool
+wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
+                              struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   struct wildcat_snapshot_slot slot;
+   struct pipe_resource *res;
+   uint32_t gem, grants = 0;
+   bool native, staged;
+
+   if (!wvr->cs.snapshot_supported || !wvr->cs.render_node ||
+       wvr->cs.target_copied || fb->nr_cbufs != 1)
+      return false;
+   res = fb->cbufs[0].texture;
+   if (!res || !softpipe_resource(res)->dt || res->target != PIPE_TEXTURE_2D ||
+       fb->cbufs[0].level || fb->cbufs[0].first_layer)
+      return false;
+   gem = wildcat_vbuf_resource_gem_handle(wvr, res);
+   if (!gem)
+      return false;
+   /* The engine copy is this buffer's frame only while the hardware target
+    * is its truth -- the same test the staging makes. */
+   native = wvr->cs.offscreen_target && wvr->native_color == res;
+   if (!wildcat_cs_snapshot_get(&wvr->cs, res, gem, fb->width, fb->height,
+                                native, &slot))
+      return false;
+
+   if (native) {
+      if (!wildcat_cs_snapshot_copy(&wvr->cs, gem, &grants)) {
+         wildcat_drops.snapshot_copies++;
+         if (!grants)
+            return false;
+         /*
+          * The snapshot is the presented frame, so skip the readback -- the
+          * whole point.  The buffer's memory is then not this frame, which is
+          * what EGL says of a buffer after a swap; and the target is about to
+          * be the next buffer's, so it is not this one's truth either.  Drop
+          * both claims rather than let a later read believe either.
+          */
+         wildcat_shadow_clear_forget(wvr, res);
+         wildcat_vbuf_invalidate_native_color(wvr, res);
+         wildcat_drops.snapshot_unstaged++;
+         return true;
+      }
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: SNAPSHOT/COPY gem %u failed: %s\n", gem,
+                   strerror(errno));
+   }
+
+   /* The buffer's memory is the truth: make it so, then hand it over. */
+   staged = !wvr->cs.offscreen_target ||
+            wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+   if (staged && wildcat_vbuf_snapshot_upload(pipe, wvr, res, &slot)) {
+      wildcat_drops.snapshot_uploads++;
+   } else {
+      /* Nothing correct can go in: have the consumer sample the buffer the
+       * way it did before snapshots. */
+      (void)wildcat_cs_snapshot_invalidate(&wvr->cs, gem);
+      wildcat_drops.snapshot_invalidations++;
+   }
+   return true;
+}
+
 static void wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
                                           struct wildcat_vbuf_render *wvr,
                                           struct pipe_resource *resource,
@@ -15676,8 +15894,14 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * opportunistic fast path; if the producer wins the next-frame race, the
     * consumer falls back to this stable buffer.
     */
+   /*
+    * ...and ABI 1.66 takes it for windows: the frame goes into the buffer's
+    * snapshot texture, which the compositor samples in place, and the staging
+    * readback stops once it does (wildcat_vbuf_present_snapshot).
+    */
    if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
-       wvr->cs.offscreen_target && !wvr->cs.target_copied)
+       !wvr->cs.target_copied && !wildcat_vbuf_present_snapshot(pipe, wvr) &&
+       wvr->cs.offscreen_target)
       (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
 
    /* The next window-system colour buffer to be bound is a recycled back
@@ -16031,6 +16255,7 @@ wildcat_vbuf_install(struct pipe_context *context)
    }
    wildcat_cs_init(&wvr->cs, screen->drm_fd, &screen->drm_info,
                    &screen->hidden_lease);
+   wvr->cs.snapshots = &screen->snapshots;
 
    wvr->base.max_indices = WILDCAT_MAX_BATCH_INDICES;
    wvr->base.max_vertex_buffer_bytes =

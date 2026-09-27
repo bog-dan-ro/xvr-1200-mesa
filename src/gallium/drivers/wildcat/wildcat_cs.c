@@ -383,6 +383,11 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       debug_get_bool_option("WILDCAT_TEXCOPY", true);
    cs->stable_texcopy_supported = cs->texcopy_supported &&
       info->abi_major == 1 && info->abi_minor >= 64;
+   /* WILDCAT_SNAPSHOT=0 is the A/B switch back to TEXCOPY and staging. */
+   cs->snapshot_supported =
+      !!(features & DRM_WILDCAT_FEATURE_SNAPSHOT) &&
+      info->abi_major == 1 && info->abi_minor >= 66 &&
+      debug_get_bool_option("WILDCAT_SNAPSHOT", true);
    /* On a render node the cookie interface is the ONLY way to get a target, so
     * offscreen support means that, not the ABI 1.36 ioctl. */
    if (cs->render_node)
@@ -529,6 +534,194 @@ wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
    req.width = width;
    req.height = height;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXCOPY, &req) ? -1 : 0;
+}
+
+static int
+wildcat_snapshot_ioctl(int drm_fd, uint32_t op, uint32_t gem_handle,
+                       uint32_t tex_address, struct drm_wildcat_snapshot *out)
+{
+   struct drm_wildcat_snapshot req = {0};
+
+   req.size = sizeof(req);
+   req.op = op;
+   req.gem_handle = gem_handle;
+   req.tex_address = tex_address;
+   if (drmIoctl(drm_fd, DRM_IOCTL_WILDCAT_SNAPSHOT, &req))
+      return -1;
+   if (out)
+      *out = req;
+   return 0;
+}
+
+static unsigned
+wildcat_snapshot_pot(unsigned v)
+{
+   unsigned p = 1;
+
+   while (p < v)
+      p <<= 1;
+   return p;
+}
+
+bool
+wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
+                        uint32_t gem_handle, uint32_t width, uint32_t height,
+                        bool create, struct wildcat_snapshot_slot *out)
+{
+   struct wildcat_snapshots *s = cs->snapshots;
+   struct wildcat_snapshot_slot *slot = NULL, *free_slot = NULL;
+   const uint32_t pot_w = wildcat_snapshot_pot(width);
+   const uint32_t pot_h = wildcat_snapshot_pot(height);
+   uint32_t address;
+   bool ok = false;
+
+   if (!cs->snapshot_supported || !s || !res || !gem_handle)
+      return false;
+   simple_mtx_lock(&s->mutex);
+   for (unsigned i = 0; i < WILDCAT_SNAPSHOT_SLOTS; i++) {
+      if (s->slot[i].res == res)
+         slot = &s->slot[i];
+      else if (!s->slot[i].res && !free_slot)
+         free_slot = &s->slot[i];
+   }
+   /* A resource keeps its size and its handle for life, so a slot that
+    * disagrees is a stale association: rebuild it rather than trust it. */
+   if (slot && (slot->gem_handle != gem_handle || slot->width < width ||
+                slot->height < height)) {
+      struct drm_wildcat_texture req = {0};
+
+      req.size = sizeof(req);
+      req.op = DRM_WILDCAT_TEX_FREE;
+      req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+      req.target = DRM_WILDCAT_TEX_TARGET_2D;
+      req.width = slot->width;
+      req.height = slot->height;
+      req.depth = 1;
+      req.address = slot->address;
+      (void)drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req);
+      memset(slot, 0, sizeof(*slot));
+      p_atomic_dec(&s->used);
+      free_slot = slot;
+      slot = NULL;
+   }
+   if (slot) {
+      *out = *slot;
+      ok = true;
+   } else if (create && free_slot &&
+              !wildcat_cs_tex_alloc(cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1,
+                                    0, &address)) {
+      if (!wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_ATTACH,
+                                  gem_handle, address, NULL)) {
+         free_slot->res = res;
+         free_slot->gem_handle = gem_handle;
+         free_slot->address = address;
+         free_slot->width = pot_w;
+         free_slot->height = pot_h;
+         p_atomic_inc(&s->used);
+         *out = *free_slot;
+         ok = true;
+      } else {
+         mesa_logw("wildcat: SNAPSHOT/ATTACH gem %u failed: %s\n",
+                   gem_handle, strerror(errno));
+         wildcat_cs_tex_free(cs, WC3C_TEX_TARGET_2D, address, pot_w, pot_h, 1);
+      }
+   }
+   simple_mtx_unlock(&s->mutex);
+   return ok;
+}
+
+int
+wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
+                         uint32_t *grants)
+{
+   struct drm_wildcat_snapshot out;
+
+   /* The copy reads the target, so every draw of this frame must be in the
+    * ring first; the kernel drains and finishes it before copying. */
+   if (wildcat_cs_flush(cs) ||
+       wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_COPY,
+                              gem_handle, 0, &out))
+      return -1;
+   *grants = out.grants;
+   return 0;
+}
+
+int
+wildcat_cs_snapshot_invalidate(struct wildcat_cs *cs, uint32_t gem_handle)
+{
+   return wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_INVALIDATE,
+                                 gem_handle, 0, NULL);
+}
+
+int
+wildcat_cs_snapshot_bind(struct wildcat_cs *cs, uint32_t gem_handle,
+                         uint32_t *address, uint32_t *width, uint32_t *height)
+{
+   struct drm_wildcat_snapshot out;
+
+   if (!cs->snapshot_supported) {
+      errno = ENOTSUP;
+      return -1;
+   }
+   if (wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_BIND,
+                              gem_handle, 0, &out))
+      return -1;
+   *address = out.tex_address;
+   *width = out.width;
+   *height = out.height;
+   return 0;
+}
+
+void
+wildcat_snapshots_init(struct wildcat_snapshots *s)
+{
+   memset(s, 0, sizeof(*s));
+   simple_mtx_init(&s->mutex, mtx_plain);
+}
+
+/* The file closes with the screen; the kernel frees or orphans what is left. */
+void
+wildcat_snapshots_fini(struct wildcat_snapshots *s)
+{
+   simple_mtx_destroy(&s->mutex);
+}
+
+void
+wildcat_snapshots_release(struct wildcat_snapshots *s, int drm_fd,
+                          const void *res)
+{
+   /*
+    * Every resource destroy comes through here, so the common case must not
+    * take the lock.  The hint is safe to read racily: a slot is only ever made
+    * for a resource by a context that is presenting it, which cannot be the
+    * resource being destroyed now.
+    */
+   if (!p_atomic_read(&s->used))
+      return;
+   simple_mtx_lock(&s->mutex);
+   for (unsigned i = 0; i < WILDCAT_SNAPSHOT_SLOTS; i++) {
+      struct wildcat_snapshot_slot *slot = &s->slot[i];
+      struct drm_wildcat_texture req = {0};
+
+      if (slot->res != res)
+         continue;
+      /* No cs flush is owed: this file never samples its own snapshot, and a
+       * compositor still holding the buffer keeps the texture alive. */
+      req.size = sizeof(req);
+      req.op = DRM_WILDCAT_TEX_FREE;
+      req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+      req.target = DRM_WILDCAT_TEX_TARGET_2D;
+      req.width = slot->width;
+      req.height = slot->height;
+      req.depth = 1;
+      req.address = slot->address;
+      if (drmIoctl(drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
+         mesa_logw("wildcat: snapshot TEX_FREE %#x failed: %s\n",
+                   slot->address, strerror(errno));
+      memset(slot, 0, sizeof(*slot));
+      p_atomic_dec(&s->used);
+   }
+   simple_mtx_unlock(&s->mutex);
 }
 
 int
