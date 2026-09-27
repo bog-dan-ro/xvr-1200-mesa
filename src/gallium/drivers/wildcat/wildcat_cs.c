@@ -377,7 +377,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->render_target_supported =
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
-   cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY);
+   /* WILDCAT_TEXCOPY=0 is a diagnostic: a consumer then always maps the
+    * producer's staged buffer instead of asking the engine for a copy. */
+   cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY) &&
+      debug_get_bool_option("WILDCAT_TEXCOPY", true);
    cs->stable_texcopy_supported = cs->texcopy_supported &&
       info->abi_major == 1 && info->abi_minor >= 64;
    /* On a render node the cookie interface is the ONLY way to get a target, so
