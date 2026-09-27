@@ -106,6 +106,7 @@
 #include "util/u_endian.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
+#include "util/u_memset.h"
 #include "util/u_prim.h"
 #include "util/format/u_format.h"
 #include "util/u_pack_color.h"
@@ -380,6 +381,18 @@ struct wildcat_tex_entry {
     * same file, so it is the identity this entry actually has.
     */
    uint32_t src_gem;
+   /*
+    * The render's frame_serial when this entry was last filled from a shared
+    * buffer -- by the engine copy or by the fallback that maps the committed
+    * buffer -- else 0.  A compositor splits one window into a draw per damage
+    * scissor, and every one of them used to re-copy it: a TEXCOPY that
+    * returned EBUSY, then a map, a full convert and a TEX_UPLOAD, several times
+    * per composed frame.  Within the frame, the same `res` gives the same
+    * pixels, so the fill is reused; the next frame fills again, because a
+    * compositor that keeps one EGLImage per wl_buffer sees new pixels behind
+    * the same resource when the client commits it again.
+    */
+   uint64_t shared_frame;
    /* Texcoord scale onto the padded image, recovered on a hit so the scale
     * follows the texture rather than the last upload. */
    float s_scale, t_scale, r_scale;
@@ -700,6 +713,16 @@ struct wildcat_vbuf_render {
     * wildcat_set_framebuffer_state().
     */
    bool frame_boundary;
+
+   /*
+    * Counts this context's end-of-frame flushes, starting at 1.  A texture
+    * filled from another process's buffer is valid for the rest of the frame
+    * it was filled in (wildcat_tex_entry::shared_frame), and no longer: a
+    * compositor does not dispatch a client's next commit while it is drawing
+    * a frame, so the buffer it sampled cannot change until that frame is
+    * swapped.
+    */
+   uint64_t frame_serial;
 
    /* The hardware accumulation half mirrors Mesa's signed-16 software shadow
     * only while every successful operation has reached both copies. */
@@ -1025,6 +1048,7 @@ static struct {
    unsigned tex_uploads;
    unsigned tex_hits;		/* resident, unchanged: no work at all */
    unsigned tex_engine_copies;	/* filled by the engine, never mapped */
+   unsigned tex_shared_reuses;	/* shared buffer already filled this frame */
    unsigned tex_evictions;
    unsigned tex_resident_failures;
    /* Hardware T&L: draws the geometry engine transformed, the triangles in
@@ -1153,11 +1177,14 @@ static void wildcat_report_drops(void)
          unsigned looks = wildcat_drops.tex_hits + wildcat_drops.tex_uploads;
 
          mesa_logw("wildcat: texture residency: %u hits, %u uploads (%.0f%% "
-                   "hit), %u evictions, %u not-resident\n",
+                   "hit), %u evictions, %u not-resident; shared buffers: "
+                   "%u engine copies, %u reused within a frame\n",
                    wildcat_drops.tex_hits, wildcat_drops.tex_uploads,
                    looks ? 100.0 * wildcat_drops.tex_hits / looks : 0.0,
                    wildcat_drops.tex_evictions,
-                   wildcat_drops.tex_resident_failures);
+                   wildcat_drops.tex_resident_failures,
+                   wildcat_drops.tex_engine_copies,
+                   wildcat_drops.tex_shared_reuses);
       }
       mesa_logw("wildcat: state blocks: %u full, %u without the core block, %u skipped (%.0f%% of draws sent less than the full block)\n",
                 wildcat_drops.state_full, wildcat_drops.state_partial,
@@ -4527,6 +4554,18 @@ wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
    return NULL;
 }
 
+/* Was `e` filled from this very import of a shared buffer during the frame
+ * still being drawn?  See wildcat_tex_entry::shared_frame. */
+static bool
+wildcat_vbuf_tex_shared_current(const struct wildcat_vbuf_render *wvr,
+                                const struct wildcat_tex_entry *e,
+                                const struct pipe_sampler_view *view,
+                                unsigned generation)
+{
+   return e && e->shared_frame == wvr->frame_serial &&
+          e->res == view->texture && e->generation == generation;
+}
+
 static void
 wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
                       struct wildcat_tex_entry *e)
@@ -4746,6 +4785,16 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    }
 
    if (e) {
+      /*
+       * An engine-filled slot is found by GEM handle, so the resource it holds
+       * is the import it was created from, not the one being copied now.
+       * Hold the current one: it is what a within-frame reuse compares
+       * against, and it stops the slot pinning a long-dead import -- or being
+       * reaped as unused while the current import is still sampling it.
+       */
+      if (texcopy_src && e->res != view->texture)
+         pipe_resource_reference(&e->res, view->texture);
+      e->shared_frame = 0;
       for (unsigned i = 0; i < e->map_count; i++) {
          if (!wildcat_vbuf_tex_fill(wvr, allocation_target, e->address[i],
                                     e->width, e->height, allocation_depth,
@@ -4947,6 +4996,24 @@ wildcat_vbuf_swizzle_is_identity(const unsigned swizzle[4])
           swizzle[2] == PIPE_SWIZZLE_Z && swizzle[3] == PIPE_SWIZZLE_W;
 }
 
+/*
+ * ...or leaves them alone because the format's alpha is already one.  An RGBX
+ * format (util_format_has_alpha1) unpacks its alpha as 255, so a view that
+ * forces alpha to PIPE_SWIZZLE_1 writes back the byte it read.  That is the
+ * B8G8R8X8 window buffer every Wayland client commits: its view is XYZ1, and
+ * walking it cost 40% of the compositor's samples for nothing.
+ */
+static bool
+wildcat_vbuf_swizzle_keeps_texels(enum pipe_format format,
+                                  const unsigned swizzle[4])
+{
+   if (wildcat_vbuf_swizzle_is_identity(swizzle))
+      return true;
+   return swizzle[0] == PIPE_SWIZZLE_X && swizzle[1] == PIPE_SWIZZLE_Y &&
+          swizzle[2] == PIPE_SWIZZLE_Z && swizzle[3] == PIPE_SWIZZLE_1 &&
+          util_format_has_alpha1(format);
+}
+
 /* Decode one source slice through the sampler view, optionally reverse its
  * rows, prepend a reflected copy on S/T, then edge-pad it to POT.  Row reversal
  * normalizes a staged render-target snapshot to the bottom-up order produced
@@ -4993,7 +5060,8 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
                             view->format == PIPE_FORMAT_LATC2_UNORM;
    const bool walk_texels = mode == WILDCAT_TEX_MODE_BITMAP_MASK ||
                             latc_repair ||
-                            !wildcat_vbuf_swizzle_is_identity(swizzle);
+                            !wildcat_vbuf_swizzle_keeps_texels(view->format,
+                                                               swizzle);
    const unsigned dst_stride = pot_w * 4u;
    const unsigned normal_x = mirror_s ? width : 0;
    const unsigned normal_y = mirror_t ? height : 0;
@@ -5011,8 +5079,10 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
     * format's generic per-texel unpack, and for this format that is a four-byte
     * move per pixel dressed up as a conversion: perf put
     * util_format_r8g8b8a8_unorm_unpack_rgba_8unorm at 20.9% of the whole process
-    * during piglit streaming-texture-leak.  Every other format still goes through
-    * the general path, which is the only thing that knows how to convert it.
+    * during piglit streaming-texture-leak.  B8G8R8X8 is another common hot
+    * path: it is the Wayland/XRGB8888 layout used for window buffers, and only
+    * needs its red and blue bytes exchanged plus an opaque alpha.  All other
+    * formats still use the general conversion path.
     */
    if (view->format == PIPE_FORMAT_R8G8B8A8_UNORM) {
       uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
@@ -5021,6 +5091,46 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
          memcpy(d + (size_t)y * dst_stride,
                 src + (size_t)(flip_y ? height - 1u - y : y) * src_stride,
                 (size_t)width * 4u);
+   } else if (view->format == PIPE_FORMAT_B8G8R8X8_UNORM) {
+      uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
+
+      for (unsigned y = 0; y < height; y++) {
+         const uint8_t *s =
+            src + (size_t)(flip_y ? height - 1u - y : y) * src_stride;
+         uint8_t *row = d + (size_t)y * dst_stride;
+
+         /*
+          * One word per texel rather than seven byte accesses: this loop is
+          * the compositor's whole cost for a window whose engine copy was
+          * declined.  sparc64 traps a misaligned word access, so an unaligned
+          * row keeps the byte loop.
+          */
+         if (!(((uintptr_t)s | (uintptr_t)row) & 3u)) {
+            const uint32_t *s32 = (const uint32_t *)s;
+            uint32_t *d32 = (uint32_t *)row;
+
+            for (unsigned x = 0; x < width; x++) {
+               const uint32_t v = s32[x];
+
+#if UTIL_ARCH_BIG_ENDIAN
+               /* B,G,R,X in memory is 0xBBGGRRXX; R,G,B,255 is 0xRRGGBBff. */
+               d32[x] = ((v << 16) & 0xff000000u) | (v & 0x00ff0000u) |
+                        ((v >> 16) & 0x0000ff00u) | 0x000000ffu;
+#else
+               /* B,G,R,X in memory is 0xXXRRGGBB; R,G,B,255 is 0xffBBGGRR. */
+               d32[x] = ((v >> 16) & 0x000000ffu) | (v & 0x0000ff00u) |
+                        ((v << 16) & 0x00ff0000u) | 0xff000000u;
+#endif
+            }
+            continue;
+         }
+         for (unsigned x = 0; x < width; x++) {
+            row[x * 4u + 0] = s[x * 4u + 2];
+            row[x * 4u + 1] = s[x * 4u + 1];
+            row[x * 4u + 2] = s[x * 4u + 0];
+            row[x * 4u + 3] = 255u;
+         }
+      }
    } else if (flip_y) {
       uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
 
@@ -5062,8 +5172,19 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
          for (unsigned x = 0; x < width; x++)
             memcpy(&row[x * 4u],
                    &row[(normal_x + width - 1u - x) * 4u], 4u);
-      for (unsigned x = logical_w; x < pot_w; x++)
-         memcpy(&row[x * 4u], &row[(logical_w - 1u) * 4u], 4u);
+      /* The pad is as wide as 60% of a 640-wide window, so fill it a word at
+       * a time rather than with a four-byte memcpy per texel.  Rows are
+       * word-aligned (a malloc'd base, strides and offsets in whole texels);
+       * the check only keeps a misaligned store from trapping on sparc64. */
+      if (logical_w < pot_w && !((uintptr_t)row & 3u)) {
+         uint32_t edge;
+
+         memcpy(&edge, &row[(logical_w - 1u) * 4u], 4u);
+         util_memset32(&row[logical_w * 4u], edge, pot_w - logical_w);
+      } else {
+         for (unsigned x = logical_w; x < pot_w; x++)
+            memcpy(&row[x * 4u], &row[(logical_w - 1u) * 4u], 4u);
+      }
    }
    if (mirror_t)
       for (unsigned y = 0; y < height; y++)
@@ -6635,13 +6756,23 @@ unsupported:
 
    entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, engine_src);
    /*
-    * An engine-filled entry is never a hit: softpipe's timestamp cannot see a
-    * write another PROCESS made to the shared buffer, so a resident one would
-    * keep showing the frame it was filled with -- the compositor would display
-    * a still picture of a running game.  Fall through and re-copy; the
-    * allocation is reused, which is the whole point of finding the entry.
+    * An engine-filled entry is never an ordinary hit: softpipe's timestamp
+    * cannot see a write another PROCESS made to the shared buffer, so a
+    * resident one would keep showing the frame it was filled with -- the
+    * compositor would display a still picture of a running game.  It is
+    * reused only for the rest of the frame that filled it, from this very
+    * import (wildcat_tex_entry::shared_frame).  A fill that fell back to the
+    * CPU is keyed on the resource rather than the GEM handle, so look for
+    * that one too.  Otherwise fall through and re-copy; the allocation is
+    * reused, which is the whole point of finding the entry.
     */
-   if (entry && !engine_src && entry->generation == generation) {
+   if (engine_src && !wildcat_vbuf_tex_shared_current(wvr, entry, view,
+                                                      generation))
+      entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, 0u);
+   if (entry && (engine_src ?
+                 wildcat_vbuf_tex_shared_current(wvr, entry, view,
+                                                 generation) :
+                 entry->generation == generation)) {
       /*
        * Resident and unchanged: no map, no swizzle, no ioctl.  The allocation
        * geometry has to be re-published because a disable transition zeroes it,
@@ -6669,7 +6800,10 @@ unsupported:
       wvr->tex_r_bias[hw_unit] = entry->r_bias;
       if (!hw_unit)
          wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
-      wildcat_drops.tex_hits++;
+      if (engine_src)
+         wildcat_drops.tex_shared_reuses++;
+      else
+         wildcat_drops.tex_hits++;
       return true;
    }
 
@@ -6737,6 +6871,7 @@ unsupported:
             wvr->tex_r_bias[hw_unit] = copied->r_bias;
             if (!hw_unit)
                wvr->bitmap_mask = false;
+            copied->shared_frame = wvr->frame_serial;
             wildcat_drops.tex_engine_copies++;
             return true;
          }
@@ -6907,6 +7042,10 @@ unsupported:
       }
       return false;
    }
+   /* The engine declined, so these texels are the CPU's copy of the shared
+    * buffer; they serve the rest of this frame like an engine fill would. */
+   if (engine_src)
+      entry->shared_frame = wvr->frame_serial;
    if (allow_mipmap)
       min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
                                            &min_lod, &max_lod);
@@ -15499,8 +15638,10 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    /* The next window-system colour buffer to be bound is a recycled back
     * buffer with no defined content; see the adoption site in
     * wildcat_set_framebuffer_state(). */
-   if (flags & PIPE_FLUSH_END_OF_FRAME)
+   if (flags & PIPE_FLUSH_END_OF_FRAME) {
       wvr->frame_boundary = true;
+      wvr->frame_serial++;
+   }
 
    wvr->fallback_flush(pipe, fence, flags);
    /*
@@ -15828,6 +15969,7 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->softpipe = softpipe;
    wvr->screen = screen;
+   wvr->frame_serial = 1;
    wvr->sample_coverage_value = 1.0f;
    /* Never leave these zero: the packer multiplies every texcoord by them,
     * so a zeroed scale would silently collapse the whole image to texel
