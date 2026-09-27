@@ -74,6 +74,30 @@ struct wildcat_hidden_lease {
 };
 
 /*
+ * ABI 1.66 snapshots: one texture per window-system buffer this file
+ * presents, which the engine fills with the finished frame (SNAPSHOT COPY) and
+ * a compositor samples in place (SNAPSHOT BIND).  Every context of a screen
+ * shares the screen's drm_file, so the table is the screen's too; a slot lives
+ * exactly as long as its resource (wildcat_snapshots_release from
+ * resource_destroy).  The kernel keeps a freed snapshot alive for as long as
+ * any other file still holds the buffer.
+ */
+#define WILDCAT_SNAPSHOT_SLOTS 16
+
+struct wildcat_snapshot_slot {
+   const void *res;        /* the pipe_resource, unreferenced; NULL = free */
+   uint32_t gem_handle;
+   uint32_t address;
+   uint32_t width, height; /* the power-of-two texture */
+};
+
+struct wildcat_snapshots {
+   simple_mtx_t mutex;
+   unsigned used;          /* a hint read without the lock; see release */
+   struct wildcat_snapshot_slot slot[WILDCAT_SNAPSHOT_SLOTS];
+};
+
+/*
  * The per-draw state memo (wildcat_cs_begin).  The core block -- transform,
  * viewport, clip/cull, raster, vertex modes: ~24 typed entries and ~100 words
  * a draw -- depends only on these inputs; when they match what this batch
@@ -283,6 +307,9 @@ struct wildcat_cs {
    bool hidden_draw_supported;
    bool hidden_draw;
    struct wildcat_hidden_lease *hidden_lease;
+   /* ABI 1.66: DRM_IOCTL_WILDCAT_SNAPSHOT, and the screen's slot table. */
+   bool snapshot_supported;
+   struct wildcat_snapshots *snapshots;
    /* ABI 1.39 native-window 4x multisample store/resolver ownership. */
    bool msaa_supported;
    bool msaa_active;
@@ -517,6 +544,36 @@ int wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
                           uint32_t depth, const void *rgba8);
+
+/*
+ * ABI 1.66 snapshots, producer side.  `wildcat_cs_snapshot_get` returns the
+ * slot of window-system resource `res` (named by `gem_handle` in this file),
+ * creating it -- a `width`x`height` frame's power-of-two texture, attached to
+ * the buffer -- only when `create` is set.  false when there is none and none
+ * could be made; the caller then presents the way it did before snapshots.
+ *
+ * `wildcat_cs_snapshot_copy` has the engine copy the bound target into it and
+ * reports in `*grants` how many other files sample it; `_invalidate` tells the
+ * kernel it does not hold the buffer's frame.  Both 0 or -1 with errno.
+ */
+bool wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
+                             uint32_t gem_handle, uint32_t width,
+                             uint32_t height, bool create,
+                             struct wildcat_snapshot_slot *out);
+int wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
+                             uint32_t *grants);
+int wildcat_cs_snapshot_invalidate(struct wildcat_cs *cs, uint32_t gem_handle);
+/* Consumer side: the snapshot of an imported buffer, granted to this file.
+ * -1 with ENOENT (no snapshot) or ENODATA (no frame in it yet) is the ordinary
+ * "sample it some other way" answer. */
+int wildcat_cs_snapshot_bind(struct wildcat_cs *cs, uint32_t gem_handle,
+                             uint32_t *address, uint32_t *width,
+                             uint32_t *height);
+void wildcat_snapshots_init(struct wildcat_snapshots *snapshots);
+void wildcat_snapshots_fini(struct wildcat_snapshots *snapshots);
+/* A resource is going away: free its snapshot texture, if it has one. */
+void wildcat_snapshots_release(struct wildcat_snapshots *snapshots,
+                               int drm_fd, const void *res);
 void wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target,
                          uint32_t address, uint32_t width, uint32_t height,
                          uint32_t depth);

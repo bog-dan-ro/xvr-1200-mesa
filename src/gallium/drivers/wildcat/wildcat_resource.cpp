@@ -56,6 +56,8 @@ wildcat_resource_destroy(struct pipe_screen *screen,
 {
    struct wildcat_screen *wildcat = wildcat_screen_from_pipe(screen);
 
+   /* A window-system buffer's snapshot goes with it (ABI 1.66). */
+   wildcat_snapshots_release(&wildcat->snapshots, wildcat->drm_fd, resource);
    wildcat->fallback_resource_destroy(screen, resource);
 }
 
