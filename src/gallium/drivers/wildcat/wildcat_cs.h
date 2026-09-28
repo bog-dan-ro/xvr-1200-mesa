@@ -286,6 +286,8 @@ struct wildcat_cs {
    bool texenv_color_supported;
    /* ABI 1.68: the kernel accepts the GL_ADD environment triples. */
    bool texenv_add_supported;
+   /* ABI 1.69: DRM_IOCTL_WILDCAT_ZS_WRITE, host depth into the depth plane. */
+   bool zs_write_supported;
    /*
     * Whether the kernel can read the hardware stencil planes back.  Without it
     * the software shadow can never be refreshed, so a stencil draw could only
@@ -713,6 +715,16 @@ void wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim);
 int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
                         uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, void *dst,
+                        uint32_t stride);
+/*
+ * ABI 1.69: write `height` rows of `width` raw depth words from `src`, `stride`
+ * bytes apart, top row first, into the target's depth plane at top-origin
+ * (x, y) -- wildcat_cs_readback(DEPTH)'s inverse, in its encoding.  Flushes
+ * the batch first, so it is ordered behind every draw issued before it, and
+ * the write is complete when it returns 0.
+ */
+int wildcat_cs_zs_write(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+                        uint32_t width, uint32_t height, const void *src,
                         uint32_t stride);
 
 /*
