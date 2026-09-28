@@ -607,10 +607,17 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
       free_slot = slot;
       slot = NULL;
    }
+   /*
+    * No snapshot wider than 1024 texels: the kernel refuses to copy into one
+    * (E2BIG, WC_ENGINE_COPY_MAX_WIDTH), a stopgap since copying a game's
+    * frames into one wedged the engine (docs/11-textures.md section 11.14.6).
+    * Without a snapshot the buffer is staged every frame, as it was before
+    * snapshots existed.
+    */
    if (slot) {
       *out = *slot;
       ok = true;
-   } else if (create && free_slot &&
+   } else if (create && free_slot && pot_w <= 1024 &&
               !wildcat_cs_tex_alloc(cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1,
                                     0, &address)) {
       s->tex_req_size = wildcat_cs_tex_req_size(cs);

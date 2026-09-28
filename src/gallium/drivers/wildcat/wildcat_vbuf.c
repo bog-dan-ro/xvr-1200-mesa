@@ -7120,6 +7120,10 @@ unsupported:
             return true;
          }
          /*
+          * E2BIG (a texture wider than 1024 texels, which the kernel no longer
+          * copies into) comes only after the object was found to name a target,
+          * so its staged buffer is a target's frame exactly as for EBUSY.
+          *
           * EBUSY is ABI 1.64's precise signal that this GEM is a live render
           * target but its completed-frame token was consumed or invalidated by
           * the producer starting the next frame.  Its shared buffer still holds
@@ -7128,7 +7132,8 @@ unsupported:
           * ENOENT identifies ordinary memory and must retain its declared row
           * order.
           */
-         texcopy_fallback_flip_y = copy_errno == EBUSY;
+         texcopy_fallback_flip_y = copy_errno == EBUSY ||
+                                   copy_errno == E2BIG;
          if (texcopy_fallback_flip_y && wildcat_trace_enabled())
             mesa_logw("wildcat: using row-flipped stable snapshot for gem %u\n",
                       src);
