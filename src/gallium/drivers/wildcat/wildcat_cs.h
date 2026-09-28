@@ -94,6 +94,7 @@ struct wildcat_snapshot_slot {
 struct wildcat_snapshots {
    simple_mtx_t mutex;
    unsigned used;          /* a hint read without the lock; see release */
+   uint32_t tex_req_size;  /* what TEX_FREE declares; see wildcat_cs_tex_req_size */
    struct wildcat_snapshot_slot slot[WILDCAT_SNAPSHOT_SLOTS];
 };
 
@@ -124,6 +125,10 @@ struct wildcat_cs {
    bool dest_alpha_supported;
    bool texture_supported;
    bool texture_targets_supported;
+   /* ABI 1.67: TEX_UPLOAD of a band of rows (struct drm_wildcat_texture's y
+    * and rows).  It also decides the struct size a texture request declares:
+    * an older kernel accepts only the size it was built with. */
+   bool tex_rows_supported;
    bool tex_level_bank_supported;	/* ABI 1.54: ALLOC takes the mip level */
    bool rgba_vertices;
    bool points_lines_supported;
@@ -544,6 +549,13 @@ int wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
                           uint32_t depth, const void *rgba8);
+/* ABI 1.67: load rows [y, y + rows) of a 2D map from `rgba8`, which holds
+ * width * rows texels.  Only when cs->tex_rows_supported. */
+int wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
+                               uint32_t width, uint32_t height, uint32_t y,
+                               uint32_t rows, const void *rgba8);
+/* The `size` a struct drm_wildcat_texture request declares to this kernel. */
+uint32_t wildcat_cs_tex_req_size(const struct wildcat_cs *cs);
 
 /*
  * ABI 1.66 snapshots, producer side.  `wildcat_cs_snapshot_get` returns the

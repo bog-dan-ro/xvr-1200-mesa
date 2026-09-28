@@ -398,6 +398,14 @@ struct wildcat_tex_entry {
    float s_scale, t_scale, r_scale;
    float s_bias, t_bias, r_bias;
    uint64_t last_use;		/* LRU clock stamp */
+   /*
+    * ABI 1.67: rows [dirty_y0, dirty_y1) of level 0 were written by maps since
+    * this entry was uploaded, and `dirty_generation` is the timestamp the
+    * resource has once all of them are unmapped.  See
+    * wildcat_vbuf_tex_note_write().
+    */
+   unsigned dirty_generation;
+   unsigned dirty_y0, dirty_y1;
 };
 
 /* ABI 1.31 fog: defined with its recognizer, below. */
@@ -1074,6 +1082,9 @@ static struct {
    unsigned tex_hits;		/* resident, unchanged: no work at all */
    unsigned tex_engine_copies;	/* filled by the engine, never mapped */
    unsigned tex_shared_reuses;	/* shared buffer already filled this frame */
+   /* ABI 1.67: re-uploads of only the rows a client wrote, and their bytes. */
+   unsigned tex_row_updates;
+   uint64_t tex_row_bytes;
    /* ABI 1.66 snapshots.  Producer: engine copies, frames whose readback
     * was skipped because a consumer samples the snapshot, software frames
     * uploaded into it, and ones it had to be invalidated for.  Consumer:
@@ -1220,6 +1231,10 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.tex_row_updates)
+         mesa_logw("wildcat: %u texture updates sent only their written rows "
+                   "(%.1f MiB)\n", wildcat_drops.tex_row_updates,
+                   wildcat_drops.tex_row_bytes / 1048576.0);
       if (wildcat_drops.snapshot_copies || wildcat_drops.snapshot_uploads ||
           wildcat_drops.snapshot_invalidations || wildcat_drops.snapshot_binds)
          mesa_logw("wildcat: snapshots: %u engine copies (%u frames not "
@@ -6607,6 +6622,105 @@ wildcat_vbuf_fog_program_memo(struct wildcat_vbuf_render *wvr,
  * kernel validator refuses the pair for exactly that reason, so building one
  * here would cost the whole submission rather than degrade.
  */
+/*
+ * ABI 1.67: note which rows of level 0 a write map touches, so the next bind
+ * re-uploads only those (wildcat_vbuf_tex_update_rows).  Softpipe bumps a
+ * resource's timestamp exactly once per write map, when it is unmapped
+ * (softpipe_transfer_unmap), so `dirty_generation` is the timestamp the
+ * resource has when every write since the upload was one of these.  Any other
+ * history -- two maps open at once, a render into the texture, another level,
+ * a 3D box -- leaves it unequal, and the next bind uploads the whole map.
+ *
+ * Why it matters: an update of a few rows used to re-upload the whole padded
+ * map.  A compositor texture for an 800x600 window is 1024x1024, so a blinking
+ * cursor sent 4 MiB through three copies.
+ */
+static void
+wildcat_vbuf_tex_note_write(struct wildcat_vbuf_render *wvr,
+                            struct pipe_resource *res, unsigned level,
+                            const struct pipe_box *box)
+{
+   const unsigned ts = softpipe_resource(res)->timestamp;
+   const bool trackable = level == 0 && box && box->z == 0 &&
+                          box->depth == 1 && box->height > 0 &&
+                          res->target == PIPE_TEXTURE_2D;
+
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
+      struct wildcat_tex_entry *e = &wvr->tex_cache[i];
+
+      if (e->res != res)
+         continue;
+      if (!trackable) {
+         e->dirty_generation = 0;
+      } else if (e->generation == ts) {
+         e->dirty_y0 = (unsigned)box->y;
+         e->dirty_y1 = (unsigned)(box->y + box->height);
+         e->dirty_generation = ts + 1;
+      } else if (e->dirty_generation == ts) {
+         e->dirty_y0 = MIN2(e->dirty_y0, (unsigned)box->y);
+         e->dirty_y1 = MAX2(e->dirty_y1, (unsigned)(box->y + box->height));
+         e->dirty_generation = ts + 1;
+      } else {
+         e->dirty_generation = 0;
+      }
+   }
+}
+
+/*
+ * Bring a resident entry up to date by loading only the rows noted since its
+ * upload.  Only for the plain case, where a resource row IS a texture row: one
+ * RGBA 2D map with no chain, no mirroring and no power-of-two padding (padding
+ * replicates edge texels, so an edge row would move them too).  false leaves
+ * the caller to upload the whole map as before.
+ */
+static bool
+wildcat_vbuf_tex_update_rows(struct wildcat_vbuf_render *wvr,
+                             struct wildcat_tex_entry *e,
+                             const struct pipe_sampler_view *view,
+                             unsigned generation, enum wildcat_tex_mode mode)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   struct pipe_resource *res = e->res;
+   struct pipe_transfer *xfer = NULL;
+   const unsigned y0 = e->dirty_y0;
+   const unsigned rows = e->dirty_y1 - e->dirty_y0;
+   const uint8_t *src;
+   uint8_t *rgba;
+   bool ok;
+
+   if (!wvr->cs.tex_rows_supported || e->dirty_generation != generation ||
+       e->dirty_y1 <= e->dirty_y0 || e->dirty_y1 > e->height ||
+       e->levels != 1 || e->map_count != 1 ||
+       e->target != WC3C_TEX_TARGET_2D || e->mirror_axes ||
+       mode != WILDCAT_TEX_MODE_RGBA || view->u.tex.first_level != 0 ||
+       res->target != PIPE_TEXTURE_2D ||
+       e->width != res->width0 || e->height != res->height0)
+      return false;
+   rgba = malloc((size_t)e->width * rows * 4u);
+   if (!rgba)
+      return false;
+   src = pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ, 0, y0,
+                          e->width, rows, &xfer);
+   if (!src) {
+      free(rgba);
+      return false;
+   }
+   ok = wildcat_vbuf_unpack_plane(view, src, xfer->stride, e->width, rows,
+                                  e->width, rows, false, false, false, mode,
+                                  rgba);
+   pipe_texture_unmap(&sp->pipe, xfer);
+   ok = ok && !wildcat_cs_tex_upload_rows(&wvr->cs, e->address[0], e->width,
+                                          e->height, y0, rows, rgba);
+   free(rgba);
+   if (!ok)
+      return false;
+   e->generation = generation;
+   e->dirty_generation = 0;
+   wildcat_drops.tex_row_updates++;
+   wildcat_drops.tex_row_bytes += (uint64_t)e->width * rows * 4u;
+   return true;
+}
+
 static bool
 wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                                unsigned hw_unit, unsigned logical_unit,
@@ -6615,6 +6729,7 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                                uint32_t env_color, bool allow_mipmap)
 {
    struct softpipe_context *sp = wvr->softpipe;
+   bool rows_updated;
    struct pipe_sampler_view *view = NULL;
    const struct pipe_sampler_state *samp = NULL;
    struct pipe_resource *res;
@@ -6893,6 +7008,11 @@ unsupported:
    if (engine_src && !wildcat_vbuf_tex_shared_current(wvr, entry, view,
                                                       generation))
       entry = wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, 0u);
+   /* Only some rows changed since the upload: load just those, and the entry
+    * is then as current as a hit. */
+   rows_updated = entry && !engine_src && entry->generation != generation &&
+                  wildcat_vbuf_tex_update_rows(wvr, entry, view, generation,
+                                               mode);
    if (entry && (engine_src ?
                  wildcat_vbuf_tex_shared_current(wvr, entry, view,
                                                  generation) :
@@ -6926,7 +7046,7 @@ unsupported:
          wvr->bitmap_mask = mode == WILDCAT_TEX_MODE_BITMAP_MASK;
       if (engine_src)
          wildcat_drops.tex_shared_reuses++;
-      else
+      else if (!rows_updated)
          wildcat_drops.tex_hits++;
       return true;
    }
@@ -14846,6 +14966,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * filled leaves every other transfer exactly as softpipe had it.
     */
    requested_write = usage & PIPE_MAP_WRITE;
+   if (requested_write)
+      wildcat_vbuf_tex_note_write(wvr, resource, level, box);
    /* A caller that can write a packed ZS mapping may preserve either plane and
     * alter the other.  Before that untyped write transfers authority to
     * software, refresh the WHOLE supported surface so pixels outside a partial
