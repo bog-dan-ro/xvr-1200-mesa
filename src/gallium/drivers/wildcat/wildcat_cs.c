@@ -348,6 +348,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
+   cs->texenv_add_supported = features & DRM_WILDCAT_FEATURE_TEXENV_ADD;
    /*
     * The stencil readback is the same ioctl as the depth one with one flag, so
     * it needs the READBACK feature too -- and it needs the display target,
