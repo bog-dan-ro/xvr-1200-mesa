@@ -52,6 +52,7 @@
  */
 
 #include <limits.h>
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -837,6 +838,13 @@ struct wildcat_vbuf_render {
     * render into software resources.  Those draws must stay on softpipe: the
     * native backend only has the live scanout as a physical destination. */
    bool software_render;
+   /*
+    * The divert's bounds pre-pass (wildcat_vbuf_draw_bounds): while set, the
+    * vbuf render only accumulates window-space positions and emits nothing.
+    */
+   bool bounds_only;
+   bool bounds_hit;
+   float bounds_min[2], bounds_max[2];
 
    /*
     * True while softpipe is installing its tile caches from inside
@@ -1077,6 +1085,7 @@ static struct {
    unsigned push_color, push_color_failed;
    unsigned push_depth, push_depth_failed;
    int64_t push_ns;
+   uint64_t push_pixels;
    unsigned untextured_draws;
    /* No COLOR varying and the constant colour could not be identified. */
    unsigned flat_color_unknown;
@@ -1368,9 +1377,10 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.push_color || wildcat_drops.push_color_failed ||
        wildcat_drops.push_depth || wildcat_drops.push_depth_failed)
       mesa_logw("wildcat: pushed back after a divert: colour %u (%u failed), "
-                "depth %u (%u failed), %.1f ms in all\n",
+                "depth %u (%u failed), %.1f Mpixel, %.1f ms in all\n",
                 wildcat_drops.push_color, wildcat_drops.push_color_failed,
                 wildcat_drops.push_depth, wildcat_drops.push_depth_failed,
+                wildcat_drops.push_pixels / 1e6,
                 wildcat_drops.push_ns / 1e6);
 }
 
@@ -1802,6 +1812,16 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
    struct draw_context *draw = wvr->softpipe->draw;
    struct vertex_info *vinfo = &wvr->vinfo;
    int slot;
+
+   /* The bounds pre-pass reads positions only, and must not sync (upload)
+    * the textures of a draw that is about to be diverted anyway. */
+   if (wvr->bounds_only) {
+      vinfo->num_attribs = 0;
+      slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
+      draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+      draw_compute_vertex_size(vinfo);
+      return vinfo;
+   }
 
    /*
     * Decide texturing BEFORE fixing the layout.  The draw module calls this
@@ -8065,6 +8085,24 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    unsigned quantum, max_chunk;
    unsigned emitted = 0;
 
+   if (wvr->bounds_only) {
+      for (unsigned i = 0; i < nr_indices; i++) {
+         const float *v = (const float *)(
+            (const uint8_t *)wvr->vertex_buffer +
+            (size_t)indices[i] * wvr->vertex_size);
+
+         /* A NaN compares false both ways and is simply not counted. */
+         for (unsigned c = 0; c < 2; c++) {
+            if (v[c] < wvr->bounds_min[c])
+               wvr->bounds_min[c] = v[c];
+            if (v[c] > wvr->bounds_max[c])
+               wvr->bounds_max[c] = v[c];
+         }
+      }
+      wvr->bounds_hit |= nr_indices != 0;
+      return;
+   }
+
    if (wildcat_trace_enabled()) {
       const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
 
@@ -14087,10 +14125,20 @@ wildcat_vbuf_sync_native_zs(struct pipe_context *pipe,
  *     wildcat_depth_readback_fill: the same row mapping, the same raw word;
  *   - colour through the texture path -- the vendor's colour DrawPixels wedges
  *     this board (docs/10-fragment-pipeline.md section 10.5.4) -- as one
- *     native GL_REPLACE quad over the framebuffer, sampling an upload of it.
- * Either half can fail on its own and then simply stays software-owned, which
- * is exactly the old behaviour.  WILDCAT_PUSHBACK=0 is the old behaviour
- * outright, for A/B.
+ *     native GL_REPLACE quad sampling an upload of it.
+ *
+ * Only the draw's own screen rectangle moves, both ways.  A pre-pass runs the
+ * draw through this backend's vertex path with emission off and keeps the
+ * window-space bounds (wildcat_vbuf_draw_bounds); the divert reads back only
+ * that rectangle and pushes back only that rectangle.  That is sound for a
+ * plane the hardware owned before the divert -- outside the rectangle the
+ * hardware already holds the right pixels -- and ONLY for such a plane: one
+ * softpipe already owned goes back whole.  A push that fails leaves the
+ * plane with softpipe, which then has to be completed from the hardware
+ * outside the rectangle before it can be trusted (wildcat_vbuf_fill_outside).
+ *
+ * WILDCAT_PUSHBACK=0 is the old latch outright, WILDCAT_PUSHBACK_BOUNDS=0
+ * keeps the push but moves the whole framebuffer, both for A/B.
  */
 static bool
 wildcat_pushback_enabled(void)
@@ -14102,43 +14150,172 @@ wildcat_pushback_enabled(void)
    return cached != 0;
 }
 
-/* Depth half: softpipe's depth words into the hardware plane. */
+static bool
+wildcat_pushback_bounds_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_PUSHBACK_BOUNDS", true);
+   return cached != 0;
+}
+
+/*
+ * WILDCAT_PUSHBACK_FAIL=1 (colour), 2 (depth) or 3 (both) makes that push
+ * report failure without trying: the test hook for the completion path
+ * (wildcat_vbuf_fill_outside), which no working system otherwise reaches.
+ */
+static unsigned
+wildcat_pushback_fail_mask(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = (int)debug_get_num_option("WILDCAT_PUSHBACK_FAIL", 0) & 3;
+   return (unsigned)cached;
+}
+
+/* Can this framebuffer's planes be handed back at all? */
+static bool
+wildcat_vbuf_pushback_eligible(struct wildcat_vbuf_render *wvr)
+{
+   struct wildcat_vbuf_map map;
+
+   /* Only a framebuffer the hardware target represents 1:1; an unbound FBO
+    * simply stays in softpipe, as it always has, and is not a failure. */
+   return wildcat_pushback_enabled() &&
+          wildcat_vbuf_map_compute(wvr, &map) == WC_MAP_OK && map.sub_rect &&
+          !wvr->cs.msaa_active &&
+          !wildcat_vbuf_framebuffer_multisampled(wvr);
+}
+
+static void
+wildcat_vbuf_full_box(const struct pipe_framebuffer_state *fb,
+                      struct pipe_box *box)
+{
+   box->x = 0;
+   box->y = 0;
+   box->z = 0;
+   box->width = fb->width;
+   box->height = fb->height;
+   box->depth = 1;
+}
+
+/*
+ * The draw's window-space bounding rectangle, in resource coordinates (the
+ * draw module's window y IS the resource row, whichever way the viewport
+ * faces).  Runs the ordinary draw-module path into this backend with
+ * `bounds_only` set, so clipping, culling and wide primitives are all as the
+ * real draw will have them; softpipe_draw_vbo flushes the draw module before
+ * it returns, so every primitive has been counted by then.  Returns false when
+ * the pre-pass cannot run; an empty rectangle means the draw touches nothing.
+ */
+static bool
+wildcat_vbuf_draw_bounds(struct pipe_context *pipe,
+                         struct wildcat_vbuf_render *wvr,
+                         const struct pipe_draw_info *info,
+                         unsigned drawid_offset,
+                         const struct pipe_draw_indirect_info *indirect,
+                         const struct pipe_draw_start_count_bias *draws,
+                         unsigned num_draws, struct pipe_box *box)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   const struct pipe_framebuffer_state *fb = &sp->framebuffer;
+   const struct pipe_rasterizer_state *rast = sp->rasterizer;
+   float margin;
+   int x0, y0, x1, y1;
+
+   if (indirect || !wildcat_pushback_bounds_enabled())
+      return false;
+   /* Anything a previous native draw left in the draw module goes out now,
+    * not into the bounds. */
+   draw_flush(sp->draw);
+   wvr->bounds_only = true;
+   wvr->bounds_hit = false;
+   wvr->bounds_min[0] = wvr->bounds_min[1] = FLT_MAX;
+   wvr->bounds_max[0] = wvr->bounds_max[1] = -FLT_MAX;
+   wildcat_sp_restore_deferred(wvr);
+   wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
+                          num_draws);
+   draw_flush(sp->draw);
+   wvr->bounds_only = false;
+
+   if (!wvr->bounds_hit || !(wvr->bounds_min[0] <= wvr->bounds_max[0]) ||
+       !(wvr->bounds_min[1] <= wvr->bounds_max[1])) {
+      box->x = box->y = box->z = 0;
+      box->width = box->height = 0;
+      box->depth = 1;
+      return true;
+   }
+   /* Rasterisation rules and point/line extents, conservatively. */
+   margin = 1.0f;
+   if (rast)
+      margin += MAX2(rast->point_size, rast->line_width) * 0.5f + 1.0f;
+   x0 = (int)floorf(MAX2(wvr->bounds_min[0] - margin, 0.0f));
+   y0 = (int)floorf(MAX2(wvr->bounds_min[1] - margin, 0.0f));
+   x1 = (int)ceilf(MIN2(wvr->bounds_max[0] + margin, (float)fb->width));
+   y1 = (int)ceilf(MIN2(wvr->bounds_max[1] + margin, (float)fb->height));
+   box->x = x0;
+   box->y = y0;
+   box->z = 0;
+   box->width = MAX2(x1 - x0, 0);
+   box->height = MAX2(y1 - y0, 0);
+   box->depth = 1;
+   return true;
+}
+
+/*
+ * Top-origin target row of the first row of a resource-coordinate rectangle,
+ * and the resource row that target row k of it comes from: the readback's own
+ * mapping (wildcat_depth_readback_fill, wildcat_readback_fill).
+ */
+static unsigned
+wildcat_vbuf_box_target_top(const struct wildcat_vbuf_render *wvr,
+                            const struct pipe_box *box)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   return wvr->last_flip_y ? (unsigned)box->y :
+      fb->height - (unsigned)box->y - (unsigned)box->height;
+}
+
+static unsigned
+wildcat_vbuf_box_row(const struct wildcat_vbuf_render *wvr,
+                     const struct pipe_box *box, unsigned k)
+{
+   return wvr->last_flip_y ? k : (unsigned)box->height - 1u - k;
+}
+
+/* Depth half: softpipe's depth words for `box` into the hardware plane. */
 static bool
 wildcat_vbuf_push_depth(struct pipe_context *pipe,
-                        struct wildcat_vbuf_render *wvr)
+                        struct wildcat_vbuf_render *wvr,
+                        const struct pipe_box *region)
 {
    struct softpipe_context *sp = wvr->softpipe;
    const struct pipe_framebuffer_state *fb = &sp->framebuffer;
    struct pipe_resource *resource = fb->zsbuf.texture;
    const struct util_format_description *desc;
    struct pipe_transfer *transfer = NULL;
-   struct wildcat_vbuf_map map;
-   struct pipe_box box;
+   struct pipe_box box = *region;
    const uint8_t *ptr;
    uint32_t *words;
-   unsigned w = fb->width, h = fb->height;
+   unsigned w = box.width, h = box.height;
    int ret;
 
    desc = resource ? util_format_description(resource->format) : NULL;
    if (!desc || !util_format_has_depth(desc) || !wvr->cs.zs_write_supported ||
        fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
-       fb->zsbuf.format != resource->format || wvr->cs.msaa_active ||
-       wildcat_vbuf_framebuffer_multisampled(wvr))
+       fb->zsbuf.format != resource->format)
       return false;
-   if (wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
-       w > map.fb_width || h > map.fb_height)
-      return false;
+   if (!w || !h)
+      return true;
    words = malloc((size_t)w * h * sizeof(*words));
    if (!words)
       return false;
    if (sp->zsbuf_cache)
       sp_flush_tile_cache(sp->zsbuf_cache);
-   box.x = 0;
-   box.y = 0;
    box.z = fb->zsbuf.first_layer;
-   box.width = w;
-   box.height = h;
-   box.depth = 1;
    /* softpipe's own map: wildcat_texture_map would fill it from the
     * hardware, which is the very copy this replaces. */
    ptr = wvr->fallback_texture_map(pipe, resource, 0, PIPE_MAP_READ, &box,
@@ -14147,30 +14324,54 @@ wildcat_vbuf_push_depth(struct pipe_context *pipe,
       free(words);
       return false;
    }
-   /* Target row k is resource row (last_flip_y ? k : h - 1 - k), the
-    * readback's own mapping; the plane keeps the top 24 bits. */
+   /* The plane keeps the top 24 bits. */
    for (unsigned k = 0; k < h; k++) {
-      unsigned row = wvr->last_flip_y ? k : h - 1u - k;
       uint32_t *dst = words + (size_t)k * w;
 
-      util_format_unpack_z_32unorm(resource->format, dst,
-                                   ptr + (size_t)row * transfer->stride, w);
+      util_format_unpack_z_32unorm(
+         resource->format, dst,
+         ptr + (size_t)wildcat_vbuf_box_row(wvr, &box, k) * transfer->stride,
+         w);
       for (unsigned x = 0; x < w; x++)
          dst[x] &= 0xffffff00u;
    }
    pipe->texture_unmap(pipe, transfer);
-   ret = wildcat_cs_zs_write(&wvr->cs, 0, 0, w, h, words, w * 4u);
+   ret = wildcat_cs_zs_write(&wvr->cs, (uint32_t)box.x,
+                             wildcat_vbuf_box_target_top(wvr, &box), w, h,
+                             words, w * 4u);
    free(words);
    return !ret;
 }
 
-/* Colour half: one native GL_REPLACE quad sampling an upload of softpipe's
- * colour, drawn straight through the command stream with every fragment
- * operation off. */
+/* One row of `format` into RGBA8 bytes; the window-buffer layouts inline. */
+static void
+wildcat_vbuf_row_to_rgba8(enum pipe_format format, uint8_t *dst,
+                          const uint8_t *src, unsigned w)
+{
+   if (format == PIPE_FORMAT_B8G8R8X8_UNORM ||
+       format == PIPE_FORMAT_B8G8R8A8_UNORM) {
+      const bool opaque = format == PIPE_FORMAT_B8G8R8X8_UNORM;
+
+      for (unsigned x = 0; x < w; x++) {
+         dst[x * 4u + 0] = src[x * 4u + 2];
+         dst[x * 4u + 1] = src[x * 4u + 1];
+         dst[x * 4u + 2] = src[x * 4u + 0];
+         dst[x * 4u + 3] = opaque ? 255u : src[x * 4u + 3];
+      }
+   } else {
+      util_format_unpack_rgba_8unorm_rect(format, dst, w * 4u, src, 0, w,
+                                          1u);
+   }
+}
+
+/* Colour half: one native GL_REPLACE quad over `box`, sampling an upload of
+ * softpipe's colour there, drawn straight through the command stream with
+ * every fragment operation off. */
 static bool
 wildcat_vbuf_push_color(struct pipe_context *pipe,
                         struct wildcat_vbuf_render *wvr,
-                        struct pipe_resource *color)
+                        struct pipe_resource *color,
+                        const struct pipe_box *region)
 {
    struct softpipe_context *sp = wvr->softpipe;
    const struct pipe_framebuffer_state *fb = &sp->framebuffer;
@@ -14179,25 +14380,26 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
    struct wc3c_fragment_state fragment;
    struct pipe_transfer *transfer = NULL;
    struct wildcat_vbuf_map map;
-   struct pipe_box box;
+   struct pipe_box box = *region;
    const uint8_t *src;
    uint8_t *texels = NULL;
    uint32_t addresses[6] = {0}, address = 0;
-   unsigned w = fb->width, h = fb->height, pot_w, pot_h, rows;
+   unsigned w = box.width, h = box.height, pot_w, pot_h, rows, top;
    bool have_alpha, allocated = false, ok = false;
 
    if (!fb->nr_cbufs || cbuf->texture != color || cbuf->level ||
        cbuf->first_layer || cbuf->last_layer ||
-       cbuf->format != color->format || !wvr->cs.texture_supported ||
-       wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr))
+       cbuf->format != color->format || !wvr->cs.texture_supported)
       return false;
    unpack = util_format_unpack_description(color->format);
    if (!unpack || (!unpack->unpack_rgba_8unorm &&
                    !unpack->unpack_rgba_8unorm_rect))
       return false;
    if (wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
-       w > map.fb_width || h > map.fb_height)
+       fb->width > map.fb_width || fb->height > map.fb_height)
       return false;
+   if (!w || !h)
+      return true;
    pot_w = util_next_power_of_two(w);
    pot_h = util_next_power_of_two(h);
    if (pot_w > 2048u || pot_h > 2048u)
@@ -14210,27 +14412,17 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
 
    if (sp->cbuf_cache[0])
       sp_flush_tile_cache(sp->cbuf_cache[0]);
-   box.x = 0;
-   box.y = 0;
    box.z = cbuf->first_layer;
-   box.width = w;
-   box.height = h;
-   box.depth = 1;
    src = wvr->fallback_texture_map(pipe, color, 0, PIPE_MAP_READ, &box,
                                    &transfer);
    if (!src)
       goto out;
-   /* Texture row k is target row k from the top, so t = 0 is the quad's
-    * top edge; same row mapping as the readback. */
-   for (unsigned k = 0; k < h; k++) {
-      unsigned row = wvr->last_flip_y ? k : h - 1u - k;
-
-      util_format_unpack_rgba_8unorm_rect(color->format,
-                                          texels + (size_t)k * pot_w * 4u,
-                                          pot_w * 4u,
-                                          src + (size_t)row * transfer->stride,
-                                          transfer->stride, w, 1u);
-   }
+   /* Texture row k is target row top + k, so t = 0 is the quad's top edge. */
+   for (unsigned k = 0; k < h; k++)
+      wildcat_vbuf_row_to_rgba8(
+         color->format, texels + (size_t)k * pot_w * 4u,
+         src + (size_t)wildcat_vbuf_box_row(wvr, &box, k) * transfer->stride,
+         w);
    pipe->texture_unmap(pipe, transfer);
    transfer = NULL;
 
@@ -14286,14 +14478,18 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
    if (wildcat_cs_begin(&wvr->cs, map.target_width, map.target_height,
                         &fragment))
       goto out;
+   top = wildcat_vbuf_box_target_top(wvr, &box);
    {
       /* NDC as wildcat_vbuf_pack_vertex computes it with flip_y clear: the
-       * framebuffer spans bottom-origin target rows [y_off, y_off + h). */
-      const float x0 = -1.0f;
-      const float x1 = 2.0f * (float)w / (float)map.map_width - 1.0f;
-      const float y_top = 2.0f * (float)(h + map.y_off) /
-                          (float)map.map_height - 1.0f;
-      const float y_bot = 2.0f * (float)map.y_off /
+       * framebuffer spans bottom-origin target rows [y_off, y_off + fb h),
+       * so target row `top` from the top is bottom-origin row
+       * y_off + fb h - top. */
+      const float edge_top = (float)(map.y_off + fb->height - top);
+      const float x0 = 2.0f * (float)box.x / (float)map.map_width - 1.0f;
+      const float x1 = 2.0f * (float)(box.x + w) / (float)map.map_width -
+                       1.0f;
+      const float y_top = 2.0f * edge_top / (float)map.map_height - 1.0f;
+      const float y_bot = 2.0f * (edge_top - (float)h) /
                           (float)map.map_height - 1.0f;
       const float s1 = (float)w / (float)pot_w;
       const float t1 = (float)h / (float)pot_h;
@@ -14345,10 +14541,70 @@ out:
    return ok;
 }
 
-/* After a divert: push every plane softpipe now owns back to the hardware. */
+/*
+ * A partial readback made softpipe's copy current inside `region` only.  When
+ * the push of that plane then fails, softpipe keeps it, so the rest must come
+ * from the hardware -- which still holds it, the draw having touched nothing
+ * outside -- before anything trusts the copy.  The fill runs while the plane
+ * is marked native, which is what makes wildcat_texture_map fill from the
+ * hardware at all.
+ */
+static void
+wildcat_vbuf_fill_outside(struct pipe_context *pipe,
+                          struct wildcat_vbuf_render *wvr, bool depth,
+                          const struct pipe_box *region)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   struct pipe_resource *resource =
+      depth ? fb->zsbuf.texture : fb->cbufs[0].texture;
+   const int fw = fb->width, fh = fb->height;
+   const int x0 = region->x, y0 = region->y;
+   const int x1 = region->x + region->width, y1 = region->y + region->height;
+   const int rect[4][4] = {
+      { 0, 0, fw, y0 }, { 0, y1, fw, fh - y1 },
+      { 0, y0, x0, y1 - y0 }, { x1, y0, fw - x1, y1 - y0 },
+   };
+
+   if (depth)
+      wildcat_vbuf_mark_native_depth(wvr);
+   else
+      wildcat_vbuf_mark_native_color(wvr);
+   for (unsigned i = 0; i < 4; i++) {
+      struct pipe_transfer *transfer = NULL;
+      struct pipe_box box;
+
+      if (rect[i][2] <= 0 || rect[i][3] <= 0)
+         continue;
+      box.x = rect[i][0];
+      box.y = rect[i][1];
+      box.z = depth ? fb->zsbuf.first_layer : fb->cbufs[0].first_layer;
+      box.width = rect[i][2];
+      box.height = rect[i][3];
+      box.depth = 1;
+      if (pipe->texture_map(pipe, resource, 0, PIPE_MAP_READ, &box,
+                            &transfer))
+         pipe->texture_unmap(pipe, transfer);
+   }
+   if (depth) {
+      /* Region plus the four bands is the whole plane. */
+      wvr->shadow_depth_clear_pending = false;
+      wildcat_vbuf_mark_software_depth(wvr, resource);
+   } else {
+      wildcat_vbuf_mark_software_color(wvr, resource);
+   }
+}
+
+/*
+ * After a divert: push every plane softpipe now owns back to the hardware.
+ * `region` is the draw's rectangle, or the whole framebuffer; `*_partial`
+ * says a plane was read back for `region` only, so it may go back as that
+ * rectangle and must be completed if it cannot.
+ */
 static void
 wildcat_vbuf_push_back(struct pipe_context *pipe,
-                       struct wildcat_vbuf_render *wvr)
+                       struct wildcat_vbuf_render *wvr,
+                       const struct pipe_box *region,
+                       bool color_partial, bool depth_partial)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    struct pipe_resource *color = fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
@@ -14356,43 +14612,54 @@ wildcat_vbuf_push_back(struct pipe_context *pipe,
    bool push_color = color && wvr->software_color == color;
    bool push_depth = zs && wvr->software_depth == zs &&
                      wvr->cs.zs_write_supported;
-   struct wildcat_vbuf_map map;
+   struct pipe_box full;
    int64_t t0;
 
-   if (!wildcat_pushback_enabled() || (!push_color && !push_depth))
+   if ((!push_color && !push_depth) || !wildcat_vbuf_pushback_eligible(wvr))
       return;
-   /* Only a framebuffer the hardware target represents 1:1 can be handed
-    * back; an unbound FBO simply stays in softpipe, as it always has, and is
-    * not a failure. */
-   if (wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
-       wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr))
-      return;
+   wildcat_vbuf_full_box(fb, &full);
    t0 = os_time_get_nano();
+   /* A deferred depth clear the shadow never received cannot go back
+    * whole; a partial plane is current inside its rectangle by
+    * construction. */
+   if (push_depth && !depth_partial && wvr->shadow_depth_clear_pending)
+      push_depth = false;
    if (push_depth) {
-      /* A deferred clear the shadow never received would go back stale. */
-      if (wvr->shadow_depth_clear_pending)
-         wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
-      if (wildcat_vbuf_push_depth(pipe, wvr)) {
+      if (!(wildcat_pushback_fail_mask() & 2u) &&
+          wildcat_vbuf_push_depth(pipe, wvr,
+                                  depth_partial ? region : &full)) {
          wildcat_vbuf_mark_native_depth(wvr);
          wildcat_drops.push_depth++;
       } else {
          wildcat_drops.push_depth_failed++;
+         if (depth_partial)
+            wildcat_vbuf_fill_outside(pipe, wvr, true, region);
       }
    }
    if (push_color) {
-      if (wildcat_shadow_clear_find(wvr, color))
+      if (!color_partial && wildcat_shadow_clear_find(wvr, color))
          wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, color);
-      if (wildcat_vbuf_push_color(pipe, wvr, color)) {
+      if (!(wildcat_pushback_fail_mask() & 1u) &&
+          wildcat_vbuf_push_color(pipe, wvr, color,
+                                  color_partial ? region : &full)) {
          wildcat_vbuf_mark_native_color(wvr);
          wildcat_drops.push_color++;
       } else {
          wildcat_drops.push_color_failed++;
+         if (color_partial)
+            wildcat_vbuf_fill_outside(pipe, wvr, false, region);
       }
    }
    wildcat_drops.push_ns += os_time_get_nano() - t0;
+   if (color_partial || depth_partial)
+      wildcat_drops.push_pixels += (uint64_t)region->width * region->height;
+   else
+      wildcat_drops.push_pixels += (uint64_t)fb->width * fb->height;
    if (wildcat_trace_enabled())
-      mesa_logw("wildcat: push-back after a divert: colour %s, depth %s "
-                "(%.1f ms)\n",
+      mesa_logw("wildcat: push-back after a divert: %dx%d at %d,%d%s: "
+                "colour %s, depth %s (%.1f ms)\n",
+                region->width, region->height, region->x, region->y,
+                color_partial || depth_partial ? "" : " (whole)",
                 !push_color ? "-" :
                    wvr->software_color == color ? "FAILED" : "native",
                 !push_depth ? "-" :
@@ -14725,6 +14992,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
+         bool color_was_native, depth_was_native, have_region = false;
+         struct pipe_box region;
 
          /* Attribute the divert.  The first one matters most: the two
           * ownership reasons are consequences, so the reason that appears
@@ -14786,12 +15055,48 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           */
          (void)wildcat_cs_flush(&wvr->cs);
 
+         /*
+          * The draw's rectangle, when its planes will be handed back
+          * (wildcat_vbuf_push_back).  A plane the hardware owns is then read
+          * back and pushed back as that rectangle only.  Stencil has no push,
+          * so a draw that writes it keeps the whole-plane readback.
+          */
+         wildcat_vbuf_full_box(fb, &region);
+         color_was_native = writes_color && color &&
+                            wvr->native_color == color;
+         depth_was_native = (writes_depth || shader_writes_depth) &&
+                            fb->zsbuf.texture &&
+                            wvr->native_depth == fb->zsbuf.texture &&
+                            wvr->cs.zs_write_supported;
+         if (!writes_stencil && (color_was_native || depth_was_native) &&
+             wildcat_vbuf_pushback_eligible(wvr))
+            have_region = wildcat_vbuf_draw_bounds(pipe, wvr, info,
+                                                   drawid_offset, indirect,
+                                                   draws, num_draws,
+                                                   &region);
+
          if ((uses_depth || uses_stencil || shader_writes_depth) &&
              (wvr->native_depth == fb->zsbuf.texture ||
-              wvr->native_stencil == fb->zsbuf.texture))
-            wildcat_vbuf_sync_native_zs(pipe, wvr);
-         else if (uses_depth || shader_writes_depth)
+              wvr->native_stencil == fb->zsbuf.texture)) {
+            if (have_region) {
+               struct pipe_transfer *transfer = NULL;
+               struct pipe_box box = region;
+
+               /* The ZS sync, for the rectangle the draw reads and writes. */
+               if (wvr->softpipe->zsbuf_cache)
+                  sp_flush_tile_cache(wvr->softpipe->zsbuf_cache);
+               box.z = fb->zsbuf.first_layer;
+               if (box.width && box.height &&
+                   pipe->texture_map(pipe, fb->zsbuf.texture,
+                                     fb->zsbuf.level, PIPE_MAP_READ, &box,
+                                     &transfer))
+                  pipe->texture_unmap(pipe, transfer);
+            } else {
+               wildcat_vbuf_sync_native_zs(pipe, wvr);
+            }
+         } else if (uses_depth || shader_writes_depth) {
             wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+         }
 
          /* A logic operation reads and modifies destination color, so it must
           * share one coherent color resource with the draw.  A mapped
@@ -14814,22 +15119,21 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          if (writes_color && color && wvr->native_color == color) {
             const struct pipe_surface *cbuf = &fb->cbufs[0];
             struct pipe_transfer *transfer = NULL;
-            struct pipe_box box = {
-               .x = 0,
-               .y = 0,
-               .z = cbuf->first_layer,
-               .width = fb->width,
-               .height = fb->height,
-               .depth = 1,
-            };
-            void *ptr = pipe->texture_map(pipe, color, cbuf->level,
-                                          PIPE_MAP_READ, &box, &transfer);
+            struct pipe_box box = region;
+            void *ptr = NULL;
 
+            box.z = cbuf->first_layer;
+            if (box.width && box.height)
+               ptr = pipe->texture_map(pipe, color, cbuf->level,
+                                       PIPE_MAP_READ, &box, &transfer);
             if (ptr) {
                pipe->texture_unmap(pipe, transfer);
                /* The shadow now holds the hardware's pixels, which is
-                * strictly better than the clear colour it was owed. */
-               wildcat_shadow_clear_forget(wvr, color);
+                * strictly better than the clear colour it was owed.  A
+                * partial fill has already materialised that clear itself
+                * (wildcat_texture_map). */
+               if (!have_region)
+                  wildcat_shadow_clear_forget(wvr, color);
             }
          }
 
@@ -14862,7 +15166,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_vbuf_mark_software_depth(wvr, fb->zsbuf.texture);
          if (writes_stencil)
             wildcat_vbuf_mark_software_stencil(wvr, fb->zsbuf.texture);
-         wildcat_vbuf_push_back(pipe, wvr);
+         wildcat_vbuf_push_back(pipe, wvr, &region,
+                                have_region && color_was_native,
+                                have_region && depth_was_native);
          return;
       }
    }
