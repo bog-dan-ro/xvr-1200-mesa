@@ -384,6 +384,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->stable_texcopy_supported = cs->texcopy_supported &&
       info->abi_major == 1 && info->abi_minor >= 64;
    /* WILDCAT_SNAPSHOT=0 is the A/B switch back to TEXCOPY and staging. */
+   cs->tex_rows_supported =
+      !!(features & DRM_WILDCAT_FEATURE_TEX_ROWS) &&
+      info->abi_major == 1 && info->abi_minor >= 67 &&
+      debug_get_bool_option("WILDCAT_TEX_ROWS", true);
    cs->snapshot_supported =
       !!(features & DRM_WILDCAT_FEATURE_SNAPSHOT) &&
       info->abi_major == 1 && info->abi_minor >= 66 &&
@@ -496,8 +500,7 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
    }
 
    memset(&req, 0, sizeof(req));
-   req.size = cs->texture_targets_supported ? sizeof(req) :
-      offsetof(struct drm_wildcat_texture, target);
+   req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_ALLOC;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
@@ -590,7 +593,7 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
                 slot->height < height)) {
       struct drm_wildcat_texture req = {0};
 
-      req.size = sizeof(req);
+      req.size = wildcat_cs_tex_req_size(cs);
       req.op = DRM_WILDCAT_TEX_FREE;
       req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
       req.target = DRM_WILDCAT_TEX_TARGET_2D;
@@ -610,6 +613,7 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
    } else if (create && free_slot &&
               !wildcat_cs_tex_alloc(cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1,
                                     0, &address)) {
+      s->tex_req_size = wildcat_cs_tex_req_size(cs);
       if (!wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_ATTACH,
                                   gem_handle, address, NULL)) {
          free_slot->res = res;
@@ -707,7 +711,7 @@ wildcat_snapshots_release(struct wildcat_snapshots *s, int drm_fd,
          continue;
       /* No cs flush is owed: this file never samples its own snapshot, and a
        * compositor still holding the buffer keeps the texture alive. */
-      req.size = sizeof(req);
+      req.size = s->tex_req_size;
       req.op = DRM_WILDCAT_TEX_FREE;
       req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
       req.target = DRM_WILDCAT_TEX_TARGET_2D;
@@ -722,6 +726,49 @@ wildcat_snapshots_release(struct wildcat_snapshots *s, int drm_fd,
       p_atomic_dec(&s->used);
    }
    simple_mtx_unlock(&s->mutex);
+}
+
+uint32_t
+wildcat_cs_tex_req_size(const struct wildcat_cs *cs)
+{
+   if (cs->tex_rows_supported)
+      return sizeof(struct drm_wildcat_texture);
+   /* ABI 1.21..1.66: everything up to and including `depth`. */
+   if (cs->texture_targets_supported)
+      return offsetof(struct drm_wildcat_texture, depth) +
+             sizeof(((struct drm_wildcat_texture *)0)->depth);
+   return offsetof(struct drm_wildcat_texture, target);
+}
+
+int
+wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
+                           uint32_t width, uint32_t height, uint32_t y,
+                           uint32_t rows, const void *rgba8)
+{
+   struct drm_wildcat_texture req;
+
+   if (!cs->tex_rows_supported || !rgba8 || !rows || y >= height ||
+       rows > height - y) {
+      errno = EINVAL;
+      return -1;
+   }
+   /* The same ordering obligation as a whole upload. */
+   if (wildcat_cs_flush(cs))
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.op = DRM_WILDCAT_TEX_UPLOAD;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = width;
+   req.height = height;
+   req.address = address;
+   req.data = (uintptr_t)rgba8;
+   req.data_size = (uint64_t)width * rows * 4u;
+   req.target = DRM_WILDCAT_TEX_TARGET_2D;
+   req.depth = 1;
+   req.y = y;
+   req.rows = rows;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
 }
 
 int
@@ -740,8 +787,7 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
    if (wildcat_cs_flush(cs))
       return -1;
    memset(&req, 0, sizeof(req));
-   req.size = cs->texture_targets_supported ? sizeof(req) :
-      offsetof(struct drm_wildcat_texture, target);
+   req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
@@ -771,8 +817,7 @@ wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
     * sampling the allocation this releases. */
    (void)wildcat_cs_flush(cs);
    memset(&req, 0, sizeof(req));
-   req.size = cs->texture_targets_supported ? sizeof(req) :
-      offsetof(struct drm_wildcat_texture, target);
+   req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_FREE;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
