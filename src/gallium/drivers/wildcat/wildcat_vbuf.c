@@ -5621,7 +5621,7 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
 {
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
-   struct tgsi_full_instruction tail[2];
+   struct tgsi_full_instruction tail[3];
    unsigned ntail = 0, instruction = 0;
    int temp = -1, primary = -1;
    bool have_tex = false, tex_to_out = false;
@@ -5639,7 +5639,7 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
        info->samplers_declared != (1u << texture_unit) ||
        info->immediate_count != 0 || info->uses_kill || info->writes_z ||
        (info->const_buffers_declared & ~1u) ||
-       info->num_instructions < 2 || info->num_instructions > 5 ||
+       info->num_instructions < 2 || info->num_instructions > 6 ||
        info->opcode_count[TGSI_OPCODE_TEX] +
              info->opcode_count[TGSI_OPCODE_TXP] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
@@ -5744,7 +5744,92 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
          out->primary_color_slot = primary;
          return true;
       }
+      /* ADD_SAT OUT[0], T, P -- ABI 1.68, GL_ADD over INTENSITY, the one base
+       * format whose alpha is added too.  Captured from probe/glwctexenv. */
+      if (i0->Instruction.Opcode == TGSI_OPCODE_ADD &&
+          i0->Instruction.Saturate &&
+          i0->Instruction.NumDstRegs == 1 &&
+          i0->Instruction.NumSrcRegs == 2 &&
+          i0->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
+          i0->Dst[0].Register.Index == 0 &&
+          !i0->Dst[0].Register.Indirect &&
+          i0->Dst[0].Register.WriteMask == TGSI_WRITEMASK_XYZW &&
+          wildcat_tgsi_is_temp(&i0->Src[0], temp) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[0]) &&
+          wildcat_tgsi_src_xyzw(&i0->Src[1]) &&
+          wildcat_tgsi_is_primary(&i0->Src[1], info, &primary)) {
+         out->env_mode = WC3C_TEXENV_ADD;
+         out->base_format = WC3C_TEX_BASE_INTENSITY;
+         out->primary_color_slot = primary;
+         return true;
+      }
       return false;
+   }
+   if (ntail == 3) {
+      /*
+       * ABI 1.68, GL_ADD over RGB / LUMINANCE and over RGBA /
+       * LUMINANCE_ALPHA, captured from probe/glwctexenv in this order:
+       *
+       *   ADD TEMP[s].xyz, T, P
+       *   MOV_SAT OUT[0].xyz, TEMP[s].xyzx       the combiner's clamp
+       *   MOV OUT[0].w, P.w                      RGB: Av = Af
+       *   MUL OUT[0].w, T.wwww, P.wwww           RGBA: Av = Af * At
+       *
+       * (docs/11-textures.md section 11.10.2).  Over GL_ALPHA, GL_ADD
+       * compiles to the GL_MODULATE ALPHA program and needs no arm.
+       */
+      const struct tgsi_full_instruction *sum = &tail[0], *clamp = &tail[1];
+      const struct tgsi_full_instruction *alpha = &tail[2];
+      int alpha_primary = -1;
+      bool alpha_modulated;
+
+      if (sum->Instruction.Opcode != TGSI_OPCODE_ADD ||
+          sum->Instruction.Saturate ||
+          sum->Instruction.NumDstRegs != 1 ||
+          sum->Instruction.NumSrcRegs != 2 ||
+          sum->Dst[0].Register.File != TGSI_FILE_TEMPORARY ||
+          sum->Dst[0].Register.WriteMask != TGSI_WRITEMASK_XYZ ||
+          !wildcat_tgsi_is_temp(&sum->Src[0], temp) ||
+          !wildcat_tgsi_src_xyz(&sum->Src[0]) ||
+          !wildcat_tgsi_src_xyz(&sum->Src[1]) ||
+          !wildcat_tgsi_is_primary(&sum->Src[1], info, &primary))
+         return false;
+      if (clamp->Instruction.Opcode != TGSI_OPCODE_MOV ||
+          !clamp->Instruction.Saturate ||
+          clamp->Instruction.NumDstRegs != 1 ||
+          clamp->Instruction.NumSrcRegs != 1 ||
+          clamp->Dst[0].Register.File != TGSI_FILE_OUTPUT ||
+          clamp->Dst[0].Register.Index != 0 ||
+          clamp->Dst[0].Register.Indirect ||
+          clamp->Dst[0].Register.WriteMask != TGSI_WRITEMASK_XYZ ||
+          !wildcat_tgsi_is_temp(&clamp->Src[0], sum->Dst[0].Register.Index) ||
+          !wildcat_tgsi_src_xyz(&clamp->Src[0]))
+         return false;
+      if (!wildcat_tgsi_writes(alpha, TGSI_WRITEMASK_W))
+         return false;
+      if (alpha->Instruction.Opcode == TGSI_OPCODE_MOV &&
+          alpha->Instruction.NumSrcRegs == 1 &&
+          wildcat_tgsi_src_w(&alpha->Src[0]) &&
+          wildcat_tgsi_is_primary(&alpha->Src[0], info, &alpha_primary)) {
+         alpha_modulated = false;
+      } else if (alpha->Instruction.Opcode == TGSI_OPCODE_MUL &&
+                 alpha->Instruction.NumSrcRegs == 2 &&
+                 wildcat_tgsi_src_w(&alpha->Src[0]) &&
+                 wildcat_tgsi_src_w(&alpha->Src[1]) &&
+                 wildcat_tgsi_is_temp(&alpha->Src[0], temp) &&
+                 wildcat_tgsi_is_primary(&alpha->Src[1], info,
+                                         &alpha_primary)) {
+         alpha_modulated = true;
+      } else {
+         return false;
+      }
+      if (primary != alpha_primary)
+         return false;
+      out->env_mode = WC3C_TEXENV_ADD;
+      out->base_format = alpha_modulated ? WC3C_TEX_BASE_RGBA :
+                                           WC3C_TEX_BASE_RGB;
+      out->primary_color_slot = primary;
+      return true;
    }
    if (ntail != 2)
       return false;
@@ -6732,8 +6817,13 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
 
    if (!m)
       return false;
-   if (!hit)
+   if (!hit) {
       m->ok = wildcat_vbuf_texenv_program(fs, texture_unit, &m->u.texenv);
+      /* A kernel before ABI 1.68 refuses the GL_ADD triples outright. */
+      if (m->ok && m->u.texenv.env_mode == WC3C_TEXENV_ADD &&
+          !wvr->cs.texenv_add_supported)
+         m->ok = false;
+   }
    if (m->ok)
       *out = m->u.texenv;
    return m->ok;
@@ -7917,7 +8007,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    if (sp->fs_variant->tokens &&
        debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
       static const char *const modes[] = { "GL_MODULATE", "GL_REPLACE",
-                                           "GL_BLEND" };
+                                           "GL_BLEND", "GL_ADD" };
       static const void *dumped[32];
       static unsigned ndumped;
       unsigned i;
