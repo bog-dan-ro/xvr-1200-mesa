@@ -1,3 +1,13 @@
+mesa (26.2.3+xvr7-1) unstable; urgency=medium
+
+  * wildcat: one-unit GL_ADD on hardware (ABI 1.68).
+  * wildcat: hand a diverted draw's colour and depth back to the hardware
+    (ABI 1.69 ZS_WRITE and a native GL_REPLACE quad), bounded to the draw's
+    rectangle, so one unrecognised program no longer keeps every later draw
+    on the CPU.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 28 Sep 2026 22:00:00 +0300
+
 mesa (26.2.3+xvr6-1) unstable; urgency=medium
 
   * wildcat: two-unit GL_MODULATE x GL_ADD on hardware (ABI 1.68).
