@@ -284,6 +284,8 @@ struct wildcat_cs {
     * Without it both must stay at the pre-1.35 zero or the kernel refuses the
     * whole submission. */
    bool texenv_color_supported;
+   /* ABI 1.68: the kernel accepts the GL_ADD environment triples. */
+   bool texenv_add_supported;
    /*
     * Whether the kernel can read the hardware stencil planes back.  Without it
     * the software shadow can never be refreshed, so a stencil draw could only
