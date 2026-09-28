@@ -1,3 +1,11 @@
+mesa (26.2.3+xvr6-1) unstable; urgency=medium
+
+  * wildcat: two-unit GL_MODULATE x GL_ADD on hardware (ABI 1.68).
+  * wildcat: re-upload only the rows a client wrote (ABI 1.67).
+  * wildcat: refuse snapshots wider than 1024 and orient E2BIG copies as EBUSY.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 28 Sep 2026 16:30:00 +0300
+
 mesa (26.2.3+xvr5-1) unstable; urgency=medium
 
   * wildcat: present windows through ABI 1.66 snapshot textures.
