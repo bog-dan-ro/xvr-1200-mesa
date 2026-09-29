@@ -454,6 +454,7 @@ enum wc_fs_memo_kind {
    WC_FS_MEMO_BITMAP0,		/* bitmap_mask_shader, logical sampler 0 */
    WC_FS_MEMO_BITMAP1,		/* bitmap_mask_shader, logical sampler 1 */
    WC_FS_MEMO_FOG,		/* fog_program */
+   WC_FS_MEMO_UNTEXTURED,	/* untextured_passthrough */
 };
 #define WC_FS_MEMO_MAX 24u
 struct wc_fs_memo {
@@ -6961,6 +6962,73 @@ wildcat_vbuf_bitmap_mask_memo(struct wildcat_vbuf_render *wvr,
    return m->ok;
 }
 
+/*
+ * An UNTEXTURED program is native only as the pass-through the draw path
+ * really performs: the fragment colour IS the vertex COLOR varying, or the one
+ * constant st/mesa folded glColor into (wildcat_vbuf_flat_color).  That is one
+ * MOV of the whole primary colour to the colour output, then END.
+ */
+static bool
+wildcat_vbuf_untextured_passthrough(const struct sp_fragment_shader_variant *fs)
+{
+   const struct tgsi_shader_info *info;
+   struct tgsi_parse_context parse;
+   bool match = false;
+   int slot;
+
+   if (!fs || !fs->tokens)
+      return false;
+   info = &fs->info;
+   if (info->processor != MESA_SHADER_FRAGMENT ||
+       info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared || info->immediate_count ||
+       info->uses_kill || info->writes_z ||
+       info->num_instructions != 2 ||
+       info->opcode_count[TGSI_OPCODE_MOV] != 1 ||
+       info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (!tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      if (inst->Instruction.Opcode != TGSI_OPCODE_MOV)
+         break;
+      match = inst->Instruction.NumSrcRegs == 1 &&
+              wildcat_tgsi_writes(inst, TGSI_WRITEMASK_XYZW) &&
+              wildcat_tgsi_src_xyzw(&inst->Src[0]) &&
+              wildcat_tgsi_is_primary(&inst->Src[0], info, &slot);
+      /* A constant colour must be the lone vec4 the flat-colour rule
+       * recovers; any other slot would come out white. */
+      if (match && slot >= 0)
+         match = slot == 0 && info->const_file_max[0] == 0 &&
+                 !(info->const_buffers_declared & ~1u);
+      break;
+   }
+   tgsi_parse_free(&parse);
+   return match;
+}
+
+static bool
+wildcat_vbuf_untextured_passthrough_memo(struct wildcat_vbuf_render *wvr,
+                                         const struct sp_fragment_shader_variant *fs)
+{
+   bool hit;
+   struct wc_fs_memo *m =
+      wildcat_vbuf_fs_memo(wvr, fs, WC_FS_MEMO_UNTEXTURED, &hit);
+
+   if (!m)
+      return false;
+   if (!hit)
+      m->ok = wildcat_vbuf_untextured_passthrough(fs);
+   return m->ok;
+}
+
 static bool
 wildcat_vbuf_fog_program_memo(struct wildcat_vbuf_render *wvr,
                               const struct sp_fragment_shader_variant *fs,
@@ -7791,8 +7859,25 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    if (!sp->fs_variant)
       return false;
    mask = sp->fs_variant->info.samplers_declared;
-   if (!mask)
-      return false;		/* untextured */
+   if (!mask) {
+      /*
+       * UNTEXTURED, and native only as a pass-through
+       * (wildcat_vbuf_untextured_passthrough).  Anything that computes -- a
+       * GL_COMBINE whose sources are only the primary colour and
+       * GL_CONSTANT, say -- used to be drawn as the pass-through, or white
+       * when no colour could be named: silently wrong, and hidden while the
+       * ownership latch kept every draw after an earlier divert on the CPU
+       * (ext_texture_env_combine-combine).  Fog tails and the
+       * separate-specular sum keep their own gates, and WILDCAT_TEXENV=0
+       * keeps the old fall-through as the reference arm.
+       */
+      if (!wildcat_texenv_enabled() || wildcat_vbuf_fs_uses_fog(sp) ||
+          wildcat_vbuf_fs_uses_second_color(sp) ||
+          wildcat_vbuf_untextured_passthrough_memo(wvr, sp->fs_variant))
+         return false;
+      wildcat_vbuf_dump_rejected_fs(sp->fs_variant, 0);
+      return true;
+   }
    if (mask == 1u || mask == 2u) {
       /*
        * ONE unit used to be unconditionally "expressible", and an
