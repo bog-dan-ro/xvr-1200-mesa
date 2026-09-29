@@ -394,6 +394,11 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       !!(features & DRM_WILDCAT_FEATURE_TEX_ROWS) &&
       info->abi_major == 1 && info->abi_minor >= 67 &&
       debug_get_bool_option("WILDCAT_TEX_ROWS", true);
+   /* WILDCAT_TEX_RECT=0 is the A/B switch back to full-width row bands. */
+   cs->tex_rect_supported = cs->tex_rows_supported &&
+      !!(features & DRM_WILDCAT_FEATURE_TEX_RECT) &&
+      info->abi_major == 1 && info->abi_minor >= 70 &&
+      debug_get_bool_option("WILDCAT_TEX_RECT", true);
    cs->snapshot_supported =
       !!(features & DRM_WILDCAT_FEATURE_SNAPSHOT) &&
       info->abi_major == 1 && info->abi_minor >= 66 &&
@@ -744,8 +749,14 @@ wildcat_snapshots_release(struct wildcat_snapshots *s, int drm_fd,
 uint32_t
 wildcat_cs_tex_req_size(const struct wildcat_cs *cs)
 {
-   if (cs->tex_rows_supported)
+   /* The kernel accepts exactly the sizes it knows, so the size follows its
+    * capability, not this build's header. */
+   if (cs->tex_rect_supported)
       return sizeof(struct drm_wildcat_texture);
+   /* ABI 1.67..1.69: everything up to and including `rows`. */
+   if (cs->tex_rows_supported)
+      return offsetof(struct drm_wildcat_texture, rows) +
+             sizeof(((struct drm_wildcat_texture *)0)->rows);
    /* ABI 1.21..1.66: everything up to and including `depth`. */
    if (cs->texture_targets_supported)
       return offsetof(struct drm_wildcat_texture, depth) +
@@ -769,7 +780,7 @@ wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
    if (wildcat_cs_flush(cs))
       return -1;
    memset(&req, 0, sizeof(req));
-   req.size = sizeof(req);
+   req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
    req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
    req.width = width;
@@ -781,6 +792,42 @@ wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
    req.depth = 1;
    req.y = y;
    req.rows = rows;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
+                           uint32_t width, uint32_t height, uint32_t x,
+                           uint32_t y, uint32_t cols, uint32_t rows,
+                           uint32_t stride, const void *rgba8)
+{
+   struct drm_wildcat_texture req;
+
+   if (!cs->tex_rect_supported || !rgba8 || !rows || !cols ||
+       y >= height || rows > height - y || x >= width || cols > width - x ||
+       (stride && (stride & 3u || stride < cols * 4u))) {
+      errno = EINVAL;
+      return -1;
+   }
+   if (wildcat_cs_flush(cs))
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = wildcat_cs_tex_req_size(cs);
+   req.op = DRM_WILDCAT_TEX_UPLOAD;
+   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.width = width;
+   req.height = height;
+   req.address = address;
+   req.data = (uintptr_t)rgba8;
+   req.data_size = stride ? (uint64_t)stride * (rows - 1u) + cols * 4u :
+                            (uint64_t)cols * rows * 4u;
+   req.target = DRM_WILDCAT_TEX_TARGET_2D;
+   req.depth = 1;
+   req.x = x;
+   req.y = y;
+   req.cols = cols;
+   req.rows = rows;
+   req.stride = stride;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
 }
 
