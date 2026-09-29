@@ -441,6 +441,10 @@ struct wildcat_texenv_program {
    /* ABI 1.52: GL_MODULATE with GL_SEPARATE_SPECULAR_COLOR -- st adds the
     * COLOR[1] varying after the environment (wildcat_vbuf_texenv_sepspec). */
    bool separate_specular;
+   /* ABI 1.71: GL_DECAL's interpolating program does not say which base
+    * format it was compiled for, so the sampler view has to; see
+    * wildcat_vbuf_decal_view_ok. */
+   bool base_format_from_view;
 };
 
 /*
@@ -5408,9 +5412,17 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
  * GL_MODULATE ALPHA triple.  So that case is already correct and needs no new
  * shape.
  *
- * GL_DECAL and GL_ADD are NOT recognized.  Their programs have not been read,
- * and until they are they keep the old behaviour rather than get a shape
- * invented for them.
+ * GL_ADD (ABI 1.68) and GL_DECAL (ABI 1.71) were read later, from
+ * probe/glwctexenv `dump` and WILDCAT_TRACE:
+ *
+ *   DECAL    RGBA       LRP OUT[0].xyz, T.wwww, T.xyz, P.xyz
+ *                                                    ; MOV OUT[0].w, P.w
+ *   DECAL    RGB        the GL_REPLACE RGB/L program (Cv = Ct, Av = Af)
+ *
+ * so over RGB st/mesa's program already is the GL_REPLACE RGB one, which is
+ * also exactly the vendor's GL_DECAL RGB triple.  The interpolating program
+ * names no base format, and GL defines GL_DECAL only over RGB and RGBA, so the
+ * sampler view must say RGBA before it is taken (wildcat_vbuf_decal_view_ok).
  *
  * Anything that is not an exact match returns false, and the caller keeps what
  * it did before -- the same discipline as wildcat_vbuf_two_unit_modulate_shader
@@ -5449,6 +5461,17 @@ wildcat_tgsi_src_w(const struct tgsi_full_src_register *src)
 {
    return wildcat_tgsi_plain_src(src) &&
           src->Register.SwizzleW == TGSI_SWIZZLE_W;
+}
+
+/* x, y and z all read .w: the scalar-broadcast source of an interpolation
+ * weight. */
+static bool
+wildcat_tgsi_src_www(const struct tgsi_full_src_register *src)
+{
+   return wildcat_tgsi_plain_src(src) &&
+          src->Register.SwizzleX == TGSI_SWIZZLE_W &&
+          src->Register.SwizzleY == TGSI_SWIZZLE_W &&
+          src->Register.SwizzleZ == TGSI_SWIZZLE_W;
 }
 
 static bool
@@ -5668,6 +5691,7 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
       return false;
    info = &fs->info;
    out->separate_specular = false;
+   out->base_format_from_view = false;
    if (info->immediate_count == 1)
       return wildcat_vbuf_texenv_sepspec_program(fs, texture_unit, out);
    if (info->processor != MESA_SHADER_FRAGMENT ||
@@ -5974,6 +5998,23 @@ wildcat_vbuf_texenv_program(const struct sp_fragment_shader_variant *fs,
          out->base_format = akind == A_PRIMARY ? WC3C_TEX_BASE_RGB :
                                                  WC3C_TEX_BASE_RGBA;
          out->env_color_slot = rgb->Src[1].Register.Index;
+      } else if (rgb->Instruction.Opcode == TGSI_OPCODE_LRP &&
+                 rgb->Instruction.NumSrcRegs == 3 &&
+                 akind == A_PRIMARY &&
+                 wildcat_tgsi_is_temp(&rgb->Src[0], temp) &&
+                 wildcat_tgsi_src_www(&rgb->Src[0]) &&
+                 wildcat_tgsi_is_temp(&rgb->Src[1], temp) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[1]) &&
+                 wildcat_tgsi_src_xyz(&rgb->Src[2]) &&
+                 wildcat_tgsi_is_primary(&rgb->Src[2], info, &primary)) {
+         /*
+          * ABI 1.71, GL_DECAL over RGBA: Cv = Cf*(1 - At) + Ct*At, Av = Af --
+          * the texel's own alpha weighs the texel against the fragment, and
+          * the alpha is the fragment's.  The view must be RGBA.
+          */
+         out->env_mode = WC3C_TEXENV_DECAL;
+         out->base_format = WC3C_TEX_BASE_RGBA;
+         out->base_format_from_view = true;
       } else {
          return false;
       }
@@ -6856,9 +6897,13 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
       return false;
    if (!hit) {
       m->ok = wildcat_vbuf_texenv_program(fs, texture_unit, &m->u.texenv);
-      /* A kernel before ABI 1.68 refuses the GL_ADD triples outright. */
+      /* A kernel before ABI 1.68 refuses the GL_ADD triples outright, and one
+       * before 1.71 the GL_DECAL RGBA triple. */
       if (m->ok && m->u.texenv.env_mode == WC3C_TEXENV_ADD &&
           !wvr->cs.texenv_add_supported)
+         m->ok = false;
+      if (m->ok && m->u.texenv.env_mode == WC3C_TEXENV_DECAL &&
+          !wvr->cs.texenv_decal_supported)
          m->ok = false;
    }
    if (m->ok)
@@ -7934,6 +7979,26 @@ wildcat_vbuf_dump_rejected_fs(const struct sp_fragment_shader_variant *fs,
    tgsi_dump(fs->tokens, 0);
 }
 
+/*
+ * The interpolating GL_DECAL program is taken only over an RGBA view: GL
+ * defines GL_DECAL over RGB and RGBA alone, the RGB case arrives as the
+ * GL_REPLACE RGB program instead, and the vendor's arm has words for nothing
+ * else.  Over any other base format the program diverts.
+ */
+static bool
+wildcat_vbuf_decal_view_ok(struct softpipe_context *sp, unsigned unit)
+{
+   const struct pipe_sampler_view *view =
+      sp->num_sampler_views[MESA_SHADER_FRAGMENT] > unit ?
+         sp->sampler_views[MESA_SHADER_FRAGMENT][unit] : NULL;
+   uint32_t base;
+
+   if (!view)
+      return false;
+   base = wildcat_vbuf_texture_base_format(view->format, WILDCAT_TEX_MODE_RGBA);
+   return base == WC3C_TEX_BASE_RGBA;
+}
+
 static bool
 wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
                                       struct wildcat_vbuf_render *wvr,
@@ -7998,7 +8063,9 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
          struct wildcat_texenv_program gate_prog;
 
          if (wildcat_vbuf_texenv_program_memo(wvr, sp->fs_variant, mask == 2u,
-                                              &gate_prog))
+                                              &gate_prog) &&
+             (!gate_prog.base_format_from_view ||
+              wildcat_vbuf_decal_view_ok(sp, mask == 2u)))
             return false;
       }
       if (wildcat_vbuf_fs_uses_fog(sp))
@@ -8199,20 +8266,19 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
     * The single-unit dump, and why it is not the same as the UNHANDLED one.
     *
     * A lone sampler is always "expressible", so it never reaches that dump --
-    * and yet the environment still has to be RECOGNIZED, because GL_DECAL and
-    * GL_ADD are not, and an unrecognized program silently becomes
-    * GL_MODULATE.  Reading the tokens is the only way to add a mode (Gallium
-    * has no fixed-function texture environment), so this is how the nine
-    * shapes above were obtained and how the two missing ones would be:
-    * WILDCAT_DUMP_FS=1 with a client that sets the mode -- probe/glwctexenv
-    * `dump` drives them all.  Keyed on the shader VARIANT, not on the
+    * and yet the environment still has to be RECOGNIZED: an unrecognized
+    * program would silently become GL_MODULATE.  Reading the tokens is the
+    * only way to add a mode (Gallium has no fixed-function texture
+    * environment), so this is how the shapes above were obtained, GL_ADD and
+    * GL_DECAL last: WILDCAT_DUMP_FS=1 with a client that sets the mode --
+    * probe/glwctexenv `dump` drives them all.  Keyed on the shader VARIANT, not on the
     * instruction count: several of the shapes are the same length, and a
     * length key hid four of them on the first run.
     */
    if (sp->fs_variant->tokens &&
        debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
       static const char *const modes[] = { "GL_MODULATE", "GL_REPLACE",
-                                           "GL_BLEND", "GL_ADD" };
+                                           "GL_BLEND", "GL_ADD", "GL_DECAL" };
       static const void *dumped[32];
       static unsigned ndumped;
       unsigned i;
@@ -8236,7 +8302,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
       }
    }
    if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0], env_mode,
-                                       texenv_ok ? &base_format : NULL,
+                                       texenv_ok && !texenv.base_format_from_view ?
+                                          &base_format : NULL,
                                        env_color, true)) {
       wildcat_cs_disable_texture(&wvr->cs);
       return;

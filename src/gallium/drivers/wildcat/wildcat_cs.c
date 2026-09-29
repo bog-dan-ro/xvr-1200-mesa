@@ -353,6 +353,11 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * put back into a real game to measure the ownership push-back. */
    cs->texenv_add_supported = (features & DRM_WILDCAT_FEATURE_TEXENV_ADD) &&
       debug_get_bool_option("WILDCAT_TEXENV_ADD", true);
+   /* WILDCAT_TEXENV_DECAL=0 is the pre-ABI-1.71 reference arm: GL_DECAL
+    * diverts again. */
+   cs->texenv_decal_supported =
+      (features & DRM_WILDCAT_FEATURE_TEXENV_DECAL) &&
+      debug_get_bool_option("WILDCAT_TEXENV_DECAL", true);
    cs->zs_write_supported = features & DRM_WILDCAT_FEATURE_ZS_WRITE;
    /*
     * The stencil readback is the same ioctl as the depth one with one flag, so

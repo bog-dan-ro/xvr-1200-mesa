@@ -288,6 +288,7 @@ struct wildcat_cs {
    bool texenv_color_supported;
    /* ABI 1.68: the kernel accepts the GL_ADD environment triples. */
    bool texenv_add_supported;
+   bool texenv_decal_supported;
    /* ABI 1.69: DRM_IOCTL_WILDCAT_ZS_WRITE, host depth into the depth plane. */
    bool zs_write_supported;
    /*
