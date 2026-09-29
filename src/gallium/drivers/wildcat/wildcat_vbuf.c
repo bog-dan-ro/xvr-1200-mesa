@@ -407,6 +407,8 @@ struct wildcat_tex_entry {
     */
    unsigned dirty_generation;
    unsigned dirty_y0, dirty_y1;
+   /* ABI 1.70: and columns [dirty_x0, dirty_x1) of those rows. */
+   unsigned dirty_x0, dirty_x1;
 };
 
 /* ABI 1.31 fog: defined with its recognizer, below. */
@@ -1100,6 +1102,7 @@ static struct {
    /* ABI 1.67: re-uploads of only the rows a client wrote, and their bytes. */
    unsigned tex_row_updates;
    uint64_t tex_row_bytes;
+   unsigned tex_rect_direct;	/* ABI 1.70 updates sent straight from the resource */
    /* ABI 1.66 snapshots.  Producer: engine copies, frames whose readback
     * was skipped because a consumer samples the snapshot, software frames
     * uploaded into it, and ones it had to be invalidated for.  Consumer:
@@ -1248,8 +1251,10 @@ static void wildcat_report_drops(void)
       }
       if (wildcat_drops.tex_row_updates)
          mesa_logw("wildcat: %u texture updates sent only their written rows "
-                   "(%.1f MiB)\n", wildcat_drops.tex_row_updates,
-                   wildcat_drops.tex_row_bytes / 1048576.0);
+                   "(%.1f MiB), %u of them as a rectangle straight from the "
+                   "resource\n", wildcat_drops.tex_row_updates,
+                   wildcat_drops.tex_row_bytes / 1048576.0,
+                   wildcat_drops.tex_rect_direct);
       if (wildcat_drops.snapshot_copies || wildcat_drops.snapshot_uploads ||
           wildcat_drops.snapshot_invalidations || wildcat_drops.snapshot_binds)
          mesa_logw("wildcat: snapshots: %u engine copies (%u frames not "
@@ -7096,15 +7101,96 @@ wildcat_vbuf_tex_note_write(struct wildcat_vbuf_render *wvr,
       } else if (e->generation == ts) {
          e->dirty_y0 = (unsigned)box->y;
          e->dirty_y1 = (unsigned)(box->y + box->height);
+         e->dirty_x0 = (unsigned)box->x;
+         e->dirty_x1 = (unsigned)(box->x + box->width);
          e->dirty_generation = ts + 1;
       } else if (e->dirty_generation == ts) {
          e->dirty_y0 = MIN2(e->dirty_y0, (unsigned)box->y);
          e->dirty_y1 = MAX2(e->dirty_y1, (unsigned)(box->y + box->height));
+         e->dirty_x0 = MIN2(e->dirty_x0, (unsigned)box->x);
+         e->dirty_x1 = MAX2(e->dirty_x1, (unsigned)(box->x + box->width));
          e->dirty_generation = ts + 1;
       } else {
          e->dirty_generation = 0;
       }
    }
+}
+
+/*
+ * ABI 1.70: load only the RECTANGLE written since the upload -- the columns
+ * too, not every whole row they touch.  B.QS's shell layers are 2048 texels
+ * wide, so a full-width band re-sent 8 KiB for every row a small damage
+ * rectangle touched: 136 updates moved 68.7 MiB in a ten-popup run.
+ *
+ * And when the resource's bytes already ARE the upload's -- R8G8B8A8 with a
+ * texel-preserving swizzle -- they go to the kernel straight out of the
+ * resource, rows `stride` apart: no staging buffer, no copy into it, and no
+ * transfer map, whose flush check scans softpipe's whole sampler cache.  That
+ * is safe exactly when softpipe is not rendering into the resource, which is
+ * what the transfer map's flush exists for, so a bound render target keeps
+ * the map.  Any other format is unpacked, for the rectangle only.
+ */
+static bool
+wildcat_vbuf_tex_update_rect(struct wildcat_vbuf_render *wvr,
+                             struct wildcat_tex_entry *e,
+                             const struct pipe_sampler_view *view,
+                             unsigned generation, enum wildcat_tex_mode mode)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   struct pipe_resource *res = e->res;
+   struct softpipe_resource *spr = softpipe_resource(res);
+   const struct pipe_framebuffer_state *fb = &sp->framebuffer;
+   const unsigned x0 = e->dirty_x0, y0 = e->dirty_y0;
+   const unsigned cols = e->dirty_x1 - e->dirty_x0;
+   const unsigned rows = e->dirty_y1 - e->dirty_y0;
+   const unsigned swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   bool rendered = fb->zsbuf.texture == res;
+   bool ok;
+
+   for (unsigned i = 0; i < fb->nr_cbufs; i++)
+      rendered |= fb->cbufs[i].texture == res;
+   if (view->format == PIPE_FORMAT_R8G8B8A8_UNORM && !spr->dt &&
+       spr->data && !rendered &&
+       wildcat_vbuf_swizzle_keeps_texels(view->format, swizzle)) {
+      const uint8_t *src = (const uint8_t *)spr->data +
+                           (size_t)y0 * spr->stride[0] + (size_t)x0 * 4u;
+
+      ok = !wildcat_cs_tex_upload_rect(&wvr->cs, e->address[0], e->width,
+                                       e->height, x0, y0, cols, rows,
+                                       spr->stride[0], src);
+      if (ok)
+         wildcat_drops.tex_rect_direct++;
+   } else {
+      struct pipe_transfer *xfer = NULL;
+      uint8_t *rgba = malloc((size_t)cols * rows * 4u);
+      const uint8_t *src;
+
+      if (!rgba)
+         return false;
+      src = pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ, x0, y0,
+                             cols, rows, &xfer);
+      if (!src) {
+         free(rgba);
+         return false;
+      }
+      ok = wildcat_vbuf_unpack_plane(view, src, xfer->stride, cols, rows,
+                                     cols, rows, false, false, false, mode,
+                                     rgba);
+      pipe_texture_unmap(&sp->pipe, xfer);
+      ok = ok && !wildcat_cs_tex_upload_rect(&wvr->cs, e->address[0],
+                                             e->width, e->height, x0, y0,
+                                             cols, rows, 0, rgba);
+      free(rgba);
+   }
+   if (!ok)
+      return false;
+   e->generation = generation;
+   e->dirty_generation = 0;
+   wildcat_drops.tex_row_updates++;
+   wildcat_drops.tex_row_bytes += (uint64_t)cols * rows * 4u;
+   return true;
 }
 
 /*
@@ -7137,6 +7223,9 @@ wildcat_vbuf_tex_update_rows(struct wildcat_vbuf_render *wvr,
        res->target != PIPE_TEXTURE_2D ||
        e->width != res->width0 || e->height != res->height0)
       return false;
+   if (wvr->cs.tex_rect_supported &&
+       e->dirty_x1 > e->dirty_x0 && e->dirty_x1 <= e->width)
+      return wildcat_vbuf_tex_update_rect(wvr, e, view, generation, mode);
    rgba = malloc((size_t)e->width * rows * 4u);
    if (!rgba)
       return false;

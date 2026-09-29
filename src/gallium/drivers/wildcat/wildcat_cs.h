@@ -129,6 +129,8 @@ struct wildcat_cs {
     * and rows).  It also decides the struct size a texture request declares:
     * an older kernel accepts only the size it was built with. */
    bool tex_rows_supported;
+   /* ABI 1.70: TEX_UPLOAD of a rectangle, from rows `stride` bytes apart. */
+   bool tex_rect_supported;
    bool tex_level_bank_supported;	/* ABI 1.54: ALLOC takes the mip level */
    bool rgba_vertices;
    bool points_lines_supported;
@@ -558,6 +560,13 @@ int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
 int wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
                                uint32_t width, uint32_t height, uint32_t y,
                                uint32_t rows, const void *rgba8);
+/* ABI 1.70: load columns [x, x + cols) of rows [y, y + rows) of a 2D map from
+ * `rgba8`, whose rows are `stride` bytes apart (0 = packed).  Only when
+ * cs->tex_rect_supported. */
+int wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
+                               uint32_t width, uint32_t height, uint32_t x,
+                               uint32_t y, uint32_t cols, uint32_t rows,
+                               uint32_t stride, const void *rgba8);
 /* The `size` a struct drm_wildcat_texture request declares to this kernel. */
 uint32_t wildcat_cs_tex_req_size(const struct wildcat_cs *cs);
 
