@@ -348,7 +348,11 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
-   cs->texenv_add_supported = features & DRM_WILDCAT_FEATURE_TEXENV_ADD;
+   /* WILDCAT_TEXENV_ADD=0 is the pre-ABI-1.68 reference arm: GL_ADD
+    * programs divert again, which is also how a still-diverted program can be
+    * put back into a real game to measure the ownership push-back. */
+   cs->texenv_add_supported = (features & DRM_WILDCAT_FEATURE_TEXENV_ADD) &&
+      debug_get_bool_option("WILDCAT_TEXENV_ADD", true);
    cs->zs_write_supported = features & DRM_WILDCAT_FEATURE_ZS_WRITE;
    /*
     * The stencil readback is the same ioctl as the depth one with one flag, so
