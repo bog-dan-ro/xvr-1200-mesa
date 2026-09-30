@@ -591,6 +591,10 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
    struct wildcat_snapshot_slot *slot = NULL, *free_slot = NULL;
    const uint32_t pot_w = wildcat_snapshot_pot(width);
    const uint32_t pot_h = wildcat_snapshot_pot(height);
+   /* LAB ONLY: pair with nofbdev=1 and the kernel's 2048-width knob.  The
+    * normal limit remains 1024 because wide copies can wedge the engine. */
+   const uint32_t max_w =
+      debug_get_bool_option("WILDCAT_SNAPSHOT_WIDE", false) ? 2048 : 1024;
    uint32_t address;
    bool ok = false;
 
@@ -633,7 +637,7 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
    if (slot) {
       *out = *slot;
       ok = true;
-   } else if (create && free_slot && pot_w <= 1024 &&
+   } else if (create && free_slot && pot_w <= max_w &&
               !wildcat_cs_tex_alloc(cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1,
                                     0, &address)) {
       s->tex_req_size = wildcat_cs_tex_req_size(cs);
