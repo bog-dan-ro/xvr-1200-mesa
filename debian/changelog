@@ -1,3 +1,12 @@
+mesa (26.2.3+xvr8-1) unstable; urgency=medium
+
+  * wildcat: re-upload the written rectangle, straight from the resource (ABI 1.70).
+  * wildcat: GL_DECAL on the hardware (ABI 1.71).
+  * wildcat: add lab override for wide producer snapshots.
+  * debian/control: require xvr-1200-drm-dev (>= 1.71).
+
+ -- BogDan Vatra <bogdan@kde.org>  Wed, 30 Sep 2026 15:00:00 +0300
+
 mesa (26.2.3+xvr7-1) unstable; urgency=medium
 
   * wildcat: one-unit GL_ADD on hardware (ABI 1.68).
