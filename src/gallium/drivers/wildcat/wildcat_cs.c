@@ -591,10 +591,11 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
    struct wildcat_snapshot_slot *slot = NULL, *free_slot = NULL;
    const uint32_t pot_w = wildcat_snapshot_pot(width);
    const uint32_t pot_h = wildcat_snapshot_pot(height);
-   /* LAB ONLY: pair with nofbdev=1 and the kernel's 2048-width knob.  The
-    * normal limit remains 1024 because wide copies can wedge the engine. */
+   /* The kernel defers Cougar IRQ status reads through copy completion, so
+    * 2048-wide producer snapshots can use the engine.  Keep the environment
+    * override for a 1024-width regression control. */
    const uint32_t max_w =
-      debug_get_bool_option("WILDCAT_SNAPSHOT_WIDE", false) ? 2048 : 1024;
+      debug_get_bool_option("WILDCAT_SNAPSHOT_WIDE", true) ? 2048 : 1024;
    uint32_t address;
    bool ok = false;
 
