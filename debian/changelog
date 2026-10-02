@@ -1,3 +1,9 @@
+mesa (26.2.4+xvr1-1) unstable; urgency=medium
+
+  * Rebase onto 26.2.4, which is what Debian ships now.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 02 Oct 2026 09:28:00 +0300
+
 mesa (26.2.3+xvr9-1) unstable; urgency=medium
 
   * wildcat: enable wide Wildcat producer snapshots (2048) by default.
