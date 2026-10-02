@@ -685,7 +685,8 @@ wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
    struct drm_wildcat_snapshot out;
 
    /* The copy reads the target, so every draw of this frame must be in the
-    * ring first; the kernel drains and finishes it before copying. */
+    * ring first; the kernel queues the copy behind them on the ring (or, with
+    * texcopy_ring=0, drains and finishes them before copying). */
    if (wildcat_cs_flush(cs) ||
        wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_COPY,
                               gem_handle, 0, &out))
