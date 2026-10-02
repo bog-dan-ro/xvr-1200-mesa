@@ -15,7 +15,7 @@ wildcat_context_create(struct pipe_screen *screen, void *priv, unsigned flags)
       wildcat->fallback_context_create(screen, priv, flags);
 
    if (!context)
-      return nullptr;
+      return NULL;
 
    wildcat_state_init(context);
    wildcat_draw_init(context);
