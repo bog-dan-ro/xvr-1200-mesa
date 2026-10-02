@@ -597,6 +597,7 @@ struct wc_pack_fast {
    int bias;
    unsigned col_mode;		/* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4 */
    bool rgba;
+   bool pos_2d;			/* R32G32_FLOAT position: z packs as 0 */
    float flat[4];
 };
 
@@ -12280,8 +12281,9 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
  * Here the shape is proved once per draw (the pack_fast test
  * in wildcat_hwtl_draw) and the loop is instantiated per index width, so a
  * vertex is: resolve the index, two texcoord loads, the colour (a constant,
- * four table lookups, or four loads), three position loads, and the packed
- * stores.
+ * four table lookups, or four loads), three position loads (two for a 2D
+ * position, whose z packs as 0 exactly as in the general loop -- the 2D UI
+ * shape: Dear ImGui's whole frame), and the packed stores.
  *
  * Its own function on purpose: these locals must not join
  * wildcat_hwtl_draw's frame (hwtl-draw-locals-not-free).  The layout is the
@@ -12359,7 +12361,7 @@ wildcat_pack_fast_enabled(void)
       pp = (const float *)(f->pos_base + (size_t)vi * f->pos_stride);       \
       wildcat_pack_float(&o[pos_off + 0], pp[0]);                           \
       wildcat_pack_float(&o[pos_off + 1], pp[1]);                           \
-      wildcat_pack_float(&o[pos_off + 2], pp[2]);                           \
+      wildcat_pack_float(&o[pos_off + 2], f->pos_2d ? 0.0f : pp[2]);        \
       n++;                                                                  \
    } while (0)
 
@@ -13695,9 +13697,10 @@ probed:
    /* The fast packer's shape (see wc_pack_fast_triangles): proved once. */
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
       !flat_replicate &&
-      !pos_eye && !pos_is_2d && !wvr->bitmap_alpha_carrier &&
+      !pos_eye && !wvr->bitmap_alpha_carrier &&
       !col_needs_clamp && !ngon_hw &&
-      pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT && pos_attr.aligned &&
+      (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT || pos_is_2d) &&
+      pos_attr.aligned &&
       (col_is_constant ||
        (col_is_passthrough &&
         (col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
@@ -13721,6 +13724,7 @@ probed:
          col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ? 2u : 3u;
       pf->pos_base = pos_attr.base;
       pf->pos_stride = pos_attr.stride;
+      pf->pos_2d = pos_is_2d;
       pf->idx = idx;
       pf->index_size = info->index_size;
       pf->start = draw_one->start;
