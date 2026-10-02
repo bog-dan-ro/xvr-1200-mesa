@@ -86,8 +86,8 @@ meson setup b-wildcat/ \
 `softpipe` to `-Dgallium-drivers` unless a separately selectable softpipe DRI
 driver is also wanted.  Softpipe's internal shaders implement Mesa's
 fixed-function lowering; they are not exposed as Wildcat GLSL, ARB program,
-or GLES2 support.  The Wildcat sources themselves are compiled as C++23 by
-their Meson target.
+or GLES2 support.  The Wildcat sources are C: the Gallium draw and softpipe
+headers a `vbuf_render` backend includes cannot be compiled as C++.
 
 Build with a conservative job count on the Blade:
 

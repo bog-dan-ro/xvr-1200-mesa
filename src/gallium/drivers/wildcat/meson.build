@@ -3,21 +3,21 @@
 
 files_wildcat = files(
   'wildcat_3d_client.h',
-  'wildcat_context.cpp',
+  'wildcat_context.c',
   'wildcat_context.h',
   'wildcat_cougar_regs.h',
   'wildcat_cs.c',
   'wildcat_cs.h',
-  'wildcat_draw.cpp',
-  'wildcat_fence.cpp',
+  'wildcat_draw.c',
+  'wildcat_fence.c',
   'wildcat_fence.h',
   'wildcat_public.h',
-  'wildcat_resource.cpp',
+  'wildcat_resource.c',
   'wildcat_resource.h',
-  'wildcat_screen.cpp',
+  'wildcat_screen.c',
   'wildcat_screen.h',
-  'wildcat_state.cpp',
-  'wildcat_transfer.cpp',
+  'wildcat_state.c',
+  'wildcat_transfer.c',
   'wildcat_vbuf.c',
   'wildcat_vbuf.h',
 )
@@ -37,7 +37,6 @@ libwildcat = static_library(
   c_args : wildcat_c_args,
   gnu_symbol_visibility : 'hidden',
   dependencies : [idep_mesautil, idep_nir, dep_libdrm, dep_xvr1200_drm],
-  override_options : ['cpp_std=c++23'],
 )
 
 driver_wildcat = declare_dependency(
