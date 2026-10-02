@@ -8,10 +8,6 @@
 
 struct pipe_context;
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /*
  * Native draw modes, selected by the WILDCAT_NATIVE environment variable.
  *
@@ -34,9 +30,5 @@ enum wildcat_native_mode wildcat_native_mode(void);
 /* Replace the softpipe rasterize stage with a draw-module vbuf_render backend
  * that emits Wildcat command streams.  No-op when the native mode is OFF. */
 void wildcat_vbuf_install(struct pipe_context *context);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

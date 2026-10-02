@@ -12,7 +12,7 @@ wildcat_draw_init(struct pipe_context *context)
    /*
     * draw_vbo itself stays softpipe's: it already feeds the draw module, and
     * the draw module is where post-transform vertices become available.  What
-    * changes is where the draw module sends them — see wildcat_vbuf.cpp.
+    * changes is where the draw module sends them — see wildcat_vbuf.c.
     */
    wildcat_vbuf_install(context);
 }

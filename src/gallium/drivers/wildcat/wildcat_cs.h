@@ -15,10 +15,6 @@
 
 #include "wildcat_3d_client.h"
 
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /*
  * Client command stream: the wildcat_3d_client.h emitter plus the GEM buffer
  * object and the DRM_IOCTL_WILDCAT_SUBMIT plumbing the kernel validator wants.
@@ -828,9 +824,5 @@ int wildcat_cs_accum(struct wildcat_cs *cs, uint32_t op, float value,
                      bool alpha_buffer, uint32_t x, uint32_t y,
                      uint32_t width, uint32_t height);
 void wildcat_cs_accum_release(struct wildcat_cs *cs);
-
-#ifdef __cplusplus
-}
-#endif
 
 #endif

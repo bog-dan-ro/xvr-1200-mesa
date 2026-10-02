@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "util/u_memory.h"
 #include "frontend/sw_winsys.h"
 #include "softpipe/sp_public.h"
-#include "util/u_memory.h"
 
 #include <xf86drm.h>
 
@@ -113,7 +113,7 @@ wildcat_screen_destroy(struct pipe_screen *screen)
    void (*fallback_destroy)(struct pipe_screen *) =
       wildcat->fallback_destroy;
 
-   screen->winsys_priv = nullptr;
+   screen->winsys_priv = NULL;
    simple_mtx_destroy(&wildcat->hidden_lease.mutex);
    wildcat_snapshots_fini(&wildcat->snapshots);
    FREE(wildcat);
@@ -122,7 +122,7 @@ wildcat_screen_destroy(struct pipe_screen *screen)
    winsys->destroy(winsys);
 }
 
-extern "C" struct pipe_screen *
+struct pipe_screen *
 wildcat_screen_create(struct sw_winsys *winsys,
                       const struct pipe_screen_config *config,
                       int drm_fd,
@@ -134,12 +134,12 @@ wildcat_screen_create(struct sw_winsys *winsys,
    (void)config;
 
    if (!screen)
-      return nullptr;
+      return NULL;
 
    wildcat = CALLOC_STRUCT(wildcat_screen);
    if (!wildcat) {
       screen->destroy(screen);
-      return nullptr;
+      return NULL;
    }
 
    wildcat->winsys = winsys;
@@ -147,7 +147,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
    wildcat->render_node = drmGetNodeTypeFromFd(drm_fd) == DRM_NODE_RENDER;
    simple_mtx_init(&wildcat->hidden_lease.mutex, mtx_plain);
    wildcat_snapshots_init(&wildcat->snapshots);
-   wildcat->have_drm_info = drm_info != nullptr;
+   wildcat->have_drm_info = drm_info != NULL;
    if (drm_info)
       wildcat->drm_info = *drm_info;
    wildcat->fallback_destroy = screen->destroy;
@@ -173,7 +173,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
    /* XVR-1200 is PCI 3d3d:07a2.  GLX_MESA_query_renderer's "accelerated"
     * follows the draw path: native submission is the hardware; the softpipe
     * bootstrap (WILDCAT_NATIVE=0) is not. */
-   struct pipe_caps *caps = const_cast<struct pipe_caps *>(&screen->caps);
+   struct pipe_caps *caps = (struct pipe_caps *)&screen->caps;
    caps->vendor_id = 0x3d3d;
    caps->device_id = drm_info ? drm_info->pci_device_id : 0x07a2;
    caps->accelerated = wildcat_native_mode() != WILDCAT_NATIVE_OFF;
@@ -186,7 +186,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
    if (caps->accelerated && drm_info) {
       caps->video_memory = (unsigned)(drm_info->tex_pool_bytes >> 20);
       caps->query_memory_info = false;
-      screen->query_memory_info = nullptr;
+      screen->query_memory_info = NULL;
    }
 
    /*
@@ -216,7 +216,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
     * texture units; glActiveTexture must reject every selector above unit 1.
     */
    struct pipe_shader_caps *shader_caps =
-      const_cast<struct pipe_shader_caps *>(screen->shader_caps);
+      (struct pipe_shader_caps *)screen->shader_caps;
    for (unsigned sh = 0; sh < MESA_SHADER_MESH_STAGES; sh++) {
       shader_caps[sh].max_texture_samplers = 0;
       shader_caps[sh].max_sampler_views = 0;
