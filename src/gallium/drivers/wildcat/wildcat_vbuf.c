@@ -1161,6 +1161,9 @@ static struct {
    /* Vertices whose texture coordinate carried a q != 1, i.e. draws that used
     * glTexCoord4f/TXP projectively.  See wildcat_vbuf_rcp_q(). */
    unsigned proj_texcoord_vertices;
+   /* ABI 1.72: fast-packer triangles sent in a packed layout.  Last, so no
+    * counter above moves. */
+   unsigned pack_packed_triangles;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1287,12 +1290,13 @@ static void wildcat_report_drops(void)
                    wildcat_drops.swap_wait_ns / 1e6 /
                    wildcat_drops.swap_count);
    }
-   mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer) on the geometry "
+   mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer, %u packed) on the geometry "
              "engine, %u fell back to the draw module, %u dropped for an "
              "undecodable vertex format; %u shader probes run, %u served "
              "from the cache (%.0f%% hit)\n",
              wildcat_drops.hwtl_draws, wildcat_drops.hwtl_triangles,
              wildcat_drops.pack_fast_triangles,
+             wildcat_drops.pack_packed_triangles,
              wildcat_drops.hwtl_fallbacks, wildcat_drops.hwtl_bad_format,
              wildcat_drops.hwtl_probes, wildcat_drops.hwtl_probe_hits,
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
@@ -12418,6 +12422,12 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
 
 #undef WC_PACK_FAST_VERTEX
 
+/* ABI 1.72: wc_pack_fast_triangles or its packed form; at the end of the file.
+ * Never inlined: see there. */
+static ATTRIBUTE_NOINLINE void wc_pack_fast_dispatch(const struct wc_pack_fast *f,
+                                  enum mesa_prim mode, uint32_t *packed,
+                                  unsigned first_tri, unsigned ntris);
+
 /*
  * softpipe_update_derived rebinds softpipe's software sampler tile caches on
  * SP_NEW_SAMPLER / SP_NEW_TEXTURE (and after any texture upload, via the
@@ -13852,7 +13862,7 @@ probed:
       if (pack_fast) {
          pf->stride = stride;
          pf->rgba = rgba;
-         wc_pack_fast_triangles(pf, info->mode, packed, emitted, chunk);
+         wc_pack_fast_dispatch(pf, info->mode, packed, emitted, chunk);
          wildcat_drops.pack_fast_triangles += chunk;
       } else
       for (t = 0; t < chunk; t++) {
@@ -17735,4 +17745,148 @@ wildcat_vbuf_install(struct pipe_context *context)
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
              screen->scanout_height);
+}
+
+/*
+ * ABI 1.72: packed vertices (docs/09-geometry-engine.md section 9.4.6).
+ *
+ * All of it lives here, at the end of the file, and wildcat_hwtl_draw sees only
+ * the call target above change: its general loop is sensitive to anything that
+ * moves it or joins its frame.  Putting the decision and a second call in it
+ * cost glwcscene -- which never packs a vertex -- 2-3%, measured interleaved,
+ * and so did two 32-bit fields in struct wildcat_cs; neither survived.
+ *
+ * wc_pack_fast_dispatch is ATTRIBUTE_NOINLINE for the same reason: static with
+ * one caller, GCC inlined it into wildcat_hwtl_draw, and that function's
+ * general loop then ran ~5 more instructions per vertex (perf stat, glwcscene:
+ * 3.43M -> 3.49M user instructions per frame, IPC 0.81 -> 0.77).
+ *
+ * The payload was reserved for the float layout, which is larger, so a packed
+ * one always fits in it; the commit (wildcat_cs_commit_primitive_payload) reads
+ * cs->packed for the format word and clears it again.
+ */
+
+/*
+ * The fast packer's packed form, [s,t,] rgba8, x,y[,z], for a byte colour
+ * (col_mode 1 or 2) -- what the vendor's GL_UNSIGNED_BYTE array paths send.
+ * The colour word is its four bytes in memory order R G B A: the stream is
+ * little-endian, so that is the vendor's a<<24 | b<<16 | g<<8 | r, and RGBA8
+ * is a straight copy.
+ */
+#define WC_PACK_PACKED_VERTEX(RESOLVE)                                      \
+   do {                                                                     \
+      uint32_t *o = &packed[n * stride];                                    \
+      int64_t v64 = (int64_t)(RESOLVE) + f->bias;                           \
+      unsigned vi = v64 < 0 ? 0u : (unsigned)v64;                           \
+      const uint8_t *cp;                                                    \
+      const float *pp;                                                      \
+      uint8_t *ob;                                                          \
+      if (vi > f->max_index)                                                \
+         vi = f->max_index;                                                 \
+      if (f->tex_base) {                                                    \
+         const float *tp = (const float *)(f->tex_base +                    \
+                                           (size_t)vi * f->tex_stride);     \
+         wildcat_pack_float(&o[0], tp[0]);                                  \
+         wildcat_pack_float(&o[1], tp[1]);                                  \
+      }                                                                     \
+      cp = f->col_base + (size_t)vi * f->col_stride;                        \
+      ob = (uint8_t *)&o[base];                                             \
+      if (f->col_mode == 1) {                                               \
+         memcpy(ob, cp, 4);                                                 \
+      } else {                                                              \
+         ob[0] = cp[2]; ob[1] = cp[1]; ob[2] = cp[0]; ob[3] = cp[3];        \
+      }                                                                     \
+      pp = (const float *)(f->pos_base + (size_t)vi * f->pos_stride);       \
+      wildcat_pack_float(&o[base + 1], pp[0]);                              \
+      wildcat_pack_float(&o[base + 2], pp[1]);                              \
+      if (!xy)                                                              \
+         wildcat_pack_float(&o[base + 3], f->pos_2d ? 0.0f : pp[2]);        \
+      n++;                                                                  \
+   } while (0)
+
+static void
+wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
+                              enum mesa_prim mode, uint32_t *packed,
+                              unsigned first_tri, unsigned ntris)
+{
+   const unsigned base = f->tex_base ? 2u : 0u;
+   const bool xy = (layout & WILDCAT_CS_PACKED_XY) != 0;
+   const unsigned stride = base + (xy ? 3u : 4u);
+   const unsigned start = f->start;
+   unsigned n = 0, t;
+
+   switch (f->index_size) {
+   case 0:
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_PACKED_VERTEX(start + seq[c]);
+      }
+      break;
+   case 1: {
+      const uint8_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_PACKED_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   case 2: {
+      const uint16_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_PACKED_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   default: {
+      const uint32_t *idx = f->idx;
+      for (t = 0; t < ntris; t++) {
+         unsigned seq[3], c;
+         wc_hwtl_triangle(mode, first_tri + t, seq);
+         for (c = 0; c < 3; c++)
+            WC_PACK_PACKED_VERTEX(idx[start + seq[c]]);
+      }
+      break;
+   }
+   }
+}
+
+#undef WC_PACK_PACKED_VERTEX
+
+/* Which layout a fast-packer draw takes: 0 for the float one, which a constant
+ * or float colour keeps -- one byte per channel would round it. */
+static uint32_t
+wc_pack_fast_packed_layout(const struct wildcat_vbuf_render *wvr,
+                           const struct wc_pack_fast *f)
+{
+   if ((f->col_mode != 1 && f->col_mode != 2) || f->tex2_base ||
+       !wildcat_cs_packed_ok(&wvr->cs))
+      return 0;
+   return WILDCAT_CS_PACKED_COLOR |
+          (f->pos_2d && wvr->cs.packed_vertex_level >= 2 ?
+           WILDCAT_CS_PACKED_XY : 0u);
+}
+
+static ATTRIBUTE_NOINLINE void
+wc_pack_fast_dispatch(const struct wc_pack_fast *f, enum mesa_prim mode,
+                      uint32_t *packed, unsigned first_tri, unsigned ntris)
+{
+   struct wildcat_vbuf_render *wvr =
+      container_of((struct wc_pack_fast *)f, struct wildcat_vbuf_render,
+                   pack_fast_state);
+   uint32_t layout = wc_pack_fast_packed_layout(wvr, f);
+
+   if (layout) {
+      wvr->cs.packed = layout;
+      wc_pack_fast_packed_triangles(f, layout, mode, packed, first_tri, ntris);
+      wildcat_drops.pack_packed_triangles += ntris;
+   } else {
+      wc_pack_fast_triangles(f, mode, packed, first_tri, ntris);
+   }
 }

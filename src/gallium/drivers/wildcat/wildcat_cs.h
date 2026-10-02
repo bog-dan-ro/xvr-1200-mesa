@@ -130,6 +130,22 @@ struct wildcat_cs {
    bool tex_level_bank_supported;	/* ABI 1.54: ALLOC takes the mip level */
    bool rgba_vertices;
    bool points_lines_supported;
+   /*
+    * ABI 1.72 (DRM_WILDCAT_FEATURE_PACKED_VERTEX).  `packed_vertex_level` is
+    * what this client may use -- 0 none, 1 the one-word colour, 2 also the xy
+    * position; WILDCAT_PACKED_VERTEX caps it -- and `packed` is the layout of
+    * the triangle list being built: WILDCAT_CS_PACKED_COLOR, plus
+    * WILDCAT_CS_PACKED_XY.  The fast packer sets it for the primitive it packs
+    * once wildcat_cs_packed_ok() agrees, and committing that primitive (or
+    * the next wildcat_cs_begin) clears it; 0 is the float layouts.  See
+    * docs/09-geometry-engine.md section 9.4.6.
+    *
+    * Bytes, in the hole after points_lines_supported, ON PURPOSE: two 32-bit
+    * fields here moved everything below by 8 bytes and cost glwcscene 2.5-3%,
+    * measured interleaved, though it never packs a vertex.
+    */
+   uint8_t packed_vertex_level;
+   uint8_t packed;
    struct wc3c_primitive_raster_state primitive_raster;
 
    /*
@@ -759,6 +775,11 @@ int wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 
 /* True when another `n_vertices` triangle packet still fits in this stream. */
 bool wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices);
+
+#define WILDCAT_CS_PACKED_COLOR	1u	/* the colour as one RGBA8 word */
+#define WILDCAT_CS_PACKED_XY	2u	/* the position as x, y */
+/* The stream's state allows a packed triangle list (ABI 1.72). */
+bool wildcat_cs_packed_ok(const struct wildcat_cs *cs);
 
 /* Append the flush trailer, upload and submit as DRM_WILDCAT_SUBMIT_DRAW,
  * then wait for the source-consumed fence.  Returns 0 on success. */
