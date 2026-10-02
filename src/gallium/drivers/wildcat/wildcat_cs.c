@@ -153,6 +153,20 @@ wildcat_cs_submit_disabled(void)
  *
  * WILDCAT_BATCH=0 restores one submission per GL draw.
  */
+/*
+ * ABI 1.72 packed vertices: WILDCAT_PACKED_VERTEX=0 keeps the float layouts,
+ * 1 packs only the colour, 2 (the default) also the xy position.
+ */
+static uint32_t
+wildcat_cs_packed_vertex_cap(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = CLAMP((int)debug_get_num_option("WILDCAT_PACKED_VERTEX", 2), 0, 2);
+   return (uint32_t)cached;
+}
+
 /* WILDCAT_STATE_DELTA=0 emits the full state block on every draw (A/B). */
 static bool
 wildcat_cs_state_delta_enabled(void)
@@ -258,6 +272,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       features & DRM_WILDCAT_FEATURE_TEXTURE_TARGETS;
    cs->points_lines_supported =
       features & DRM_WILDCAT_FEATURE_POINTS_LINES;
+   cs->packed_vertex_level = (features & DRM_WILDCAT_FEATURE_PACKED_VERTEX) ?
+      wildcat_cs_packed_vertex_cap() : 0;
    cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
    cs->primitive_raster.point_size = 1.0f;
    cs->primitive_raster.line_width = 1.0f;
@@ -1529,6 +1545,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * a local copy, and the memo must compare and copy the caller's. */
    const struct wc3c_fragment_state *const frag_in = fragment;
 
+   /* ABI 1.72: every draw starts from the float layouts; the hardware T&L
+    * path re-arms a packed one after this returns. */
+   cs->packed = 0;
    if (!fragment)
       return -1;
    if (cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES &&
@@ -2075,6 +2094,14 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
    if (wildcat_cs_units(cs) == 2u)
       return wc3c_triangles_attr_words(n_vertices, cs->rgba_vertices);
 
+   if (cs->packed) {
+      if (!wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
+                                     cs->packed & WILDCAT_CS_PACKED_XY,
+                                     &stride, &iva))
+         return WILDCAT_CS_MAX_WORDS;
+      return 3 + n_vertices * stride;
+   }
+
    if (!(cs->normals ?
          wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs), cs->rgba_vertices,
                                    &stride, &iva) :
@@ -2083,6 +2110,29 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
       return WILDCAT_CS_MAX_WORDS;
 
    return 3 + n_vertices * stride;
+}
+
+/*
+ * ABI 1.72: the envelope the kernel accepts a packed triangle list in, and the
+ * one the vendor emits it in -- its GL_UNSIGNED_BYTE array paths feed the
+ * ordinary triangle routines: unlit, no texgen, user clip, n-gon or
+ * multisampling, at most one unit with a 2D target, both faces filled.
+ */
+bool
+wildcat_cs_packed_ok(const struct wildcat_cs *cs)
+{
+   uint32_t texcoords = wildcat_cs_texcoords(cs);
+
+   return cs->packed_vertex_level &&
+          cs->primitive_raster.primitive == WC3C_PRIMITIVE_TRIANGLES &&
+          wildcat_cs_units(cs) <= 1u && !cs->normals &&
+          !cs->lighting.enabled && !cs->texgen.enabled && !cs->ngon &&
+          !cs->clip.enabled &&
+          !(cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) &&
+          cs->cull.polygon_front == WC3C_POLYGON_FILL &&
+          cs->cull.polygon_back == WC3C_POLYGON_FILL &&
+          (texcoords == 0 || texcoords == 2) &&
+          (!cs->texture.enabled || cs->texture.target == WC3C_TEX_TARGET_2D);
 }
 
 bool
@@ -2265,6 +2315,27 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       return cs->stream.failed ? -1 : 0;
    }
 
+   /*
+    * ABI 1.72: a packed triangle list.  wildcat_cs_packed_ok() kept it inside
+    * the kernel's envelope -- no clip or multisample routine, so the cull
+    * class alone picks 0x10, 0x1a or 0x1b.
+    */
+   if (cs->packed) {
+      uint32_t words, iva;
+
+      if (!wildcat_cs_packed_ok(cs) ||
+          !wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
+                                     cs->packed & WILDCAT_CS_PACKED_XY,
+                                     &words, &iva))
+         return -1;
+      wc3c_emit_triangles_iva(&cs->stream, vertices, n_vertices, words, iva,
+                              wc3c_target_exec_function(&cs->cull,
+                                                        cs->texture.enabled ||
+                                                        cs->fog_active,
+                                                        cs->texture.target));
+      return cs->stream.failed ? -1 : 0;
+   }
+
    /* The cull and target class pick the execution function as well as the
     * three cull packets.  Ordinary/2D masks select 0x10, 0x1a or 0x1b;
     * native STR masks 0x84/0x8c select 0x20/0x22. */
@@ -2322,10 +2393,14 @@ wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
    uint32_t *payload = wildcat_cs_primitive_payload(cs, n_vertices);
    int ret;
 
-   if (!payload)
+   if (!payload) {
+      cs->packed = 0;
       return -1;
+   }
    ret = wildcat_cs_primitives(cs, (const float *)(const void *)payload,
                                n_vertices);
+   /* ABI 1.72: a packed layout covers the one primitive it was packed for. */
+   cs->packed = 0;
    /*
     * The stream is "open" from the first COMMITTED primitive, not from the
     * state block: a draw that emits a block and then declines still leaves the
