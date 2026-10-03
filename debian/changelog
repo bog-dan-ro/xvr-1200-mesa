@@ -1,3 +1,13 @@
+mesa (26.2.4+xvr2-1) unstable; urgency=medium
+
+  * wildcat: support packed vertices (ABI 1.72).
+  * wildcat: allow fast packer to take 2D positions.
+  * wildcat: queue snapshot copy on the command ring.
+  * wildcat: convert remaining C++ units to C.
+  * debian/control: require xvr-1200-drm-dev (>= 1.72).
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 03 Oct 2026 14:05:00 +0300
+
 mesa (26.2.4+xvr1-1) unstable; urgency=medium
 
   * Rebase onto 26.2.4, which is what Debian ships now.
