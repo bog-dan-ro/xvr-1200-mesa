@@ -130,7 +130,7 @@
  * ioquake3 managed 70.7 uploads for 92 draws per frame, 267 MiB over 71 frames,
  * and the CPU half of that -- mapping the image, padding it to a power of two
  * and swizzling BGRA -- cost as much again as the ioctl
- * (docs/16-testing-and-instruments.md section 16.11).  Keeping the working
+ * (docs/15-testing-and-instruments.md section 15.11).  Keeping the working
  * set resident removes both halves, because a hit does no work at all beyond
  * pointing the sampler at an address it already holds.
  *
@@ -795,7 +795,7 @@ struct wildcat_vbuf_render {
     * Measured at 89% of a clearing frame -- 39.2 ms for one
     * fullscreen glClear at 1024x768, about 20 MPixel/s against the 417
     * MPixel/s the hardware CLEAR does.  See
-    * docs/16-testing-and-instruments.md section 16.11.
+    * docs/15-testing-and-instruments.md section 15.11.
     */
    /*
     * ONE ENTRY PER RESOURCE, not one per context.  A deferred clear belongs to
@@ -2074,7 +2074,7 @@ wildcat_vbuf_offscreen_format(enum pipe_format format)
  * "(software)".  Narrowing it by elimination from the outside cost two wrong
  * conclusions -- depth, then the feature bits -- before anyone thought to ask
  * the function.  One trace line ends that, and it costs nothing when the trace
- * is off, which is the same bargain docs/16 section 16.2.6 rule 4 asks for.
+ * is off, which is the same bargain docs/15-testing-and-instruments.md section 15.2.6 rule 4 asks for.
  */
 #define WC_OFFSCREEN_NO(reason)                                               \
    do {                                                                       \
@@ -11280,7 +11280,7 @@ wc_hwtl_texgen_verify(struct wildcat_vbuf_render *wvr,
  * The probe above is ~100 us and runs 34-38 times per ioquake3 frame; the
  * profile put the TGSI interpreter cluster at 10-11% of the frame in
  * both cvar settings, the largest driver cost after the pack loop
- * (docs/16-testing-and-instruments.md section 16.11).  A fixed-function GL 1.x
+ * (docs/15-testing-and-instruments.md section 15.11).  A fixed-function GL 1.x
  * transform is not an opaque program: it is a MUL/MAD chain over four constant
  * columns plus a MOV per passthrough varying, and the matrix can simply be READ
  * out of the constant buffer.
@@ -15506,7 +15506,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
     *
     * Measured at 14.1% of a 1280x720 ioquake3 frame -- the largest single
     * symbol in the profile (util_fill_zs_rect).  See
-    * docs/16-testing-and-instruments.md section 16.11.
+    * docs/15-testing-and-instruments.md section 15.11.
     *
     * The COLOUR shadow is deliberately still cleared: wildcat_readback_into_map()
     * falls back to software content when the framebuffer is not the scanout
@@ -16022,7 +16022,7 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * stale reads in gl-1.0-read-cache-stress-test, draw-sync,
     * draw-copypixels-sync and gl-1.1-read-pixels-after-display-list all survive
     * it unchanged.  Those have a separate cause below Mesa -- see
-    * docs/16-testing-and-instruments.md section 16.9, and glnativereadpixels'
+    * docs/15-testing-and-instruments.md section 15.9, and glnativereadpixels'
     * repeated-draw phase, which reproduces them with the readback ioctl taken
     * out of the loop entirely.
     *
