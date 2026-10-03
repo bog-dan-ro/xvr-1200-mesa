@@ -645,11 +645,9 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
       slot = NULL;
    }
    /*
-    * No snapshot wider than 1024 texels: the kernel refuses to copy into one
-    * (E2BIG, WC_ENGINE_COPY_MAX_WIDTH), a stopgap since copying a game's
-    * frames into one wedged the engine (docs/11-textures.md section 11.14.6).
-    * Without a snapshot the buffer is staged every frame, as it was before
-    * snapshots existed.
+    * No snapshot wider than max_w: the kernel refuses to copy into a texture
+    * wider than its engine_copy_max_width (E2BIG; docs/11-textures.md section
+    * 11.14.6).  Without a snapshot the buffer is staged every frame.
     */
    if (slot) {
       *out = *slot;
@@ -1994,7 +1992,7 @@ multisample_functions:
          return -1;
       /*
        * ABI 1.48: routine 0x22, like the two-unit 0x22, does not cull by
-       * itself -- it consults register 122 (0xc6 = discard this face,
+       * itself -- it consults registers 38/39 (0xc6 = discard this face,
        * measured by glwclight's culled arm both ways).  Emit the live
        * pair LAST, after everything that writes it.
        */

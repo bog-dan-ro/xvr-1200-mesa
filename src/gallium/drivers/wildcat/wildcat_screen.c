@@ -249,7 +249,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->max_texture_cube_levels = 12;	/* each face is its own 2D map */
    /*
     * A 3D texture is ONE map, so the per-map upload ceiling bounds it as a
-    * volume rather than as an area.  ABI 1.28 raised that ceiling to what the
+    * volume rather than as an area.  ABI 1.29 raised that ceiling to what the
     * sampler can describe -- 2048 x 2048 x 4 = 16 MiB -- which a 3D texture
     * reaches at 128 (128^3 x 4 = 8 MiB; 256^3 x 4 = 64 MiB does not fit).
     *

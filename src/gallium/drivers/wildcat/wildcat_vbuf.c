@@ -2062,9 +2062,10 @@ wildcat_vbuf_offscreen_format(enum pipe_format format)
 }
 
 /*
- * The first offscreen target is deliberately narrow: one level-0, one-layer colour
- * attachment and no ZS attachment.  Every wider Gallium shape remains in
- * softpipe until its storage and readback lifetime is independently proved.
+ * The offscreen target is deliberately narrow: one level-0, one-layer colour
+ * attachment, with or without the device-global depth/stencil store.  Every
+ * wider Gallium shape remains in softpipe until its storage and readback
+ * lifetime is independently proved.
  * WILDCAT_NATIVE=2 retains the old scanout-stretch laboratory behaviour.
  */
 /*
@@ -17270,9 +17271,8 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * path exists to avoid.  It is here because it is the shortest route to a
     * correct pixel and it reuses components that are already proved; it is not
     * the accelerated hot path and must never be reported as one.  The
-    * replacement is the engine-side copy proved in
-    * findings/phase7_dri/w2_5_direct_import_feasibility_2026-09-19.md, whose
-    * remaining question is how the result crosses to another process.
+    * replacements are the engine copies of docs/12-buffers-and-presentation.md
+    * section 12.12.4 and the scanout lease of section 12.12.5.
     */
    /*
     * ...and the replacement has arrived for a scanout lease: ABI 1.64 reports
