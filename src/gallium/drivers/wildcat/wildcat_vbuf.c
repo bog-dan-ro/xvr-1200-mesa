@@ -7571,11 +7571,18 @@ unsupported:
                                  min_filter, mag_filter, wrap_s, wrap_t,
                                  wrap_r, border_color, env_mode, base_format,
                                  env_color);
-         wvr->tex_s_scale[hw_unit] = (float)width / (float)snap_w;
-         wvr->tex_t_scale[hw_unit] = (float)height / (float)snap_h;
+         /* Snapshot/TEXCOPY rows are bottom-up, while the imported resource's
+          * row zero is top-first. Normalize that internal storage here so a
+          * compositor can use the buffer's declared orientation unchanged. */
+         wvr->tex_s_scale[hw_unit] =
+            (view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)width) /
+            (float)snap_w;
+         wvr->tex_t_scale[hw_unit] =
+            -(view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)height) /
+            (float)snap_h;
          wvr->tex_r_scale[hw_unit] = 1.0f;
          wvr->tex_s_bias[hw_unit] = 0.0f;
-         wvr->tex_t_bias[hw_unit] = 0.0f;
+         wvr->tex_t_bias[hw_unit] = (float)height / (float)snap_h;
          wvr->tex_r_bias[hw_unit] = 0.0f;
          if (!hw_unit)
             wvr->bitmap_mask = false;
@@ -7684,8 +7691,11 @@ unsupported:
          struct wildcat_tex_entry *copied = wildcat_vbuf_tex_upload(
             wvr, view, generation, target, pot_w, pot_h, 1u, 1u,
             mirror_axes, mode, NULL, src, width, height, 1u, NULL,
-            (float)width / (float)pot_w, (float)height / (float)pot_h, 1.0f,
-            0.0f, 0.0f, 0.0f);
+            (view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)width) /
+               (float)pot_w,
+            -(view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)height) /
+               (float)pot_h,
+            1.0f, 0.0f, (float)height / (float)pot_h, 0.0f);
          const int copy_errno = copied ? 0 : errno;
 
          if (!copied && wildcat_trace_enabled())
@@ -7858,6 +7868,12 @@ unsupported:
    s_bias = mirror_s ? (float)width / (float)pot_w : 0.0f;
    t_bias = mirror_t ? (float)height / (float)pot_h : 0.0f;
    r_bias = mirror_r ? (float)depth / (float)pot_d : 0.0f;
+   if (texcopy_fallback_flip_y) {
+      /* This upload deliberately matches TEXCOPY's bottom-up storage. Match
+       * its coordinate transform too; ordinary CPU uploads stay top-first. */
+      t_scale = -t_scale;
+      t_bias = (float)height / (float)pot_h;
+   }
 
    wildcat_drops.tex_uploads++;
    wildcat_drops.tex_upload_bytes += total_bytes;
