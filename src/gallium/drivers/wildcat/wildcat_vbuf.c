@@ -975,6 +975,9 @@ struct wildcat_vbuf_render {
     * interpreter for; see wc_hwtl_checked_find(). */
    struct wc_hwtl_checked hwtl_checked[WC_HWTL_CHECKED_MAX];
    unsigned hwtl_nchecked;
+   /* The MVP columns wc_hwtl_recognise_lit gathers from the recorded row
+    * slots, which need not be adjacent in the constant buffer. */
+   float hwtl_lit_mvp[16];
    bool warned_hwtl_format;
 
    struct vertex_info vinfo;
@@ -11393,6 +11396,9 @@ struct wc_hwtl_prog {
    int fog_out;			/* output the fog chain writes, or -1 */
    const float *modelview;	/* CONST[mv_base..mv_base+3]: four columns */
    int copy_in[WC_HWTL_MAX_OUT];	/* output <- this input, or -1 */
+   /* Read by wc_hwtl_recognise_lit: the colour output is the engine's
+    * lighting and is neither read nor compared. */
+   bool lit;
 };
 
 static bool
@@ -11402,6 +11408,17 @@ wildcat_hwtl_read_enabled(void)
 
    if (cached < 0)
       cached = debug_get_bool_option("WILDCAT_HWTL_READ", true) ? 1 : 0;
+   return cached != 0;
+}
+
+/* WILDCAT_HWTL_READ_LIT=0 interprets every lit program again. */
+static bool
+wildcat_hwtl_read_lit_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_HWTL_READ_LIT", true) ? 1 : 0;
    return cached != 0;
 }
 
@@ -11640,6 +11657,7 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    prog->mvp = NULL;
    prog->fog_out = -1;
    prog->modelview = NULL;
+   prog->lit = false;
    prog->nin = info->num_inputs;
    for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = -1;
@@ -11770,6 +11788,145 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
       if (!prog->modelview)
          return false;
    }
+   return true;
+}
+
+/*
+ * The LIT fixed-function program, read rather than interpreted.
+ *
+ * wc_hwtl_recognise() reads the unlit shapes token by token; a lit program
+ * carries the lighting code and is refused there, so every new constant
+ * buffer -- each object's own modelview -- went to the interpreter.  planet
+ * ran 27k probes a run that way, ~45% of its cycles in tgsi_exec.
+ *
+ * A lit draw takes three things from the maps: the input count, the
+ * position, and the texture coordinates.  The colour output is the engine's
+ * own lighting; the lit path never reads its map.  So:
+ *
+ *  - the position is ffvertex's build_hpos, the MVP applied to the position
+ *    input.  The semantics table recorded the four MVP rows'
+ *    constant slots (STATE_MVP_MATRIX_TRANSPOSE, one uniform per row) and
+ *    the position input, which is all that needs;
+ *  - a texture coordinate is taken only as a plain `MOV OUT[o], IN[m]`.
+ *    One written by anything else (the texture matrix, texgen) makes this
+ *    refuse, and the interpreter keeps serving the program, as before.
+ *
+ * Like the unlit reader, the first sighting of a program runs both and the
+ * read is believed only if it reproduced the interpreter (the checked-
+ * programs table); the position map being a function of those four rows
+ * and nothing else is what that check confirms for the program.
+ * docs/13-linux-reference-drivers.md section 13.6.4.
+ */
+static bool
+wc_hwtl_recognise_lit(const struct draw_context *draw,
+                      const struct wc_vs_semantics *sem,
+                      const unsigned coord_index[2], float mvp_store[16],
+                      struct wc_hwtl_prog *prog)
+{
+   const struct draw_vertex_shader *dvs = draw->vs.vertex_shader;
+   const struct draw_buffer_info *cb =
+      &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+   const struct tgsi_shader_info *info;
+   const float (*c)[4];
+   struct tgsi_parse_context parse;
+   bool computed[WC_HWTL_MAX_OUT] = { false };
+   bool written[WC_HWTL_MAX_OUT] = { false };
+   unsigned cslots, i, j;
+   int pos_out;
+
+   if (!sem || !sem->lit || sem->in_pos < 0 || !dvs || !dvs->state.tokens)
+      return false;
+   info = &dvs->info;
+   if (info->processor != MESA_SHADER_VERTEX || !info->num_inputs ||
+       info->num_inputs > WC_HWTL_MAX_IN || !info->num_outputs ||
+       info->num_outputs > WC_HWTL_MAX_OUT ||
+       (unsigned)sem->in_pos >= info->num_inputs)
+      return false;
+   if (info->num_system_values || info->uses_kill ||
+       info->uses_instanceid || info->uses_vertexid ||
+       info->uses_vertexid_nobase || info->uses_basevertex ||
+       (info->indirect_files & (1u << TGSI_FILE_OUTPUT)) ||
+       info->samplers_declared || info->images_declared ||
+       info->shader_buffers_declared || (info->const_buffers_declared & ~1u))
+      return false;
+   if (!cb->ptr || cb->size < 16u)
+      return false;
+   c = (const float (*)[4])cb->ptr;
+   cslots = cb->size / 16u;
+   for (j = 0; j < 4; j++)
+      if (sem->mvp_t[j] < 0 || (unsigned)sem->mvp_t[j] >= cslots)
+         return false;
+   pos_out = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
+   if (pos_out < 0 || (unsigned)pos_out >= info->num_outputs)
+      return false;
+
+   prog->nin = info->num_inputs;
+   prog->mvp_out = pos_out;
+   prog->mvp_in = (unsigned)sem->in_pos;
+   prog->fog_out = -1;
+   prog->modelview = NULL;
+   prog->lit = true;
+   for (i = 0; i < WC_HWTL_MAX_OUT; i++)
+      prog->copy_in[i] = -1;
+
+   /* Which outputs are plain input copies, and which anything else writes. */
+   if (tgsi_parse_init(&parse, dvs->state.tokens) != TGSI_PARSE_OK)
+      return false;
+   while (!tgsi_parse_end_of_tokens(&parse)) {
+      const struct tgsi_full_instruction *inst;
+
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
+         continue;
+      inst = &parse.FullToken.FullInstruction;
+      for (j = 0; j < inst->Instruction.NumDstRegs; j++) {
+         const struct tgsi_full_dst_register *d = &inst->Dst[j];
+         int o = d->Register.Index;
+
+         if (d->Register.File != TGSI_FILE_OUTPUT)
+            continue;
+         if (o < 0 || o >= (int)info->num_outputs) {
+            tgsi_parse_free(&parse);
+            return false;
+         }
+         if (inst->Instruction.Opcode == TGSI_OPCODE_MOV &&
+             !inst->Instruction.Saturate &&
+             inst->Instruction.NumSrcRegs == 1 &&
+             wc_hwtl_dst_is_plain(d, TGSI_FILE_OUTPUT) &&
+             wc_hwtl_src_is_plain(&inst->Src[0], TGSI_FILE_INPUT) &&
+             inst->Src[0].Register.Index < (int)info->num_inputs &&
+             !written[o])
+            prog->copy_in[o] = inst->Src[0].Register.Index;
+         else
+            computed[o] = true;
+         written[o] = true;
+      }
+   }
+   tgsi_parse_free(&parse);
+   for (i = 0; i < WC_HWTL_MAX_OUT; i++)
+      if (computed[i])
+         prog->copy_in[i] = -1;
+   /* The position is the MVP chain's, never a copy. */
+   if (!computed[pos_out])
+      return false;
+   /* A texcoord the draw would use must be a copy or not written at all. */
+   for (i = 0; i < 2; i++) {
+      int t = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                      coord_index[i]);
+
+      if (t < 0)
+         t = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                     coord_index[i]);
+      if (t >= 0 && (unsigned)t < WC_HWTL_MAX_OUT && computed[t])
+         return false;
+   }
+
+   /* out[i] = sum_j C[mvp_t[j]][i] * in[j]; wc_hwtl_prog_slot reads
+    * a[i][j] = mvp[j * 4 + i]. */
+   for (j = 0; j < 4; j++)
+      for (i = 0; i < 4; i++)
+         mvp_store[j * 4u + i] = c[sem->mvp_t[j]][i];
+   prog->mvp = mvp_store;
    return true;
 }
 
@@ -13099,7 +13256,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       struct wc_hwtl_checked *checked = NULL;
       bool read = false, verify = false;
 
-      if (wildcat_hwtl_read_enabled() && wc_hwtl_recognise(draw, &prog)) {
+      if (wildcat_hwtl_read_enabled() &&
+          (wc_hwtl_recognise(draw, &prog) ||
+           (wildcat_hwtl_read_lit_enabled() &&
+            wc_hwtl_recognise_lit(draw, sem, wvr->coord_index,
+                                  wvr->hwtl_lit_mvp, &prog)))) {
          checked = wc_hwtl_checked_find(wvr, wvr->hwtl_fill->key.vs_tokens,
                                         wvr->hwtl_fill->key.vs_shape);
          if (!checked)
@@ -13162,7 +13323,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
           */
          bool agree = prog.nin == nin &&
                       wc_hwtl_agrees(&prog, pos_slot, &pos) &&
-                      wc_hwtl_agrees(&prog, col_slot, &col) &&
+                      (prog.lit || wc_hwtl_agrees(&prog, col_slot, &col)) &&
                       wc_hwtl_agrees(&prog, tex_slot[0], &tex[0]) &&
                       wc_hwtl_agrees(&prog, tex_slot[1], &tex[1]);
 
