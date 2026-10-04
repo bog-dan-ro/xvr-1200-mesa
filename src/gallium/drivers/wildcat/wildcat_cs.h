@@ -251,6 +251,16 @@ struct wildcat_cs {
     */
    bool ngon_supported;
    uint32_t ngon;
+   /*
+    * A FILLED draw's native class (WC3C_CMD_PRIM_QUADS or _QUAD_STRIP, 0 for
+    * a triangle list): the vendor's begin header for the plain layout, with
+    * the triangles' routine -- __TC3FillVertexExecAddressTable@001399ba
+    * gives quads and quad strips the triangles' execution word in every
+    * state.  Set around the commit of one payload; never under the lit,
+    * texgen, two-unit, clip or multisample layouts (the kernel's n-gon
+    * family), and never in the packed layout.
+    */
+   uint32_t prim_class;
    /* The state memo (struct wildcat_cs_core_key above). */
    struct wildcat_cs_core_key memo_core;
    struct wc3c_texture_state memo_texture, memo_texture1;
@@ -727,6 +737,8 @@ void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
  * value, 0 disables).  The committed triangle payload is then emitted as one
  * primitive of that class instead of a triangle list. */
 void wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim);
+/* The filled native class for the next committed payload (0 = triangles). */
+void wildcat_cs_set_prim_class(struct wildcat_cs *cs, uint32_t prim);
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,

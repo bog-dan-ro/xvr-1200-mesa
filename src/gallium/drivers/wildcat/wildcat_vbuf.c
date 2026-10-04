@@ -1173,6 +1173,10 @@ static struct {
     * own) and the glFinish ones that waited for the render-finished point. */
    unsigned flush_submits;
    unsigned flush_finishes;
+   /* Filled quad lists and quad strips sent under their own begin headers,
+    * and the vertices that saved against the triangle lists. */
+   unsigned native_quad_draws;
+   uint64_t native_quad_verts_saved;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1298,6 +1302,11 @@ static void wildcat_report_drops(void)
                    wildcat_drops.swap_wait_ns / 1e9,
                    wildcat_drops.swap_wait_ns / 1e6 /
                    wildcat_drops.swap_count);
+      if (wildcat_drops.native_quad_draws)
+         mesa_logw("wildcat: %u quad draws native under their own begin "
+                   "headers, %llu vertices fewer than triangle lists\n",
+                   wildcat_drops.native_quad_draws,
+                   (unsigned long long)wildcat_drops.native_quad_verts_saved);
       if (wildcat_drops.flush_submits || wildcat_drops.flush_finishes)
          mesa_logw("wildcat: non-frame flushes: %u submitted without a "
                    "wait, %u finished (glFinish)\n",
@@ -10241,6 +10250,18 @@ wildcat_ngon_enabled(void)
    return cached != 0;
 }
 
+/* Filled quads and quad strips under their own begin headers;
+ * WILDCAT_NATIVE_QUADS=0 decomposes them into triangle lists again. */
+static bool
+wildcat_native_quads_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NATIVE_QUADS", true);
+   return cached != 0;
+}
+
 /*
  * Build the ABI 1.44 lighting state from a lit program's constants.
  *
@@ -12570,6 +12591,86 @@ wc_pack_fast_triangles_flat(const struct wc_pack_fast *f, enum mesa_prim mode,
    }
 }
 
+/*
+ * A native quad list or quad strip packs its vertices in draw order:
+ * `nv` of them from sequence position `first`.  Under GL_FLAT (quads only;
+ * a strip shares vertices between quads) each quad's four corners carry
+ * the quad's provoking vertex, its LAST under either convention -- see
+ * wc_hwtl_provoking.  `first` is a multiple of four for quads.
+ */
+static ATTRIBUTE_NOINLINE void
+wc_pack_fast_run(const struct wc_pack_fast *f, uint32_t *packed,
+                 unsigned first, unsigned nv)
+{
+   const unsigned base = f->tex_base ? (f->tex2_base ? 4u : 2u) : 0u;
+   const unsigned stride = f->stride, pos_off = f->stride - 3u;
+   const unsigned start = f->start + first;
+   unsigned n = 0, v;
+
+   if (f->flat_shade) {
+      unsigned vc = 0;
+
+      for (v = 0; v < nv; v++) {
+         unsigned q = start + v;
+
+         if (!(v & 3u)) {
+            unsigned p = q + 3u;
+            int64_t p64;
+
+            switch (f->index_size) {
+            case 0: p64 = p; break;
+            case 1: p64 = ((const uint8_t *)f->idx)[p]; break;
+            case 2: p64 = ((const uint16_t *)f->idx)[p]; break;
+            default: p64 = ((const uint32_t *)f->idx)[p]; break;
+            }
+            p64 += f->bias;
+            vc = p64 < 0 ? 0u : (unsigned)p64;
+            if (vc > f->max_index)
+               vc = f->max_index;
+         }
+         switch (f->index_size) {
+         case 0:
+            WC_PACK_FAST_VERTEX(q, vc);
+            break;
+         case 1:
+            WC_PACK_FAST_VERTEX(((const uint8_t *)f->idx)[q], vc);
+            break;
+         case 2:
+            WC_PACK_FAST_VERTEX(((const uint16_t *)f->idx)[q], vc);
+            break;
+         default:
+            WC_PACK_FAST_VERTEX(((const uint32_t *)f->idx)[q], vc);
+            break;
+         }
+      }
+      return;
+   }
+   switch (f->index_size) {
+   case 0:
+      for (v = 0; v < nv; v++)
+         WC_PACK_FAST_VERTEX(start + v, vi);
+      break;
+   case 1: {
+      const uint8_t *idx = f->idx;
+      for (v = 0; v < nv; v++)
+         WC_PACK_FAST_VERTEX(idx[start + v], vi);
+      break;
+   }
+   case 2: {
+      const uint16_t *idx = f->idx;
+      for (v = 0; v < nv; v++)
+         WC_PACK_FAST_VERTEX(idx[start + v], vi);
+      break;
+   }
+   default: {
+      const uint32_t *idx = f->idx;
+      for (v = 0; v < nv; v++)
+         WC_PACK_FAST_VERTEX(idx[start + v], vi);
+      break;
+   }
+   }
+}
+
 #undef WC_PACK_FAST_VERTEX
 
 /* ABI 1.72: wc_pack_fast_triangles or its packed form; at the end of the file.
@@ -12735,6 +12836,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
+   /* A filled quad list or quad strip packed natively (WC3C_CMD_PRIM_*). */
+   uint32_t nat_class = 0;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -13905,6 +14008,25 @@ probed:
       pf->flat[2] = flat[2]; pf->flat[3] = flat[3];
       pf->flat_shade = flat_replicate && !col_is_constant;
       pf->flat_first = rast->flatshade_first;
+      /*
+       * A filled quad list or quad strip under its own begin header: four
+       * vertices a quad instead of six, two a strip step instead of six.
+       * The fast packer's shape is inside the kernel's n-gon family
+       * (unlit, no texgen) once these hold too: no user-clip or multisample
+       * routine, at most one 2D unit.  A flat quad strip keeps the lists:
+       * its quads share the vertices a replication would rewrite.  Pixels
+       * are byte-identical to the lists (docs/09-geometry-engine.md
+       * section 9.9.6).
+       */
+      if (wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
+          !clip_hw && !wvr->cs.msaa_active && !poly_hw && units <= 1u &&
+          (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
+          draw_one->count >= 4u) {
+         if (info->mode == MESA_PRIM_QUADS)
+            nat_class = WC3C_CMD_PRIM_QUADS;
+         else if (info->mode == MESA_PRIM_QUAD_STRIP && !pf->flat_shade)
+            nat_class = WC3C_CMD_PRIM_QUAD_STRIP;
+      }
    }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
@@ -13986,6 +14108,66 @@ probed:
          return true;
       wildcat_drops.draws_submitted++;
       wildcat_drops.hwtl_triangles += ntris;
+      if (wvr->cs.batching)
+         wildcat_vbuf_mark_native_outputs(wvr);
+      else if (!wildcat_cs_submit(&wvr->cs))
+         wildcat_vbuf_mark_native_outputs(wvr);
+      wildcat_drops.hwtl_draws++;
+      return true;
+   }
+
+   /*
+    * The filled native quads: the vertices in draw order, in packets of at
+    * most 508 (quads) or 510 (a strip, restarting on its last two so every
+    * quad is drawn once).  The quad counts are the validator's (docs
+    * section 8.9.3); a trailing partial quad is dropped, as GL drops it.
+    */
+   if (nat_class) {
+      const bool quads = nat_class == WC3C_CMD_PRIM_QUADS;
+      const unsigned maxv = quads ? 508u : 510u;
+      const unsigned overlap = quads ? 0u : 2u;
+      const unsigned total = draw_one->count -
+                             draw_one->count % (quads ? 4u : 2u);
+      unsigned first = 0, sent = 0;
+
+      while (first + 4u <= total) {
+         const unsigned nv = MIN2(total - first, maxv);
+         int64_t pack_t0;
+         uint32_t *packed;
+
+         if (!wildcat_cs_room_for(&wvr->cs, nv)) {
+            if (wildcat_cs_submit(&wvr->cs))
+               return true;
+            wildcat_vbuf_mark_native_outputs(wvr);
+            if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                                 &fragment))
+               return true;
+            continue;
+         }
+         rgba = wvr->cs.rgba_vertices;
+         stride = wildcat_vbuf_hw_stride(wvr, rgba);
+         packed = wildcat_cs_triangle_payload(&wvr->cs, nv);
+         if (!packed)
+            return true;
+         pack_t0 = os_time_get_nano();
+         pf->stride = stride;
+         pf->rgba = rgba;
+         wc_pack_fast_run(pf, packed, first, nv);
+         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+         wildcat_cs_set_prim_class(&wvr->cs, nat_class);
+         if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
+            wildcat_cs_set_prim_class(&wvr->cs, 0);
+            return true;
+         }
+         wildcat_cs_set_prim_class(&wvr->cs, 0);
+         wildcat_drops.draws_submitted++;
+         sent += nv;
+         first += nv - overlap;
+      }
+      wildcat_drops.hwtl_triangles += ntris;
+      wildcat_drops.pack_fast_triangles += ntris;
+      wildcat_drops.native_quad_draws++;
+      wildcat_drops.native_quad_verts_saved += 3ull * ntris - sent;
       if (wvr->cs.batching)
          wildcat_vbuf_mark_native_outputs(wvr);
       else if (!wildcat_cs_submit(&wvr->cs))
