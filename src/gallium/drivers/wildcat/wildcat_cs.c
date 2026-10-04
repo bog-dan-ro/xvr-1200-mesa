@@ -1432,6 +1432,12 @@ wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim)
 }
 
 void
+wildcat_cs_set_prim_class(struct wildcat_cs *cs, uint32_t prim)
+{
+   cs->prim_class = cs->ngon_supported ? prim : 0;
+}
+
+void
 wildcat_cs_set_cull(struct wildcat_cs *cs, bool enabled, bool cull_front,
                     bool front_ccw)
 {
@@ -2126,6 +2132,7 @@ wildcat_cs_packed_ok(const struct wildcat_cs *cs)
           cs->primitive_raster.primitive == WC3C_PRIMITIVE_TRIANGLES &&
           wildcat_cs_units(cs) <= 1u && !cs->normals &&
           !cs->lighting.enabled && !cs->texgen.enabled && !cs->ngon &&
+          !cs->prim_class &&
           !cs->clip.enabled &&
           !(cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) &&
           cs->cull.polygon_front == WC3C_POLYGON_FILL &&
@@ -2298,6 +2305,33 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                                iva, exec);
          break;
       }
+      return cs->stream.failed ? -1 : 0;
+   }
+
+   /*
+    * A filled native quad list or quad strip: the plain layout under the
+    * class's own begin header (__TCBeginHeaders@00233a1c) and the very
+    * routine a triangle list of this state runs.  The layer above sets the
+    * class only where the triangles would take the plain path below: no
+    * clip or multisample routine, unlit, no texgen, at most one 2D unit.
+    */
+   if (cs->prim_class) {
+      uint32_t floats, iva, exec;
+
+      if (cs->clip.enabled || cs->texgen.enabled ||
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          !wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
+                              &floats, &iva))
+         return -1;
+      exec = wc3c_target_exec_function(&cs->cull,
+                                       cs->texture.enabled || cs->fog_active,
+                                       cs->texture.target);
+      if (cs->prim_class == WC3C_CMD_PRIM_QUADS)
+         wc3c_emit_quads_iva(&cs->stream, vertices, n_vertices, floats, iva,
+                             exec);
+      else
+         wc3c_emit_quad_strip_iva(&cs->stream, vertices, n_vertices, floats,
+                                  iva, exec);
       return cs->stream.failed ? -1 : 0;
    }
 
