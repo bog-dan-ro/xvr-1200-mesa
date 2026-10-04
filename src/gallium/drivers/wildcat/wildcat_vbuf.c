@@ -115,6 +115,7 @@
 #include "util/rounding.h"
 
 #include "wildcat_cs.h"
+#include "wildcat_fence.h"
 #include "wildcat_screen.h"
 #include "wildcat_vbuf.h"
 
@@ -1164,6 +1165,10 @@ static struct {
    /* ABI 1.72: fast-packer triangles sent in a packed layout.  Last, so no
     * counter above moves. */
    unsigned pack_packed_triangles;
+   /* Non-frame flushes: those that only submitted (glFlush and st/mesa's
+    * own) and the glFinish ones that waited for the render-finished point. */
+   unsigned flush_submits;
+   unsigned flush_finishes;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1289,6 +1294,11 @@ static void wildcat_report_drops(void)
                    wildcat_drops.swap_wait_ns / 1e9,
                    wildcat_drops.swap_wait_ns / 1e6 /
                    wildcat_drops.swap_count);
+      if (wildcat_drops.flush_submits || wildcat_drops.flush_finishes)
+         mesa_logw("wildcat: non-frame flushes: %u submitted without a "
+                   "wait, %u finished (glFinish)\n",
+                   wildcat_drops.flush_submits,
+                   wildcat_drops.flush_finishes);
    }
    mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer, %u packed) on the geometry "
              "engine, %u fell back to the draw module, %u dropped for an "
@@ -17389,12 +17399,37 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       else
          wildcat_cs_set_double_buffer(&wvr->cs, false);
       wildcat_drops.last_frame_end = os_time_get_nano();
-   } else {
-      {
-         int64_t t0 = os_time_get_nano();
+   } else if (flags & PIPE_FLUSH_HINT_FINISH) {
+      /* glFinish: st_finish() waits on the fence it gets back, so reach the
+       * render-finished point here and hand back softpipe's signalled one. */
+      int64_t t0 = os_time_get_nano();
 
-         wildcat_cs_finish(&wvr->cs);
-         wildcat_drops.finish_ns += os_time_get_nano() - t0;
+      wildcat_cs_finish(&wvr->cs);
+      wildcat_drops.finish_ns += os_time_get_nano() - t0;
+      wildcat_drops.flush_finishes++;
+   } else {
+      /*
+       * glFlush, and every flush st/mesa makes for itself: submit the batch
+       * and do not wait.  The vendor's glFlush waits for nothing but the
+       * request buffer it is about to reuse (docs section 8.15.1).  A CPU
+       * access that needs finished pixels drains its own way: every
+       * readback runs wildcat_cs_finish() first.  A fence asked for here is
+       * a real one, and waiting on it issues the FINISH.  The submit's time
+       * is the cs's own DRAW clock.
+       */
+      (void)wildcat_cs_flush(&wvr->cs);
+      wildcat_drops.flush_submits++;
+      if (fence && wvr->cs.render_pending) {
+         struct pipe_fence_handle *f =
+            wildcat_fence_create(pipe->screen, wvr->cs.last_draw_seq);
+
+         if (f) {
+            /* Replaces softpipe's constant fence, which holds no
+             * reference. */
+            *fence = f;
+         } else {
+            wildcat_cs_finish(&wvr->cs);
+         }
       }
    }
    wildcat_vbuf_tex_reap_unused(wvr);
