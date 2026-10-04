@@ -3186,7 +3186,7 @@ static int
 wildcat_cs_render_target_select(struct wildcat_cs *cs, bool offscreen,
                                 uint32_t width, uint32_t height)
 {
-   uint32_t cookie = 0;
+   uint32_t cookie = 0, old_cookie = cs->render_target_cookie;
 
    if (!offscreen) {
       /* There is no display target for a render node to go back to; dropping
@@ -3210,17 +3210,22 @@ wildcat_cs_render_target_select(struct wildcat_cs *cs, bool offscreen,
     */
    if (cs->render_target_cookie && cs->render_target_rebind &&
        cs->target_width == width && cs->target_height == height) {
-      cs->render_target_rebind = false;
       if (!wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_BIND,
-                                       cs->render_target_cookie, 0, 0, NULL))
+                                       cs->render_target_cookie, 0, 0, NULL)) {
+         cs->render_target_rebind = false;
          return 0;
+      }
       /* It would not take; fall through and build a fresh one. */
       mesa_logw("wildcat: RENDER_TARGET/BIND %ux%u after invalidation failed: "
                 "%s\n", width, height, strerror(errno));
    }
-   cs->render_target_rebind = false;
-
-   wildcat_cs_render_target_release(cs);
+   /*
+    * BIND replaces this file's previous binding.  Keep it until the new one
+    * succeeds: UNBIND would select the display target between private windows,
+    * draining the compositor's work and waiting for its pending presentation.
+    * Direct replacement also leaves the old target available if CREATE/BIND
+    * fails.  The caller already finished rendering to it before this switch.
+    */
    if (wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_CREATE, 0,
                                    width, height, &cookie)) {
       mesa_logw("wildcat: RENDER_TARGET/CREATE %ux%u failed: %s\n",
@@ -3236,6 +3241,10 @@ wildcat_cs_render_target_select(struct wildcat_cs *cs, bool offscreen,
       return -1;
    }
    cs->render_target_cookie = cookie;
+   cs->render_target_rebind = false;
+   if (old_cookie)
+      (void)wildcat_cs_render_target_op(cs, DRM_WILDCAT_RENDER_TARGET_DESTROY,
+                                        old_cookie, 0, 0, NULL);
    return 0;
 }
 
