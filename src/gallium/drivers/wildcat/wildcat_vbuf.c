@@ -596,9 +596,13 @@ struct wc_pack_fast {
    unsigned index_size;		/* 0, 1, 2 or 4 */
    unsigned start, max_index, stride;
    int bias;
-   unsigned col_mode;		/* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4 */
+   /* 0 flat, 1 RGBA8, 2 BGRA8, 3 float4, 4 float4 clamped, 5 float3,
+    * 6 float3 clamped (alpha 1). */
+   unsigned col_mode;
    bool rgba;
    bool pos_2d;			/* R32G32_FLOAT position: z packs as 0 */
+   bool flat_shade;		/* GL_FLAT: the provoking vertex's colour */
+   bool flat_first;		/* ...under the first-vertex convention */
    float flat[4];
 };
 
@@ -12332,7 +12336,42 @@ wildcat_pack_fast_enabled(void)
    return cached;
 }
 
-#define WC_PACK_FAST_VERTEX(RESOLVE)                                        \
+/*
+ * Who clamps a vertex colour to [0,1] (GL_CLAMP_VERTEX_COLOR).
+ *
+ * The engine does, per vertex and before interpolation, on every routine
+ * glwcclamp measured: 0x10 plain and textured, 0x1a/0x1b culled, the
+ * textured fog output, two units' 0x20/0x22, user clip 0x24, and the STR
+ * routine 0x20 of a 3D unit (docs/09-geometry-engine.md section 9.10.6).
+ * The vendor never clamps on the host either: __TCColor4f_RGB@0013479c
+ * copies the floats verbatim.  So the host clamp stays only where the
+ * routine was not measured.
+ *
+ *   WILDCAT_COLOR_CLAMP unset or 2   that rule
+ *   WILDCAT_COLOR_CLAMP=1            always clamp on the host (the old way)
+ *   WILDCAT_COLOR_CLAMP=0            never: what glwcclamp runs to see the
+ *                                    engine's own answer
+ */
+static unsigned
+wildcat_color_clamp_mode(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = (int)debug_get_num_option("WILDCAT_COLOR_CLAMP", 2);
+   return (unsigned)cached;
+}
+
+/* The general loop's clamp, as two single-sided selects (conditional moves
+ * on sparc, no fcc branch; see col_needs_clamp in wildcat_hwtl_draw). */
+static inline float
+wc_clamp01(float v)
+{
+   v = v < 0.0f ? 0.0f : v;
+   return v > 1.0f ? 1.0f : v;
+}
+
+#define WC_PACK_FAST_VERTEX(RESOLVE, CVI)                                   \
    do {                                                                     \
       uint32_t *o = &packed[n * stride];                                    \
       int64_t v64 = (int64_t)(RESOLVE) + f->bias;                           \
@@ -12361,7 +12400,7 @@ wildcat_pack_fast_enabled(void)
             wildcat_pack_float(&o[base + 3], f->flat[3]);                   \
          break;                                                             \
       case 1: {                                                             \
-         const uint8_t *cp = f->col_base + (size_t)vi * f->col_stride;      \
+         const uint8_t *cp = f->col_base + (size_t)(CVI) * f->col_stride;      \
          wildcat_pack_float(&o[base + 0], wc_hwtl_unorm8[cp[0]]);           \
          wildcat_pack_float(&o[base + 1], wc_hwtl_unorm8[cp[1]]);           \
          wildcat_pack_float(&o[base + 2], wc_hwtl_unorm8[cp[2]]);           \
@@ -12370,7 +12409,7 @@ wildcat_pack_fast_enabled(void)
          break;                                                             \
       }                                                                     \
       case 2: {                                                             \
-         const uint8_t *cp = f->col_base + (size_t)vi * f->col_stride;      \
+         const uint8_t *cp = f->col_base + (size_t)(CVI) * f->col_stride;      \
          wildcat_pack_float(&o[base + 0], wc_hwtl_unorm8[cp[2]]);           \
          wildcat_pack_float(&o[base + 1], wc_hwtl_unorm8[cp[1]]);           \
          wildcat_pack_float(&o[base + 2], wc_hwtl_unorm8[cp[0]]);           \
@@ -12378,14 +12417,44 @@ wildcat_pack_fast_enabled(void)
             wildcat_pack_float(&o[base + 3], wc_hwtl_unorm8[cp[3]]);        \
          break;                                                             \
       }                                                                     \
-      default: {                                                            \
+      case 3: {                                                             \
          const float *cp = (const float *)(f->col_base +                    \
-                                           (size_t)vi * f->col_stride);     \
+                                           (size_t)(CVI) * f->col_stride);   \
          wildcat_pack_float(&o[base + 0], cp[0]);                           \
          wildcat_pack_float(&o[base + 1], cp[1]);                           \
          wildcat_pack_float(&o[base + 2], cp[2]);                           \
          if (f->rgba)                                                       \
             wildcat_pack_float(&o[base + 3], cp[3]);                        \
+         break;                                                             \
+      }                                                                     \
+      case 4: {                                                             \
+         const float *cp = (const float *)(f->col_base +                    \
+                                           (size_t)(CVI) * f->col_stride);   \
+         wildcat_pack_float(&o[base + 0], wc_clamp01(cp[0]));               \
+         wildcat_pack_float(&o[base + 1], wc_clamp01(cp[1]));               \
+         wildcat_pack_float(&o[base + 2], wc_clamp01(cp[2]));               \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], wc_clamp01(cp[3]));            \
+         break;                                                             \
+      }                                                                     \
+      case 5: {                                                             \
+         const float *cp = (const float *)(f->col_base +                    \
+                                           (size_t)(CVI) * f->col_stride);   \
+         wildcat_pack_float(&o[base + 0], cp[0]);                           \
+         wildcat_pack_float(&o[base + 1], cp[1]);                           \
+         wildcat_pack_float(&o[base + 2], cp[2]);                           \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], 1.0f);                         \
+         break;                                                             \
+      }                                                                     \
+      default: {                                                            \
+         const float *cp = (const float *)(f->col_base +                    \
+                                           (size_t)(CVI) * f->col_stride);   \
+         wildcat_pack_float(&o[base + 0], wc_clamp01(cp[0]));               \
+         wildcat_pack_float(&o[base + 1], wc_clamp01(cp[1]));               \
+         wildcat_pack_float(&o[base + 2], wc_clamp01(cp[2]));               \
+         if (f->rgba)                                                       \
+            wildcat_pack_float(&o[base + 3], 1.0f);                         \
          break;                                                             \
       }                                                                     \
       }                                                                     \
@@ -12411,7 +12480,7 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
          unsigned seq[3], c;
          wc_hwtl_triangle(mode, first_tri + t, seq);
          for (c = 0; c < 3; c++)
-            WC_PACK_FAST_VERTEX(start + seq[c]);
+            WC_PACK_FAST_VERTEX(start + seq[c], vi);
       }
       break;
    case 1: {
@@ -12420,7 +12489,7 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
          unsigned seq[3], c;
          wc_hwtl_triangle(mode, first_tri + t, seq);
          for (c = 0; c < 3; c++)
-            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]], vi);
       }
       break;
    }
@@ -12430,7 +12499,7 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
          unsigned seq[3], c;
          wc_hwtl_triangle(mode, first_tri + t, seq);
          for (c = 0; c < 3; c++)
-            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]], vi);
       }
       break;
    }
@@ -12440,10 +12509,64 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
          unsigned seq[3], c;
          wc_hwtl_triangle(mode, first_tri + t, seq);
          for (c = 0; c < 3; c++)
-            WC_PACK_FAST_VERTEX(idx[start + seq[c]]);
+            WC_PACK_FAST_VERTEX(idx[start + seq[c]], vi);
       }
       break;
    }
+   }
+}
+
+
+/*
+ * GL_FLAT by replication, the general loop's rule (the flat block in
+ * wildcat_hwtl_draw): the provoking vertex's colour at every corner of its
+ * triangle.  Resolved once per triangle; unlit only, so there is no normal
+ * to carry.  Its own loop so the smooth ones above stay as they were.
+ */
+static void
+wc_pack_fast_triangles_flat(const struct wc_pack_fast *f, enum mesa_prim mode,
+                            uint32_t *packed, unsigned first_tri,
+                            unsigned ntris)
+{
+   const unsigned base = f->tex_base ? (f->tex2_base ? 4u : 2u) : 0u;
+   const unsigned stride = f->stride, pos_off = f->stride - 3u;
+   const unsigned start = f->start;
+   unsigned n = 0, t;
+
+   for (t = 0; t < ntris; t++) {
+      unsigned seq[3], c, p, vc;
+      int64_t p64;
+
+      wc_hwtl_triangle(mode, first_tri + t, seq);
+      p = start + wc_hwtl_provoking(mode, first_tri + t, f->flat_first);
+      switch (f->index_size) {
+      case 0: p64 = p; break;
+      case 1: p64 = ((const uint8_t *)f->idx)[p]; break;
+      case 2: p64 = ((const uint16_t *)f->idx)[p]; break;
+      default: p64 = ((const uint32_t *)f->idx)[p]; break;
+      }
+      p64 += f->bias;
+      vc = p64 < 0 ? 0u : (unsigned)p64;
+      if (vc > f->max_index)
+         vc = f->max_index;
+      for (c = 0; c < 3; c++) {
+         unsigned q = start + seq[c];
+
+         switch (f->index_size) {
+         case 0:
+            WC_PACK_FAST_VERTEX(q, vc);
+            break;
+         case 1:
+            WC_PACK_FAST_VERTEX(((const uint8_t *)f->idx)[q], vc);
+            break;
+         case 2:
+            WC_PACK_FAST_VERTEX(((const uint16_t *)f->idx)[q], vc);
+            break;
+         default:
+            WC_PACK_FAST_VERTEX(((const uint32_t *)f->idx)[q], vc);
+            break;
+         }
+      }
    }
 }
 
@@ -13716,7 +13839,10 @@ probed:
     * `bench -c 0` put one `fbule,pn` at 8.9% of wildcat_hwtl_draw.
     */
    col_needs_clamp = rast->clamp_vertex_color && !col_is_constant && !lit &&
-      !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format));
+      !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format)) &&
+      (wildcat_color_clamp_mode() == 1 ||
+       (wildcat_color_clamp_mode() == 2 &&
+        (wvr->cs.msaa_active || poly_hw || ngon_hw || texgen_codes)));
    for (i = 0; i < 2; i++) {
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
          (tex[i].linear && !tex[i].two && wc_hwtl_is_identity(&tex[i]));
@@ -13732,17 +13858,21 @@ probed:
          wvr->tex_t_scale[i] == 1.0f && wvr->tex_t_bias[i] == 0.0f;
    }
    /* The fast packer's shape (see wc_pack_fast_triangles): proved once. */
+   /* GL_FLAT replication rides along unlit (wc_pack_fast_triangles_flat):
+    * there is no normal to replicate. */
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
-      !flat_replicate &&
       !pos_eye && !wvr->bitmap_alpha_carrier &&
-      !col_needs_clamp && !ngon_hw &&
+      !ngon_hw &&
       (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT || pos_is_2d) &&
       pos_attr.aligned &&
+      /* A float colour carries its clamp into the fast loop (col_mode 4
+       * and 6); the unorm8 ones never need it. */
       (col_is_constant ||
        (col_is_passthrough &&
         (col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
          col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ||
-         (col_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT &&
+         ((col_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT ||
+           col_attr.format == PIPE_FORMAT_R32G32B32_FLOAT) &&
           col_attr.aligned)))) &&
       ((!textured && texcoords == 0) ||
        (textured && units == 1 && tex_fast2f[0] && tex_attr[0].aligned &&
@@ -13758,7 +13888,10 @@ probed:
       pf->col_stride = col_is_constant ? 0 : col_attr.stride;
       pf->col_mode = col_is_constant ? 0u :
          col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ? 1u :
-         col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ? 2u : 3u;
+         col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM ? 2u :
+         col_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT ?
+            (col_needs_clamp ? 4u : 3u) :
+            (col_needs_clamp ? 6u : 5u);
       pf->pos_base = pos_attr.base;
       pf->pos_stride = pos_attr.stride;
       pf->pos_2d = pos_is_2d;
@@ -13770,6 +13903,8 @@ probed:
       pf->max_index = max_index;
       pf->flat[0] = flat[0]; pf->flat[1] = flat[1];
       pf->flat[2] = flat[2]; pf->flat[3] = flat[3];
+      pf->flat_shade = flat_replicate && !col_is_constant;
+      pf->flat_first = rast->flatshade_first;
    }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
@@ -17916,7 +18051,7 @@ static uint32_t
 wc_pack_fast_packed_layout(const struct wildcat_vbuf_render *wvr,
                            const struct wc_pack_fast *f)
 {
-   if ((f->col_mode != 1 && f->col_mode != 2) || f->tex2_base ||
+   if ((f->col_mode != 1 && f->col_mode != 2) || f->tex2_base || f->flat_shade ||
        !wildcat_cs_packed_ok(&wvr->cs))
       return 0;
    return WILDCAT_CS_PACKED_COLOR |
@@ -17937,6 +18072,8 @@ wc_pack_fast_dispatch(const struct wc_pack_fast *f, enum mesa_prim mode,
       wvr->cs.packed = layout;
       wc_pack_fast_packed_triangles(f, layout, mode, packed, first_tri, ntris);
       wildcat_drops.pack_packed_triangles += ntris;
+   } else if (f->flat_shade) {
+      wc_pack_fast_triangles_flat(f, mode, packed, first_tri, ntris);
    } else {
       wc_pack_fast_triangles(f, mode, packed, first_tri, ntris);
    }
