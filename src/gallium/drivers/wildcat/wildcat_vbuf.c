@@ -1029,6 +1029,13 @@ struct wildcat_vbuf_render {
    bool warned_depth;
    bool warned_fragment;
 
+   /* Where wildcat_vbuf_tex_find last found a resource: a hint, verified
+    * against the full key like any slot, indexed by a hash of the resource
+    * (or shared object).  A stale one costs the scan, never a wrong hit.
+    * Last in the struct: placed before tex_cache it moved every hot field
+    * after it and glwcscene, which never looks a texture up, ran 4-8% more
+    * cycles for the same instructions. */
+   uint16_t tex_hint[256];
 };
 
 /*
@@ -4666,30 +4673,15 @@ wildcat_tex_slots(void)
    return (unsigned)cached;
 }
 
-static struct wildcat_tex_entry *
-wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
-                      const struct pipe_sampler_view *view,
-                      unsigned mirror_axes, enum wildcat_tex_mode mode,
-                      uint32_t src_gem)
+static inline bool
+wildcat_vbuf_tex_matches(const struct wildcat_tex_entry *e,
+                         const struct pipe_sampler_view *view,
+                         unsigned mirror_axes, enum wildcat_tex_mode mode,
+                         uint32_t src_gem, const unsigned swizzle[4])
 {
-   const unsigned swizzle[4] = {
-      view ? view->swizzle_r : 0,
-      view ? view->swizzle_g : 0,
-      view ? view->swizzle_b : 0,
-      view ? view->swizzle_a : 0,
-   };
-
-   for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
-      struct wildcat_tex_entry *e = &wvr->tex_cache[i];
-
-      if (!view) {
-         if (!e->res)
-            return e;
-         continue;
-      }
-      /* An engine-copied entry is identified by the shared object it was
-       * filled from; see wildcat_tex_entry::src_gem. */
-      if ((src_gem ? e->src_gem == src_gem : e->res == view->texture) &&
+   /* An engine-copied entry is identified by the shared object it was
+    * filled from; see wildcat_tex_entry::src_gem. */
+   return (src_gem ? e->src_gem == src_gem : e->res == view->texture) &&
           e->view_target == view->target &&
           e->view_format == view->format &&
           e->first_level == view->u.tex.first_level &&
@@ -4698,8 +4690,51 @@ wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
           e->last_layer == view->u.tex.last_layer &&
           e->mirror_axes == mirror_axes &&
           e->mode == mode &&
-          !memcmp(e->swizzle, swizzle, sizeof(swizzle)))
+          !memcmp(e->swizzle, swizzle, 4 * sizeof(swizzle[0]));
+}
+
+/*
+ * The resident entry for `view`, or (view NULL) a free slot.
+ *
+ * Every texture sync asks, so this ran a linear scan of up to 1024 slots per
+ * draw and unit: 2.4-3% of a Quake III frame (perf, 2026-10-04), whose ~380
+ * resident textures put a typical hit hundreds of slots deep.  The hint
+ * table answers the steady state with one comparison.
+ */
+static struct wildcat_tex_entry *
+wildcat_vbuf_tex_find(struct wildcat_vbuf_render *wvr,
+                      const struct pipe_sampler_view *view,
+                      unsigned mirror_axes, enum wildcat_tex_mode mode,
+                      uint32_t src_gem)
+{
+   const unsigned slots = wildcat_tex_slots();
+   unsigned swizzle[4], h, i;
+   uintptr_t key;
+
+   if (!view) {
+      for (i = 0; i < slots; i++)
+         if (!wvr->tex_cache[i].res)
+            return &wvr->tex_cache[i];
+      return NULL;
+   }
+   swizzle[0] = view->swizzle_r;
+   swizzle[1] = view->swizzle_g;
+   swizzle[2] = view->swizzle_b;
+   swizzle[3] = view->swizzle_a;
+   key = src_gem ? (uintptr_t)src_gem : (uintptr_t)view->texture;
+   h = (unsigned)((key >> 4) ^ (key >> 12) ^ (key >> 20)) &
+       (ARRAY_SIZE(wvr->tex_hint) - 1u);
+   i = wvr->tex_hint[h];
+   if (i < slots &&
+       wildcat_vbuf_tex_matches(&wvr->tex_cache[i], view, mirror_axes, mode,
+                                src_gem, swizzle))
+      return &wvr->tex_cache[i];
+   for (i = 0; i < slots; i++) {
+      if (wildcat_vbuf_tex_matches(&wvr->tex_cache[i], view, mirror_axes,
+                                   mode, src_gem, swizzle)) {
+         wvr->tex_hint[h] = (uint16_t)i;
          return &wvr->tex_cache[i];
+      }
    }
    return NULL;
 }
