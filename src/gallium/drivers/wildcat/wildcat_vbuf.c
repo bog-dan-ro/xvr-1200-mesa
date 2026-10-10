@@ -1013,6 +1013,8 @@ struct wildcat_vbuf_render {
     * can never disagree about whether this program's fog is expressible.
     */
    bool fog_ok;
+   /* Why fog_ok is false for this fogged draw (wc_fog_reason_note). */
+   const char *fog_decline;
    /*
     * ABI 1.32: the modelview the fog gate recovered for this draw, in stream
     * order.  Valid only while fog_ok; armed on the command stream just before
@@ -1218,6 +1220,34 @@ static const char *wc_hwtl_reason_str[WC_HWTL_REASONS];
 static unsigned wc_hwtl_reason_count[WC_HWTL_REASONS];
 static unsigned wc_hwtl_reason_n;
 static unsigned wc_hwtl_reason_other;
+
+/*
+ * Why a fogged draw went to softpipe, keyed the same way: the fog gate in
+ * wildcat_draw_vbo names the first test that failed -- the program, the fog
+ * parameters, the modelview -- or the geometry path's own decline, whose
+ * reason is in the hardware T&L census above.  The `fog=` divert counter says
+ * how many; this says which wall each one hit.
+ */
+enum { WC_FOG_REASONS = 8 };
+static const char *wc_fog_reason_str[WC_FOG_REASONS];
+static unsigned wc_fog_reason_count[WC_FOG_REASONS];
+static unsigned wc_fog_reason_n;
+
+static void
+wc_fog_reason_note(const char *reason)
+{
+   unsigned i;
+
+   for (i = 0; i < wc_fog_reason_n; i++)
+      if (wc_fog_reason_str[i] == reason) {
+         wc_fog_reason_count[i]++;
+         return;
+      }
+   if (wc_fog_reason_n < WC_FOG_REASONS) {
+      wc_fog_reason_str[wc_fog_reason_n] = reason;
+      wc_fog_reason_count[wc_fog_reason_n++] = 1;
+   }
+}
 
 /* The CPU fixed-function T&L executor's counters; see wc_ffl below. */
 static unsigned wc_ffl_runs, wc_ffl_verts, wc_ffl_poisoned;
@@ -1443,6 +1473,9 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_owned_color,
                 wildcat_drops.soft_owned_depth,
                 wildcat_drops.soft_fog_declined);
+   for (unsigned fi = 0; fi < wc_fog_reason_n; fi++)
+      mesa_logw("wildcat:   fog divert %u x: %s\n", wc_fog_reason_count[fi],
+                wc_fog_reason_str[fi]);
    if (wildcat_drops.push_color || wildcat_drops.push_color_failed ||
        wildcat_drops.push_depth || wildcat_drops.push_depth_failed)
       mesa_logw("wildcat: pushed back after a divert: colour %u (%u failed), "
@@ -2789,6 +2822,37 @@ wildcat_lighting_complex_enabled(void)
    return v;
 }
 
+/*
+ * ABI 1.74: fog beside lighting on the engine.  WILDCAT_LIT_FOG=0 is the
+ * A/B: the lit fogged draw then declines the geometry path and, because fog
+ * cannot survive the draw module, diverts to softpipe as it did before.
+ */
+static bool
+wildcat_lit_fog_enabled(void)
+{
+   static int v = -1;
+
+   if (v < 0) {
+      const char *e = getenv("WILDCAT_LIT_FOG");
+
+      v = !e || !*e || *e != '0';
+   }
+   return v;
+}
+
+/*
+ * The modelview a lit fogged draw sends when the packer already hands the
+ * engine EYE-space positions (wildcat_vbuf_read_lighting's pos_eye form):
+ * the engine's fog distance is (modelview x vertex).z, and the vertex is
+ * eye-space, so the register must be the identity.
+ */
+static const float wc_fog_identity_mv[16] = {
+   1.0f, 0.0f, 0.0f, 0.0f,
+   0.0f, 1.0f, 0.0f, 0.0f,
+   0.0f, 0.0f, 1.0f, 0.0f,
+   0.0f, 0.0f, 0.0f, 1.0f,
+};
+
 /* Ask the command-stream layer rather than restating its rule: it owns the
  * "four coordinate floats for two units" answer, and a second copy here is what
  * would drift. */
@@ -3120,8 +3184,24 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  *   MOV OUT.w, sample.w; END
  *
  * primary is either a constant (glColor outside glBegin) or COLOR[0]
- * (glColor inside it).  Nothing else is accepted: different texture
- * environments, base formats, samplers or fog modes remain software draws.
+ * (glColor inside it).
+ *
+ * Over an RGB (or LUMINANCE) texture st/mesa emits the RGB arm of the same
+ * GL_MODULATE, exactly as it does unfogged (wildcat_vbuf_texenv_program's
+ * table): the product is masked to .xyz and the alpha comes from the primary
+ * colour.  Dumped from planet_asteroid_belt_bench's lit, textured, fogged
+ * sphere (SOFTPIPE_DEBUG=fs, an RGB planet texture):
+ *
+ *   MOV TEMP[0], IN[2].xyxw ; TXP TEMP[0], TEMP[0], SAMP[0], 2D
+ *   MUL TEMP[0].xyz, TEMP[0], IN[0]
+ *   MAD_SAT TEMP[1].x, |IN[1].xxxx|, CONST[0][1].xxxx, CONST[0][1].yxxx
+ *   LRP OUT[0].xyz, TEMP[1].xxxx, TEMP[0].xyzx, CONST[0][0].xyzx
+ *   MOV OUT[0].w, IN[0].xxxw ; END
+ *
+ * The arm is reported in `base_rgb`, and the texture block then takes the
+ * (GL_MODULATE, RGB) pair the unfogged reader would.  Nothing else is
+ * accepted: different texture environments, base formats, samplers or fog
+ * modes remain software draws.
  */
 
 static bool
@@ -3181,7 +3261,7 @@ wildcat_vbuf_textured_fog_program(
    unsigned instruction = 0;
    int color_in = -1, fog_in = -1, tex_in = -1;
    int sample_temp = -1, fog_temp = -1;
-   bool match = true, direct = false;
+   bool match = true, direct = false, rgb_arm = false;
 
    if (info->processor != MESA_SHADER_FRAGMENT ||
        (info->num_inputs != 2 && info->num_inputs != 3) ||
@@ -3328,10 +3408,15 @@ wildcat_vbuf_textured_fog_program(
          }
          break;
       case 2:
+         /* Unmasked: the RGBA arm, alpha multiplied in.  Masked .xyz: the
+          * RGB arm, whose alpha the MOV below takes from the primary. */
+         rgb_arm = wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                      sample_temp, TGSI_WRITEMASK_XYZ);
          match = op->Opcode == TGSI_OPCODE_MUL && !op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 2 &&
-                 wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
-                                    sample_temp, TGSI_WRITEMASK_XYZW) &&
+                 (rgb_arm ||
+                  wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                                     sample_temp, TGSI_WRITEMASK_XYZW)) &&
                  wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
                                     sample_temp, TGSI_SWIZZLE_X,
                                     TGSI_SWIZZLE_Y, TGSI_SWIZZLE_Z,
@@ -3406,10 +3491,21 @@ wildcat_vbuf_textured_fog_program(
                  op->NumDstRegs == 1 && op->NumSrcRegs == 1 &&
                  wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_OUTPUT, 0,
                                     TGSI_WRITEMASK_W) &&
-                 wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
-                                    sample_temp, TGSI_SWIZZLE_X,
-                                    TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
-                                    TGSI_SWIZZLE_W);
+                 (!rgb_arm ?
+                  wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY,
+                                     sample_temp, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_W) :
+                  color_in >= 0 ?
+                  wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_INPUT,
+                                     color_in, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                     TGSI_SWIZZLE_W) :
+                  (out->frag_color_slot >= 0 &&
+                   wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_CONSTANT,
+                                      out->frag_color_slot, TGSI_SWIZZLE_X,
+                                      TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                                      TGSI_SWIZZLE_W)));
          break;
       case 6:
          match = op->Opcode == TGSI_OPCODE_END && !op->Saturate &&
@@ -3421,6 +3517,7 @@ wildcat_vbuf_textured_fog_program(
       }
    }
    tgsi_parse_free(&parse);
+   out->base_rgb = rgb_arm;
    return match && instruction == 7 && out->params_slot >= 0 &&
           out->fog_color_slot >= 0 &&
           (color_in >= 0 || out->frag_color_slot >= 0) &&
@@ -3689,6 +3786,7 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
    unsigned instruction = 0;
+   int fog_in = -1, color_in = -1;
    bool match = true;
 
    if (!fs || !fs->tokens)
@@ -3702,10 +3800,20 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
       return wildcat_vbuf_two_unit_fog_program(fs, out);
    if (info->samplers_declared)
       return wildcat_vbuf_textured_fog_program(fs, out);
+   /*
+    * The untextured shape, in both colour forms: the fragment colour is a
+    * CONSTANT (glColor outside glBegin -- matrix_square_rotating's dump
+    * above, one FOG input) or the COLOR[0] VARYING (glColor inside glBegin,
+    * or any LIT draw, whose colour is the vertex program's -- glwcfog's lit
+    * arm dumped exactly the LRP below with IN[color].xyzx and OUT.w from
+    * IN[color].xxxw, two inputs).  Only the LRP's second operand and the
+    * alpha MOV's source differ.
+    */
    if (info->processor != MESA_SHADER_FRAGMENT ||
-       info->num_inputs != 1 || info->num_outputs != 1 ||
-       info->input_semantic_name[0] != TGSI_SEMANTIC_FOG ||
+       (info->num_inputs != 1 && info->num_inputs != 2) ||
+       info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->output_semantic_index[0] != 0 ||
        info->samplers_declared != 0 ||
        info->immediate_count != 0 || info->uses_kill ||
        info->writes_z ||
@@ -3714,6 +3822,21 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
        info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
        info->opcode_count[TGSI_OPCODE_MOV] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
+      return false;
+   {
+      unsigned i;
+
+      for (i = 0; i < info->num_inputs; i++) {
+         if (info->input_semantic_name[i] == TGSI_SEMANTIC_FOG && fog_in < 0)
+            fog_in = (int)i;
+         else if (info->input_semantic_name[i] == TGSI_SEMANTIC_COLOR &&
+                  info->input_semantic_index[i] == 0 && color_in < 0)
+            color_in = (int)i;
+         else
+            return false;
+      }
+   }
+   if (fog_in < 0)
       return false;
 
    out->params_slot = -1;
@@ -3742,7 +3865,7 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Dst[0].Register.Index == 0 &&
                  inst->Src[0].Register.File == TGSI_FILE_INPUT &&
-                 inst->Src[0].Register.Index == 0 &&
+                 inst->Src[0].Register.Index == fog_in &&
                  inst->Src[0].Register.Absolute &&
                  inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
                  inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
@@ -3757,7 +3880,8 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
             out->params_slot = inst->Src[1].Register.Index;
          break;
       case 1:
-         /* OUT.xyz = lerp(f, fragment colour, fog colour) */
+         /* OUT.xyz = lerp(f, fragment colour, fog colour); the fragment
+          * colour is the constant or the COLOR[0] varying. */
          match = op->Opcode == TGSI_OPCODE_LRP && !op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
                  inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
@@ -3766,7 +3890,10 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
                  inst->Src[0].Register.File == TGSI_FILE_TEMPORARY &&
                  inst->Src[0].Register.Index == 0 &&
                  inst->Src[0].Register.SwizzleX == TGSI_SWIZZLE_X &&
-                 inst->Src[1].Register.File == TGSI_FILE_CONSTANT &&
+                 (color_in >= 0 ?
+                  (inst->Src[1].Register.File == TGSI_FILE_INPUT &&
+                   inst->Src[1].Register.Index == color_in) :
+                  inst->Src[1].Register.File == TGSI_FILE_CONSTANT) &&
                  inst->Src[2].Register.File == TGSI_FILE_CONSTANT &&
                  inst->Src[1].Register.SwizzleX == TGSI_SWIZZLE_X &&
                  inst->Src[1].Register.SwizzleY == TGSI_SWIZZLE_Y &&
@@ -3775,9 +3902,11 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
                  inst->Src[2].Register.SwizzleY == TGSI_SWIZZLE_Y &&
                  inst->Src[2].Register.SwizzleZ == TGSI_SWIZZLE_Z &&
                  !inst->Src[1].Register.Negate &&
+                 !inst->Src[1].Register.Absolute &&
                  !inst->Src[2].Register.Negate;
          if (match) {
-            out->frag_color_slot = inst->Src[1].Register.Index;
+            if (color_in < 0)
+               out->frag_color_slot = inst->Src[1].Register.Index;
             out->fog_color_slot = inst->Src[2].Register.Index;
          }
          break;
@@ -3788,8 +3917,13 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
                  inst->Dst[0].Register.File == TGSI_FILE_OUTPUT &&
                  inst->Dst[0].Register.Index == 0 &&
                  inst->Dst[0].Register.WriteMask == TGSI_WRITEMASK_W &&
-                 inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
-                 inst->Src[0].Register.Index == out->frag_color_slot &&
+                 (color_in >= 0 ?
+                  (inst->Src[0].Register.File == TGSI_FILE_INPUT &&
+                   inst->Src[0].Register.Index == color_in) :
+                  (inst->Src[0].Register.File == TGSI_FILE_CONSTANT &&
+                   inst->Src[0].Register.Index == out->frag_color_slot)) &&
+                 !inst->Src[0].Register.Negate &&
+                 !inst->Src[0].Register.Absolute &&
                  inst->Src[0].Register.SwizzleW == TGSI_SWIZZLE_W;
          break;
       case 3:
@@ -3802,7 +3936,12 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
    }
    tgsi_parse_free(&parse);
    return match && instruction == 4 && out->params_slot >= 0 &&
-          out->fog_color_slot >= 0 && out->frag_color_slot >= 0;
+          out->fog_color_slot >= 0 &&
+          (color_in >= 0 || out->frag_color_slot >= 0) &&
+          out->params_slot != out->fog_color_slot &&
+          (out->frag_color_slot < 0 ||
+           (out->frag_color_slot != out->params_slot &&
+            out->frag_color_slot != out->fog_color_slot));
 }
 
 /*
@@ -8367,6 +8506,18 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    if (!texenv_ok)
       env_mode = WC3C_TEXENV_MODULATE;
    /*
+    * A fog-tailed program carries its environment inside the fog matcher's
+    * shape, which enforced GL_MODULATE.  Its RGB arm (the product masked to
+    * .xyz, the alpha from the primary colour) names the base format exactly
+    * as the unfogged reader's MODULATE RGB/L arm does, so it takes the same
+    * (GL_MODULATE, RGB) pair rather than the base the sampler view suggests.
+    */
+   const bool fog_base_rgb = !texenv_ok && wvr->fog_ok &&
+                             !wvr->fog_prog.two_unit && wvr->fog_prog.base_rgb;
+
+   if (fog_base_rgb)
+      base_format = WC3C_TEX_BASE_RGB;
+   /*
     * The single-unit dump, and why it is not the same as the UNHANDLED one.
     *
     * A lone sampler is always "expressible", so it never reaches that dump --
@@ -8406,8 +8557,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
       }
    }
    if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0], env_mode,
-                                       texenv_ok && !texenv.base_format_from_view ?
-                                          &base_format : NULL,
+                                       (texenv_ok && !texenv.base_format_from_view) ||
+                                       fog_base_rgb ? &base_format : NULL,
                                        env_color, true)) {
       wildcat_cs_disable_texture(&wvr->cs);
       return;
@@ -10498,6 +10649,7 @@ wildcat_native_quads_enabled(void)
 static bool
 wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                            const float *c, unsigned nvec4, bool complex_ok,
+                           bool fog_eye_form,
                            struct wc3c_lighting_state *out,
                            float nm_out[9], unsigned *normal_mode,
                            float mv_out[12], float mvi_out[12],
@@ -10576,12 +10728,28 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
        */
       bool obj_ok = true, have_mv = true;
       unsigned r;
+      /*
+       * ABI 1.74: under FOG the engine's modelview register carries the
+       * real modelview (its fog distance is eye z), so the isotropic trick
+       * -- object-space lights with the engine's matrices at identity --
+       * is only safe for lights the engine takes as DIRECTIONS.  A
+       * position-dependent light (positional, attenuated, spot, local
+       * viewer) may read the vertex through that register on the 0x83 /
+       * 0x85 rows, which the vendor only ever drives in its eye-space
+       * class; so such a draw takes the eye-space-position form below
+       * instead, where the handed vertex IS eye-space and the register is
+       * the identity -- correct whichever way the routine reads it.
+       */
+      const bool force_eye = fog_eye_form &&
+         (sem->positional || sem->attenuated || sem->spot || lv_shape_early);
 
       for (r = 0; r < 4; r++)
          if (sem->mv_t[r] < 0 || !WC_HAVE(sem->mv_t[r]))
             have_mv = false;
 
-      if (!have_mv) {
+      if (force_eye)
+         obj_ok = false;
+      else if (!have_mv) {
          /*
           * No full MVT: a directional identity-modelview shader still
           * carries the INVTRANS rows (Mesa's eye-space machinery), and
@@ -10606,7 +10774,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             }
          }
       }
-      if (have_mv) {
+      if (have_mv && !force_eye) {
          const float *c0 = WC_SLOT(sem->mv_t[0]);
          const float *c1 = WC_SLOT(sem->mv_t[1]);
          const float *c2 = WC_SLOT(sem->mv_t[2]);
@@ -10696,30 +10864,44 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             unsigned r3, c3;
 
             if (!sem->lit_normal_wrap_known) {
-               *why = "a positional light under a non-isotropic modelview "
+               *why = "a position-dependent light in the eye-space form "
                       "whose GL_NORMALIZE state cannot be read exactly";
                return false;
             }
-            for (r2 = 0; r2 < 3; r2++)
+            for (r2 = 0; r2 < 4; r2++)
                if (sem->mv_t[r2] < 0 || !WC_HAVE(sem->mv_t[r2])) {
-                  *why = "a positional light under a non-isotropic "
-                         "modelview without the modelview rows";
+                  *why = "a position-dependent light in the eye-space "
+                         "form without the modelview rows";
                   return false;
                }
-            if (sem->mv_t[3] >= 0 && WC_HAVE(sem->mv_t[3])) {
-               const float *r = WC_SLOT(sem->mv_t[3]);
-
-               if (fabsf(r[0]) > 1e-6f || fabsf(r[1]) > 1e-6f ||
-                   fabsf(r[2]) > 1e-6f || fabsf(r[3] - 1.0f) > 1e-6f) {
+            /*
+             * mv_t[j] is COLUMN j of the modelview (ffvertex loads the
+             * TRANSPOSE's rows), exactly as the isotropic branch above
+             * reads it: mv_t[3] is the TRANSLATION column and each
+             * column's .w is the matrix's bottom row, (0, 0, 0, 1) for
+             * an affine modelview.  The packer applies mv_out as ROWS
+             * (eye[i] = m[i][0..2] . P + m[i][3]), so transpose here.
+             * Until ABI 1.74 this branch copied the columns as rows and
+             * read the translation out of the bottom row -- right for
+             * the pure scales glwclight's anisopos and anisolv arms
+             * measured, wrong for any rotation or translation, and it
+             * refused every TRANSLATED modelview as "projective"
+             * (glwcfog's litpos arm, a glTranslatef, was the first to
+             * reach it).
+             */
+            for (r2 = 0; r2 < 3; r2++)
+               if (fabsf(WC_SLOT(sem->mv_t[r2])[3]) > 1e-6f) {
                   *why = "a projective modelview under positional lighting";
                   return false;
                }
+            if (fabsf(WC_SLOT(sem->mv_t[3])[3] - 1.0f) > 1e-6f) {
+               *why = "a projective modelview under positional lighting";
+               return false;
             }
             for (r2 = 0; r2 < 3; r2++) {
-               const float *row = WC_SLOT(sem->mv_t[r2]);
-
-               memcpy(&mv_out[r2 * 4], row, 4 * sizeof(float));
-               t[r2] = row[3];
+               for (c3 = 0; c3 < 4; c3++)
+                  mv_out[r2 * 4 + c3] = WC_SLOT(sem->mv_t[c3])[r2];
+               t[r2] = WC_SLOT(sem->mv_t[3])[r2];
             }
             /* MV^-1 = [R^-1 | -R^-1 t]; the inverse-transpose rows are
              * R^-1's columns. */
@@ -13811,12 +13993,15 @@ probed:
          &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
       const char *why = "lighting";
 
+      const bool lit_fog = wvr->fog_ok && wvr->cs.lit_fog_supported &&
+                           wildcat_lit_fog_enabled();
+
       wvr->lit_pos_eye = false;
       if (!cb->ptr || !cb->size ||
           !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u,
                                       wvr->cs.lighting_complex_supported &&
                                       wildcat_lighting_complex_enabled(),
-                                      &light, wvr->lit_nm,
+                                      lit_fog, &light, wvr->lit_nm,
                                       &wvr->lit_normal_mode, wvr->lit_mv,
                                       wvr->lit_mvi, &wvr->lit_pos_eye,
                                       &why)) {
@@ -13830,14 +14015,20 @@ probed:
       /*
        * The states the kernel refuses beside lighting; declined here so the
        * draw goes to the interpreter instead of being dropped at begin.
+       * ABI 1.74 admits fog (a fogged decline goes to softpipe, not the
+       * interpreter -- the draw module has no eye space).
        */
-      if (wvr->fog_ok || clip_hw || wvr->cs.msaa_active || units == 2 ||
+      if ((wvr->fog_ok && !lit_fog) || clip_hw || wvr->cs.msaa_active ||
+          units == 2 ||
           (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D) ||
           rast->fill_front != PIPE_POLYGON_MODE_FILL ||
           rast->fill_back != PIPE_POLYGON_MODE_FILL) {
-         wildcat_hwtl_fallback(wvr, "lighting beside fog, clipping, "
-                               "multisampling, two units, a 3D/cube target "
-                               "or an unfilled polygon mode");
+         wildcat_hwtl_fallback(wvr, wvr->fog_ok && !lit_fog ?
+                               "lighting beside fog (no ABI 1.74 kernel, or "
+                               "WILDCAT_LIT_FOG=0)" :
+                               "lighting beside clipping, multisampling, two "
+                               "units, a 3D/cube target or an unfilled "
+                               "polygon mode");
          return false;
       }
       /*
@@ -14365,9 +14556,13 @@ probed:
 
    /*
     * Before the fragment state, which reads modelview_valid to decide whether
-    * it may arm fog (ABI 1.32).
+    * it may arm fog (ABI 1.32).  ABI 1.74: a lit draw whose packer hands
+    * the engine eye-space positions sends the identity -- the engine's fog
+    * distance is (modelview x vertex).z and that vertex is already eye-space.
     */
-   wildcat_cs_set_modelview(&wvr->cs, wvr->fog_ok ? wvr->fog_modelview : NULL);
+   wildcat_cs_set_modelview(&wvr->cs, wvr->fog_ok ?
+                            (lit && pos_eye ? wc_fog_identity_mv :
+                             wvr->fog_modelview) : NULL);
    if (!wildcat_vbuf_msaa_control(wvr))
       return true;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
@@ -15841,8 +16036,47 @@ wildcat_vbuf_fog_modelview(struct wildcat_vbuf_render *wvr,
 
    if (!wildcat_hwtl_enabled() || !wvr->cs.hwtl_supported)
       return false;
-   if (!wc_hwtl_recognise(sp->draw, &prog) || !prog.modelview)
-      return false;
+   if (!wc_hwtl_recognise(sp->draw, &prog) || !prog.modelview) {
+      /*
+       * ABI 1.74: a LIT fogged program.  The unlit reader refuses it, but
+       * the modelview is still in its constant buffer: ffvertex's
+       * build_fog() takes eye z from get_eye_position(), which loads all
+       * four STATE_MODELVIEW_MATRIX_TRANSPOSE rows, and the semantics
+       * reader recorded their slots (sem->mv_t).  mv_t[j] is COLUMN j of
+       * the modelview, exactly like the unlit chain's CONST[b+j], so the
+       * transpose below is the same one.  Only on a kernel that takes the
+       * pair -- otherwise fog_ok stays false and the draw diverts to
+       * softpipe as it always did.
+       */
+      const struct draw_context *draw = sp->draw;
+      const struct draw_buffer_info *cb =
+         &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+      const struct wc_vs_semantics *sem;
+      const float (*c)[4];
+      unsigned cslots;
+
+      if (!wvr->cs.lit_fog_supported || !wildcat_lit_fog_enabled() ||
+          !wvr->cs.lighting_supported || !wildcat_lighting_enabled() ||
+          !draw->vs.vertex_shader || !cb->ptr || cb->size < 16u)
+         return false;
+      sem = wc_vs_semantics_find(wvr, draw->vs.vertex_shader->state.tokens);
+      if (!sem || !sem->lit)
+         return false;
+      c = (const float (*)[4])cb->ptr;
+      cslots = cb->size / 16u;
+      for (j = 0; j < 4; j++)
+         if (sem->mv_t[j] < 0 || (unsigned)sem->mv_t[j] >= cslots)
+            return false;
+      for (i = 0; i < 4; i++)
+         for (j = 0; j < 4; j++) {
+            const float v = c[sem->mv_t[j]][i];
+
+            if (!isfinite(v))
+               return false;
+            wvr->fog_modelview[i * 4 + j] = v;
+         }
+      return true;
+   }
    for (i = 0; i < 4; i++)
       for (j = 0; j < 4; j++)
          wvr->fog_modelview[i * 4 + j] = prog.modelview[j * 4 + i];
@@ -16062,13 +16296,27 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * vertex constants are this draw's.
        */
       wvr->fog_ok = false;
-      if (fog && wvr->cs.fog_supported && wildcat_fog_enabled() &&
-          wildcat_vbuf_fog_program_memo(wvr, sp->fs_variant, &wvr->fog_prog,
-                                        wvr->cs.textured_fog_supported) &&
-          wildcat_vbuf_fog_state(wvr, &wvr->fog_prog, &wvr->fog_scale,
-                                 &wvr->fog_bias, &wvr->fog_color) &&
-          wildcat_vbuf_fog_modelview(wvr, sp)) {
-         wvr->fog_ok = true;
+      wvr->fog_decline = NULL;
+      if (fog) {
+         if (!wvr->cs.fog_supported || !wildcat_fog_enabled())
+            wvr->fog_decline = "hardware fog is off (no kernel feature, or "
+                               "WILDCAT_FOG=0)";
+         else if (!wildcat_vbuf_fog_program_memo(wvr, sp->fs_variant,
+                                                 &wvr->fog_prog,
+                                                 wvr->cs.textured_fog_supported))
+            wvr->fog_decline = "the fragment program is not a recognised fog "
+                               "shape";
+         else if (!wildcat_vbuf_fog_state(wvr, &wvr->fog_prog,
+                                          &wvr->fog_scale, &wvr->fog_bias,
+                                          &wvr->fog_color))
+            wvr->fog_decline = "the fog constants are not a GL_LINEAR range";
+         else if (!wildcat_vbuf_fog_modelview(wvr, sp))
+            wvr->fog_decline = "no modelview readable from the vertex "
+                               "program";
+         else
+            wvr->fog_ok = true;
+      }
+      if (wvr->fog_ok) {
          if (wildcat_trace_enabled()) {
             static bool announced;
 
@@ -16131,6 +16379,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * Declined.  Clearing fog_ok turns this into an ordinary fog divert
           * below, attributed to the `fog` counter like any other.
           */
+         if (wvr->fog_ok)
+            wvr->fog_decline = "the geometry path declined it (see the "
+                               "hardware T&L census)";
          wvr->fog_ok = false;
       }
 
@@ -16156,8 +16407,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_poly_stipple++;
          if (second_color)
             wildcat_drops.soft_second_color++;
-         if (fog && !wvr->fog_ok)
+         if (fog && !wvr->fog_ok) {
             wildcat_drops.soft_fog++;
+            wc_fog_reason_note(wvr->fog_decline ? wvr->fog_decline :
+                               "another divert reason came first");
+         }
          if (blend_equation_split)
             wildcat_drops.soft_blend_equation++;
          if (shader_writes_depth)

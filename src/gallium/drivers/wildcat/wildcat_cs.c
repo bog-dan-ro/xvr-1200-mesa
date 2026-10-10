@@ -361,6 +361,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_LIGHTING);
    cs->lighting_complex_supported = cs->lighting_supported &&
       (features & DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX);
+   cs->lit_fog_supported = cs->lighting_supported && cs->fog_supported &&
+      (features & DRM_WILDCAT_FEATURE_LIT_FOG);
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -1585,12 +1587,15 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    /* ABI 1.44: a lit draw's table image is its own routine; batches are cut
     * on the transition below exactly as for the clip and MSAA routines.
     * ABI 1.48: a two-sided draw needs the facing test only the cull-class
-    * routines carry, culling on or off. */
+    * routines carry, culling on or off.  ABI 1.74: the lit rows key on the
+    * vendor's "texture OR fog" mask bit, so a fogged untextured lit draw
+    * runs 0x13 / 0x1d like a textured one. */
    if (cs->lighting.enabled && cs->lighting_supported) {
       struct wc3c_cull_state ec = cs->cull;
 
       ec.enabled |= cs->lighting.two_sided;
-      execute_function = wc3c_lit_exec_function(&ec, cs->texture.enabled);
+      execute_function = wc3c_lit_exec_function(&ec, cs->texture.enabled ||
+                                                     fragment->fog);
    }
    /* ABI 1.48: the complex lit form's own routine and table image. */
    if (cs->lighting.enabled && cs->lighting_supported &&
@@ -1657,15 +1662,17 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    /*
     * ABI 1.44: lighting is held to the states glwclight measured -- a
     * triangle list, at most one ordinary 2D unit, no multisampling, no user
-    * clipping, and no fog (the lit light-function code under fog is the same
-    * byte, but that stream was not measured).
+    * clipping.  ABI 1.74: fog beside it (the lit light-function byte is the
+    * same under fog; glwcfog's lit arms measure the stream); an older kernel
+    * still refuses the pair.
     */
    cs->normals = false;
    if (cs->lighting.enabled) {
       if (!cs->lighting_supported ||
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
-          cs->clip.enabled || fragment->fog ||
+          cs->clip.enabled ||
+          (fragment->fog && !cs->lit_fog_supported) ||
           cs->texture1.enabled ||
           (cs->texture.enabled &&
            cs->texture.target != WC3C_TEX_TARGET_2D) ||
@@ -1992,8 +1999,9 @@ multisample_functions:
       uint32_t wrap = cs->texture.enabled ?
          (cs->texture.prev_wrap & 0xf0u) : 0u;
 
-      wc3c_emit_lighting_state(&cs->stream, &cs->lighting, wrap,
-                               cs->texture.enabled, 1);
+      wc3c_emit_lighting_state_fogged(&cs->stream, &cs->lighting, wrap,
+                                      cs->texture.enabled, cs->fog_active,
+                                      1);
       if (cs->stream.failed)
          return -1;
       /*
@@ -2256,8 +2264,10 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 
    /*
     * ABI 1.44: a lit draw's vertices carry the normal and run the lit rows
-    * of the table -- 0x12 / 0x13, 0x18 / 0x1d under culling.  Fog, clipping
-    * and multisampling were refused at begin, so no other selector applies.
+    * of the table -- 0x12 / 0x13, 0x18 / 0x1d under culling; the textured
+    * row also serves a fogged untextured draw (ABI 1.74, the "texture OR
+    * fog" mask bit).  Clipping and multisampling were refused at begin, so
+    * no other selector applies.
     */
    if (cs->lighting.enabled) {
       struct wc3c_cull_state ec = cs->cull;
@@ -2271,7 +2281,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                                           cs->lighting.two_sided) ?
                                          0x22u : 0x20u) :
                                         wc3c_lit_exec_function(
-                                           &ec, cs->texture.enabled));
+                                           &ec, cs->texture.enabled ||
+                                                cs->fog_active));
       return cs->stream.failed ? -1 : 0;
    }
 
