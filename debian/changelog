@@ -1,3 +1,17 @@
+mesa (26.2.4+xvr3-1) unstable; urgency=medium
+
+  * wildcat: filled quads and quad strips under their own begin headers.
+  * wildcat: engine clamps vertex colours; add float and flat to fast packer.
+  * wildcat: read lit program position and texcoords directly without interpreting.
+  * wildcat: point-size tail does not stop vertex-program reader.
+  * wildcat: switch directly between private render targets.
+  * wildcat: snapshot texels are bottom-up, sample accordingly.
+  * wildcat: glFlush submits without waiting; real fence support.
+  * wildcat: steady-state resident texture lookup optimization.
+  * meson: require xvr-1200-drm >= 1.72.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 10 Oct 2026 08:50:00 +0300
+
 mesa (26.2.4+xvr2-1) unstable; urgency=medium
 
   * wildcat: support packed vertices (ABI 1.72).
