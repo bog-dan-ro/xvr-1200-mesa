@@ -310,10 +310,29 @@ struct wc_hwtl_cache {
  */
 #define WC_HWTL_CHECKED_MAX 8u
 
+/*
+ * What a recogniser read out of a program's tokens, kept once the program
+ * is trusted so a later cache miss rebuilds its maps from the CURRENT
+ * constants without parsing the tokens again.  The tokens are the key, so
+ * the shape cannot have changed; everything that depends on the draw (the
+ * constant values, which texcoord outputs it needs) is re-checked by
+ * wc_hwtl_prog_rebuild.
+ */
+struct wc_hwtl_skel {
+   bool valid;
+   bool lit;
+   int8_t mvp_out, fog_out;
+   uint8_t mvp_in;
+   uint16_t mvp_base, mv_base;	/* unlit: the chains' constant bases */
+   uint32_t computed;		/* lit: outputs written by anything but a copy */
+   int8_t copy_in[WC_HWTL_MAX_OUT];
+};
+
 struct wc_hwtl_checked {
    const void *tokens;
    unsigned shape;
    bool trusted;	/* false: checked and DISAGREED -- never read it again */
+   struct wc_hwtl_skel skel;
 };
 
 enum wildcat_tex_mode {
@@ -11434,6 +11453,10 @@ struct wc_hwtl_prog {
    /* Read by wc_hwtl_recognise_lit: the colour output is the engine's
     * lighting and is neither read nor compared. */
    bool lit;
+   /* For the skeleton (struct wc_hwtl_skel): the unlit chains' constant
+    * bases, and the lit program's non-copy outputs. */
+   unsigned mvp_base, mv_base;
+   uint32_t computed;
 };
 
 static bool
@@ -11874,6 +11897,9 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
       if (!prog->modelview)
          return false;
    }
+   prog->mvp_base = mvp_base;
+   prog->mv_base = mv_base;
+   prog->computed = 0;
    return true;
 }
 
@@ -11903,6 +11929,31 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
  * and nothing else is what that check confirms for the program.
  * docs/13-linux-reference-drivers.md section 13.6.4.
  */
+/*
+ * The lit position map's matrix, gathered from the MVP row slots into
+ * `mvp_store`: out[i] = sum_j C[mvp_t[j]][i] * in[j], which
+ * wc_hwtl_prog_slot reads as a[i][j] = mvp[j * 4 + i].  A non-finite entry
+ * refuses the read, as wc_hwtl_matrix_at does for the unlit chain: the probe
+ * that would have caught it is not run once the program is trusted.
+ */
+static bool
+wc_hwtl_lit_mvp(const struct wc_vs_semantics *sem, const float (*c)[4],
+                float mvp_store[16], struct wc_hwtl_prog *prog)
+{
+   unsigned i, j;
+
+   for (j = 0; j < 4; j++)
+      for (i = 0; i < 4; i++) {
+         const float v = c[sem->mvp_t[j]][i];
+
+         if (!isfinite(v))
+            return false;
+         mvp_store[j * 4u + i] = v;
+      }
+   prog->mvp = mvp_store;
+   return true;
+}
+
 static bool
 wc_hwtl_recognise_lit(const struct draw_context *draw,
                       const struct wc_vs_semantics *sem,
@@ -12007,12 +12058,77 @@ wc_hwtl_recognise_lit(const struct draw_context *draw,
          return false;
    }
 
-   /* out[i] = sum_j C[mvp_t[j]][i] * in[j]; wc_hwtl_prog_slot reads
-    * a[i][j] = mvp[j * 4 + i]. */
-   for (j = 0; j < 4; j++)
+   prog->computed = 0;
+   for (i = 0; i < WC_HWTL_MAX_OUT; i++)
+      if (computed[i])
+         prog->computed |= 1u << i;
+   return wc_hwtl_lit_mvp(sem, c, mvp_store, prog);
+}
+
+/*
+ * A trusted program's maps from its skeleton and the CURRENT constants: the
+ * recognisers' own result for this draw, without parsing the tokens again
+ * (the parse was ~1% of a Quake II frame, run on every cache miss).  Every
+ * check that depends on the draw rather than on the tokens runs here too:
+ * the matrices' bounds and finiteness, and -- lit -- that no texcoord output
+ * this draw uses is a computed one.
+ */
+static bool
+wc_hwtl_prog_rebuild(const struct draw_context *draw,
+                     const struct wc_vs_semantics *sem,
+                     const unsigned coord_index[2], float mvp_store[16],
+                     const struct wc_hwtl_skel *k, struct wc_hwtl_prog *prog)
+{
+   const struct draw_buffer_info *cb =
+      &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
+   unsigned i;
+
+   prog->nin = draw->vs.vertex_shader->info.num_inputs;
+   prog->mvp_out = k->mvp_out;
+   prog->mvp_in = k->mvp_in;
+   prog->mvp = NULL;
+   prog->fog_out = k->fog_out;
+   prog->modelview = NULL;
+   prog->lit = k->lit;
+   prog->mvp_base = k->mvp_base;
+   prog->mv_base = k->mv_base;
+   prog->computed = k->computed;
+   for (i = 0; i < WC_HWTL_MAX_OUT; i++)
+      prog->copy_in[i] = k->copy_in[i];
+
+   if (k->lit) {
+      unsigned cslots;
+
+      if (!sem || !sem->lit || !cb->ptr || cb->size < 16u)
+         return false;
+      cslots = cb->size / 16u;
       for (i = 0; i < 4; i++)
-         mvp_store[j * 4u + i] = c[sem->mvp_t[j]][i];
-   prog->mvp = mvp_store;
+         if (sem->mvp_t[i] < 0 || (unsigned)sem->mvp_t[i] >= cslots)
+            return false;
+      for (i = 0; i < 2; i++) {
+         int t = draw_find_shader_output(draw, TGSI_SEMANTIC_TEXCOORD,
+                                         coord_index[i]);
+
+         if (t < 0)
+            t = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
+                                        coord_index[i]);
+         if (t >= 0 && (unsigned)t < WC_HWTL_MAX_OUT &&
+             (k->computed & (1u << t)))
+            return false;
+      }
+      return wc_hwtl_lit_mvp(sem, (const float (*)[4])cb->ptr, mvp_store,
+                             prog);
+   }
+   if (k->mvp_out >= 0) {
+      prog->mvp = wc_hwtl_matrix_at(cb, k->mvp_base);
+      if (!prog->mvp)
+         return false;
+   }
+   if (k->fog_out >= 0) {
+      prog->modelview = wc_hwtl_matrix_at(cb, k->mv_base);
+      if (!prog->modelview)
+         return false;
+   }
    return true;
 }
 
@@ -12131,7 +12247,8 @@ wc_hwtl_checked_find(struct wildcat_vbuf_render *wvr, const void *tokens,
 
 static void
 wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
-                    unsigned shape, bool trusted)
+                    unsigned shape, bool trusted,
+                    const struct wc_hwtl_prog *prog)
 {
    struct wc_hwtl_checked *e;
 
@@ -12141,6 +12258,19 @@ wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
    e->tokens = tokens;
    e->shape = shape;
    e->trusted = trusted;
+   memset(&e->skel, 0, sizeof(e->skel));
+   if (!trusted)
+      return;
+   e->skel.lit = prog->lit;
+   e->skel.mvp_out = (int8_t)prog->mvp_out;
+   e->skel.fog_out = (int8_t)prog->fog_out;
+   e->skel.mvp_in = (uint8_t)prog->mvp_in;
+   e->skel.mvp_base = (uint16_t)prog->mvp_base;
+   e->skel.mv_base = (uint16_t)prog->mv_base;
+   e->skel.computed = prog->computed;
+   for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
+      e->skel.copy_in[i] = (int8_t)prog->copy_in[i];
+   e->skel.valid = true;
 }
 
 /*
@@ -13342,17 +13472,23 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       struct wc_hwtl_checked *checked = NULL;
       bool read = false, verify = false;
 
-      if (wildcat_hwtl_read_enabled() &&
-          (wc_hwtl_recognise(draw, &prog) ||
-           (wildcat_hwtl_read_lit_enabled() &&
-            wc_hwtl_recognise_lit(draw, sem, wvr->coord_index,
-                                  wvr->hwtl_lit_mvp, &prog)))) {
+      if (wildcat_hwtl_read_enabled()) {
          checked = wc_hwtl_checked_find(wvr, wvr->hwtl_fill->key.vs_tokens,
                                         wvr->hwtl_fill->key.vs_shape);
-         if (!checked)
+         if (checked && checked->trusted && checked->skel.valid) {
+            /* A trusted program: its skeleton and this draw's constants. */
+            read = wc_hwtl_prog_rebuild(draw, sem, wvr->coord_index,
+                                        wvr->hwtl_lit_mvp, &checked->skel,
+                                        &prog);
+         } else if (!checked &&
+                    (wc_hwtl_recognise(draw, &prog) ||
+                     (wildcat_hwtl_read_lit_enabled() &&
+                      wc_hwtl_recognise_lit(draw, sem, wvr->coord_index,
+                                            wvr->hwtl_lit_mvp, &prog)))) {
+            /* First sighting: both run, and the read must agree. */
             read = verify = true;
-         else
-            read = checked->trusted;
+         }
+         /* A poisoned program is interpreted, as before. */
       }
 
       if (!read || verify) {
@@ -13414,7 +13550,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
                       wc_hwtl_agrees(&prog, tex_slot[1], &tex[1]);
 
          wc_hwtl_checked_add(wvr, wvr->hwtl_fill->key.vs_tokens,
-                             wvr->hwtl_fill->key.vs_shape, agree);
+                             wvr->hwtl_fill->key.vs_shape, agree, &prog);
          if (agree) {
             wildcat_drops.hwtl_verified++;
          } else {
