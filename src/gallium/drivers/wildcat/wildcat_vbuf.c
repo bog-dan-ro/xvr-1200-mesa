@@ -11652,6 +11652,34 @@ wc_hwtl_fog_step(const struct tgsi_full_instruction *inst, unsigned k,
    return true;
 }
 
+/*
+ * An instruction whose every destination is a temporary or the point-size
+ * output: the shape of ffvertex's build_pointsize (eye distance, attenuation,
+ * clamp into OUT[PSIZE].x), which a program carries for EVERY draw once
+ * GL_POINT_DISTANCE_ATTENUATION is set -- yquake2 sets it globally.
+ */
+static bool
+wc_hwtl_writes_scratch(const struct tgsi_full_instruction *inst, int psize_out)
+{
+   unsigned j;
+
+   if (!inst->Instruction.NumDstRegs)
+      return false;
+   for (j = 0; j < inst->Instruction.NumDstRegs; j++) {
+      const struct tgsi_dst_register *d = &inst->Dst[j].Register;
+
+      if (d->Indirect || d->Dimension)
+         return false;
+      if (d->File == TGSI_FILE_TEMPORARY)
+         continue;
+      if (d->File == TGSI_FILE_OUTPUT && psize_out >= 0 &&
+          d->Index == psize_out)
+         continue;
+      return false;
+   }
+   return true;
+}
+
 static bool
 wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
 {
@@ -11662,8 +11690,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    struct tgsi_parse_context parse;
    unsigned instruction = 0, mvp_len = 0, mvp_base = 0;
    unsigned fog_start = 0, fog_len = 0, mv_base = 0;
-   int temp = -1, fog_temp = -1;
-   bool match = true, ended = false;
+   int temp = -1, fog_temp = -1, psize_out = -1;
+   bool match = true, ended = false, fog_output = false, psize_tail;
 
    if (!dvs || !dvs->state.tokens)
       return false;
@@ -11697,6 +11725,24 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = -1;
 
+   /*
+    * A point-size output is never read by a triangle draw, the only kind
+    * this path takes.  So with one present (and no fog output, whose chain
+    * starts with the same MUL), every instruction after the transform chain
+    * that writes nothing but temporaries or that output is skipped.  Nothing
+    * accepted here reads a temporary the skipped ones wrote: a copy reads an
+    * input, and the fog chain is not looked for.  The first sighting is
+    * still checked against the interpreter like any other program
+    * (docs/13-linux-reference-drivers.md section 13.6.4).
+    */
+   for (unsigned o = 0; o < info->num_outputs; o++) {
+      if (info->output_semantic_name[o] == TGSI_SEMANTIC_PSIZE)
+         psize_out = (int)o;
+      else if (info->output_semantic_name[o] == TGSI_SEMANTIC_FOG)
+         fog_output = true;
+   }
+   psize_tail = psize_out >= 0 && !fog_output;
+
    if (tgsi_parse_init(&parse, dvs->state.tokens) != TGSI_PARSE_OK)
       return false;
    while (match && !tgsi_parse_end_of_tokens(&parse)) {
@@ -11716,6 +11762,11 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
        * the only construct that writes the temporary. */
       if (instruction == 0)
          mvp_len = op->Opcode == TGSI_OPCODE_MUL ? 4u : 0u;
+      if (psize_tail && mvp_len && instruction >= mvp_len &&
+          wc_hwtl_writes_scratch(inst, psize_out)) {
+         instruction++;
+         continue;
+      }
       /*
        * The fog chain starts at the first MUL after the transform chain: a MUL
        * out here can be nothing else, because the two chains are the only
@@ -11723,7 +11774,7 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
        * window is not the same as believing it -- if the chain's instructions
        * do not check out the whole program is refused, not partly trusted.
        */
-      if (!fog_len && mvp_len && instruction >= mvp_len &&
+      if (!fog_len && !psize_tail && mvp_len && instruction >= mvp_len &&
           op->Opcode == TGSI_OPCODE_MUL) {
          fog_start = instruction;
          fog_len = WC_HWTL_FOG_CHAIN;
