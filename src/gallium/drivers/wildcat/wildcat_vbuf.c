@@ -601,6 +601,8 @@ struct wc_vs_semantics {
    int light_position[WC_VS_SEM_LIGHTS];	/* raw STATE_LIGHT_POSITION */
    int light_atten[WC_VS_SEM_LIGHTS];	/* STATE_LIGHT ATTENUATION */
    int light_spot[WC_VS_SEM_LIGHTS];	/* STATE_LIGHT_SPOT_DIR_NORMALIZED */
+   /* ffvertex's build_atten_pointsize: (a, b, c) and (size, min, max). */
+   int point_att, point_size;
 };
 
 /* The fast packer's per-draw state (wc_pack_fast_triangles); lives in the
@@ -9464,6 +9466,7 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
    for (i = 0; i < 8; i++)
       sem->cur_tex[i] = -1;
    sem->texgen_out = -1;
+   sem->point_att = sem->point_size = -1;
    for (i = 0; i < 4; i++)
       sem->mvp_t[i] = sem->mv_t[i] = sem->mvinv[i] = -1;
    for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
@@ -9640,6 +9643,12 @@ wc_vs_semantics_capture(struct wc_vs_semantics *sem, const nir_shader *nir)
       case STATE_NORMAL_SCALE:
          sem->normal_scale = loc;
          break;
+      case STATE_POINT_ATTENUATION:
+         sem->point_att = loc;
+         break;
+      case STATE_POINT_SIZE_CLAMPED:
+         sem->point_size = loc;
+         break;
       case STATE_CURRENT_ATTRIB:
          if (t[1] == VERT_ATTRIB_NORMAL)
             sem->cur_normal = loc;
@@ -9732,6 +9741,11 @@ wc_vs_semantics_find(struct wildcat_vbuf_render *wvr, const void *tokens)
 struct wc_ffl {
    struct draw_vertex_shader *dvs;	/* key; wrapped while present */
    struct wc_vs_semantics sem;
+   /* The unlit attenuated-point form (wc_ffl_eligible_points): position,
+    * colour-0 and texcoord copies, and the point size. */
+   bool unlit;
+   int out_psize;
+   int pass_col;			/* pass[] entry of colour 0, or -1 */
    int out_pos, out_col0;
    struct { uint8_t out, in; } pass[8];	/* texcoord passthroughs */
    unsigned npass;
@@ -9930,6 +9944,59 @@ wc_ffl_vertex(const struct wc_ffl *f, const float (*C)[4],
    }
 }
 
+/*
+ * The unlit attenuated-point program, ffvertex's formula:
+ *
+ *   clip   = MVP * pos
+ *   d      = |(MV * pos).z|
+ *   factor = d * (d * c + b) + a           (a, b, c) = STATE_POINT_ATTENUATION
+ *   psize  = clamp(rsq(factor) * size, min, max)
+ *                                          STATE_POINT_SIZE_CLAMPED
+ *
+ * (build_atten_pointsize; the TGSI's RSQ is 1/sqrtf, no fabs.)  Only
+ * PSIZE.x is written, as the program writes it.
+ */
+static void
+wc_ffl_vertex_points(const struct wc_ffl *f, const float (*C)[4],
+                     const float (*in)[4], float (*out)[4], bool clamp_color)
+{
+   const struct wc_vs_semantics *sem = &f->sem;
+   const float *pos = in[sem->in_pos];
+   float *o = out[f->out_pos];
+   unsigned i;
+
+   for (i = 0; i < 4; i++)
+      o[i] = C[sem->mvp_t[0]][i] * pos[0] +
+             C[sem->mvp_t[1]][i] * pos[1] +
+             C[sem->mvp_t[2]][i] * pos[2] +
+             C[sem->mvp_t[3]][i] * pos[3];
+   if (f->out_psize >= 0) {
+      const float *att = C[sem->point_att], *sz = C[sem->point_size];
+      float d = fabsf(C[sem->mv_t[0]][2] * pos[0] +
+                      C[sem->mv_t[1]][2] * pos[1] +
+                      C[sem->mv_t[2]][2] * pos[2] +
+                      C[sem->mv_t[3]][2] * pos[3]);
+      float size = (1.0f / sqrtf(d * (d * att[2] + att[1]) + att[0])) *
+                   sz[0];
+
+      size = size > sz[1] ? size : sz[1];
+      out[f->out_psize][0] = size < sz[2] ? size : sz[2];
+   }
+   for (i = 0; i < f->npass; i++) {
+      const float *s = in[f->pass[i].in];
+      float *t = out[f->pass[i].out];
+
+      /* The colour copy is the clamped variant's MOV_SAT under
+       * GL_CLAMP_VERTEX_COLOR, as the lit form's colour is. */
+      if (clamp_color && (int)i == f->pass_col) {
+         t[0] = SATURATE(s[0]); t[1] = SATURATE(s[1]);
+         t[2] = SATURATE(s[2]); t[3] = SATURATE(s[3]);
+      } else {
+         t[0] = s[0]; t[1] = s[1]; t[2] = s[2]; t[3] = s[3];
+      }
+   }
+}
+
 static void
 wc_ffl_run_batch(const struct wc_ffl *f, const float (*C)[4],
                  const float (*input)[4], float (*output)[4],
@@ -9939,7 +10006,10 @@ wc_ffl_run_batch(const struct wc_ffl *f, const float (*C)[4],
    unsigned v;
 
    for (v = 0; v < count; v++) {
-      wc_ffl_vertex(f, C, input, output, clamp_color);
+      if (f->unlit)
+         wc_ffl_vertex_points(f, C, input, output, clamp_color);
+      else
+         wc_ffl_vertex(f, C, input, output, clamp_color);
       input = (const float (*)[4])((const char *)input + input_stride);
       output = (float (*)[4])((char *)output + output_stride);
    }
@@ -9996,8 +10066,18 @@ wc_ffl_run_linear(WC_DRAW_RUN_LINEAR_CTX_PARM_NAMED
          for (unsigned c = 0; c < nout * 4; c++) {
             float d = a[c] - b[c];
 
+            /* The program writes PSIZE.x alone; the other three channels
+             * of that output hold whatever the buffers held. */
+            if ((int)(c / 4) == f->out_psize && (c & 3))
+               continue;
             if (!(fabsf(d) <= 1e-4f + 1e-3f * fabsf(a[c]))) {
                ok = false;
+               if (wildcat_trace_enabled())
+                  mesa_logw("wildcat: CPU T&L mismatch: vertex %u output "
+                            "%u.%c interpreter %g, transcription %g "
+                            "(%s form, %u outputs)\n", v, c / 4u,
+                            "xyzw"[c & 3u], a[c], b[c],
+                            f->unlit ? "point" : "lit", nout);
                break;
             }
          }
@@ -10097,6 +10177,8 @@ wc_ffl_eligible(const struct wc_vs_semantics *sem,
       WC_FFL_NO("no usable light");
 
    /* The outputs: position, one front colour, texcoord passthroughs. */
+   out->unlit = false;
+   out->out_psize = out->pass_col = -1;
    out->out_pos = out->out_col0 = -1;
    out->npass = 0;
    for (i = 0; i < info->num_outputs; i++) {
@@ -10152,6 +10234,85 @@ wc_ffl_eligible(const struct wc_vs_semantics *sem,
    return true;
 }
 
+/*
+ * The unlit attenuated-point form (wc_ffl_vertex_points): what yquake2's
+ * particles run through the draw module, one TGSI instruction at a time,
+ * because hardware T&L takes no points.  Position, colour-0 and texcoord
+ * copies, and the point size.  The same verification lap arbitrates: an
+ * output that is not a plain copy, or anything else the formula does not
+ * reproduce, poisons the program.
+ */
+static bool
+wc_ffl_eligible_points(const struct wc_vs_semantics *sem,
+                       struct draw_vertex_shader *dvs, struct wc_ffl *out)
+{
+   const struct tgsi_shader_info *info = &dvs->info;
+   unsigned i;
+
+   if (sem->lit || sem->in_pos < 0)
+      WC_FFL_NO("lit, or no position input");
+   if (info->uses_vertexid || info->uses_instanceid || info->uses_basevertex)
+      WC_FFL_NO("uses a system value");
+   for (i = 0; i < 4; i++)
+      if (sem->mvp_t[i] < 0 || sem->mv_t[i] < 0)
+         WC_FFL_NO("MVP or MV transpose rows not captured");
+   if (sem->point_att < 0 || sem->point_size < 0)
+      WC_FFL_NO("no point attenuation state");
+
+   out->unlit = true;
+   out->out_pos = out->out_col0 = out->out_psize = out->pass_col = -1;
+   out->npass = 0;
+   for (i = 0; i < info->num_outputs; i++) {
+      switch (info->output_semantic_name[i]) {
+      case TGSI_SEMANTIC_POSITION:
+         out->out_pos = (int)i;
+         break;
+      case TGSI_SEMANTIC_PSIZE:
+         out->out_psize = (int)i;
+         break;
+      case TGSI_SEMANTIC_COLOR:
+         /* The particles' per-vertex colour: a copy, saturated in the
+          * clamped variant (measured: input 1.07, interpreter 1.0). */
+         if (info->output_semantic_index[i] != 0 || sem->in_color < 0 ||
+             out->npass >= 8)
+            WC_FFL_NO("a colour output other than colour 0 from its input");
+         out->pass_col = (int)out->npass;
+         out->pass[out->npass].out = (uint8_t)i;
+         out->pass[out->npass].in = (uint8_t)sem->in_color;
+         out->npass++;
+         break;
+      case TGSI_SEMANTIC_TEXCOORD: {
+         unsigned u = info->output_semantic_index[i];
+
+         if (u >= 8 || sem->in_tex[u] < 0 || out->npass >= 8)
+            WC_FFL_NO("a texcoord output without its input");
+         out->pass[out->npass].out = (uint8_t)i;
+         out->pass[out->npass].in = (uint8_t)sem->in_tex[u];
+         out->npass++;
+         break;
+      }
+      default:
+         WC_FFL_NO("an output outside pos/colour0/texcoord/psize");
+      }
+   }
+   if (out->out_pos < 0 || out->out_psize < 0)
+      WC_FFL_NO("missing position or point-size output");
+
+   out->max_slot = 0;
+   {
+      int slots[] = {
+         sem->mvp_t[0], sem->mvp_t[1], sem->mvp_t[2], sem->mvp_t[3],
+         sem->mv_t[0], sem->mv_t[1], sem->mv_t[2], sem->mv_t[3],
+         sem->point_att, sem->point_size,
+      };
+
+      for (i = 0; i < ARRAY_SIZE(slots); i++)
+         if (slots[i] > (int)out->max_slot)
+            out->max_slot = (unsigned)slots[i];
+   }
+   return true;
+}
+
 static void *
 wildcat_create_vs_state(struct pipe_context *pipe,
                         const struct pipe_shader_state *templ)
@@ -10192,13 +10353,15 @@ wildcat_create_vs_state(struct pipe_context *pipe,
        * (verification-gated; see wc_ffl_run_linear).  WILDCAT_FFL=0 keeps
        * the interpreter as the reference arm.
        */
-      if (sp->draw_data && sem.lit) {
+      if (sp->draw_data && (sem.lit || sem.point_att >= 0)) {
          static int ffl_enabled = -1;
          struct wc_ffl cand = {0};
 
          if (ffl_enabled < 0)
             ffl_enabled = debug_get_bool_option("WILDCAT_FFL", true);
-         if (ffl_enabled && wc_ffl_eligible(&sem, sp->draw_data, &cand)) {
+         if (ffl_enabled &&
+             (sem.lit ? wc_ffl_eligible(&sem, sp->draw_data, &cand) :
+                        wc_ffl_eligible_points(&sem, sp->draw_data, &cand))) {
             struct wc_ffl *fslot = NULL;
 
             cand.dvs = sp->draw_data;
@@ -10219,8 +10382,9 @@ wildcat_create_vs_state(struct pipe_context *pipe,
             }
             simple_mtx_unlock(&wc_ffl_mtx);
             if (fslot && wildcat_trace_enabled())
-               mesa_logw("wildcat: CPU T&L executor armed for a lit "
-                         "vertex program (verification pending)\n");
+               mesa_logw("wildcat: CPU T&L executor armed for %s "
+                         "vertex program (verification pending)\n",
+                         sem.lit ? "a lit" : "an attenuated-point");
          }
       }
    }
