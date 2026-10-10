@@ -276,6 +276,9 @@ struct wildcat_cs {
    bool separate_specular_supported;
    /* ABI 1.53: fog with two texture units (register 50 = 0x88). */
    bool two_unit_fog_supported;
+   /* ABI 1.74: fog beside lighting -- the fog frame, the modelview and the
+    * lit light function on one primitive (DRM_WILDCAT_FEATURE_LIT_FOG). */
+   bool lit_fog_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
