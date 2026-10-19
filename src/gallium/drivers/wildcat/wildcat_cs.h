@@ -282,6 +282,8 @@ struct wildcat_cs {
    /* ABI 1.75: GL_FLAT on the Cougar, geometry-mode bit 0
     * (DRM_WILDCAT_FEATURE_FLAT_SHADE). */
    bool flat_shade_supported;
+   /* ABI 1.76: up to 32 lights (DRM_WILDCAT_FEATURE_LIGHTS_32); 8 before. */
+   bool lights32_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
