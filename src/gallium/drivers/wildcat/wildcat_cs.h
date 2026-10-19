@@ -279,6 +279,9 @@ struct wildcat_cs {
    /* ABI 1.74: fog beside lighting -- the fog frame, the modelview and the
     * lit light function on one primitive (DRM_WILDCAT_FEATURE_LIT_FOG). */
    bool lit_fog_supported;
+   /* ABI 1.75: GL_FLAT on the Cougar, geometry-mode bit 0
+    * (DRM_WILDCAT_FEATURE_FLAT_SHADE). */
+   bool flat_shade_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;

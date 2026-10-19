@@ -2843,6 +2843,50 @@ wildcat_lit_fog_enabled(void)
 }
 
 /*
+ * ABI 1.75: GL_FLAT on the Cougar, geometry-mode bit 0 (docs/09-geometry-
+ * engine.md section 9.10.7).  1, the default, takes the flat draws that
+ * replicating the provoking vertex cannot serve -- a lit colour that depends
+ * on the vertex position.  0 is the A/B: those fall back to the draw module
+ * again.  2 takes EVERY filled flat draw to the bit instead of replicating,
+ * which is how tests/probe/glwcflat measures it on unlit primitives.
+ */
+static unsigned
+wildcat_hw_flat_mode(void)
+{
+   static int v = -1;
+
+   if (v < 0) {
+      const char *e = getenv("WILDCAT_HW_FLAT");
+
+      v = !e || !*e ? 1 : atoi(e);
+      if (v < 0 || v > 2)
+         v = 1;
+   }
+   return (unsigned)v;
+}
+
+/*
+ * The corner of each emitted triangle whose colour the Cougar spreads under
+ * the bit; the packer rotates the provoking vertex there.  Rotation keeps the
+ * winding, so culling is untouched.  WILDCAT_HW_FLAT_CORNER overrides it --
+ * the measuring arm.
+ */
+static unsigned
+wildcat_hw_flat_corner(void)
+{
+   static int v = -1;
+
+   if (v < 0) {
+      const char *e = getenv("WILDCAT_HW_FLAT_CORNER");
+
+      v = !e || !*e ? 2 : atoi(e);
+      if (v < 0 || v > 2)
+         v = 2;
+   }
+   return (unsigned)v;
+}
+
+/*
  * The modelview a lit fogged draw sends when the packer already hands the
  * engine EYE-space positions (wildcat_vbuf_read_lighting's pos_eye form):
  * the engine's fog distance is (modelview x vertex).z, and the vertex is
@@ -13189,6 +13233,37 @@ wc_hwtl_provoking(enum mesa_prim mode, unsigned tri, bool first)
    }
 }
 
+/*
+ * ABI 1.75: the corners of triangle `tri` for the Cougar flat bit -- the
+ * provoking vertex rotated to `corner`, the one the bit colours the triangle
+ * from.  A rotation keeps the winding.  Every split wc_hwtl_triangle makes
+ * keeps the provoking vertex in each sub-triangle except the quad's, whose
+ * first half (0,1,2) lacks corner 3: here a quad splits on the other
+ * diagonal, (0,1,3) and (1,2,3), same winding.
+ */
+static void
+wc_hwtl_flat_triangle(enum mesa_prim mode, unsigned tri, bool first,
+                      unsigned corner, unsigned seq[3])
+{
+   const unsigned p = wc_hwtl_provoking(mode, tri, first);
+   unsigned at, r[3], c;
+
+   if (mode == MESA_PRIM_QUADS) {
+      const unsigned q = (tri >> 1) * 4u;
+
+      seq[0] = (tri & 1u) ? q + 1u : q;
+      seq[1] = (tri & 1u) ? q + 2u : q + 1u;
+      seq[2] = q + 3u;
+   }
+   for (at = 0; at < 3 && seq[at] != p; at++)
+      ;
+   if (at == 3 || at == corner)
+      return;
+   for (c = 0; c < 3; c++)
+      r[(c + corner + 3u - at) % 3u] = seq[c];
+   seq[0] = r[0]; seq[1] = r[1]; seq[2] = r[2];
+}
+
 /* A lit colour that depends on the normal and material alone: every light
  * directional, no attenuation, no spot, the viewer at infinity.  Then the
  * provoking vertex's normal replicated to the whole primitive lights every
@@ -13760,6 +13835,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    /* GL_FLAT by replication: the provoking vertex's normal and tracked colour
     * packed at every corner (see the flat block below). */
    bool flat_replicate = false;
+   /* ABI 1.75: GL_FLAT by the Cougar bit instead (wildcat_hw_flat_mode);
+    * hw_flat_ok is "the bit may serve this draw", hw_flat "it does". */
+   bool hw_flat_ok, hw_flat = false;
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
@@ -13862,6 +13940,14 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_hwtl_fallback(wvr, "instancing or primitive restart");
       return false;
    }
+   /* The bit is measured on filled faces only: an unfilled face's edges and
+    * points come from the engine, whose choice of colour under the bit is
+    * unmeasured. */
+   hw_flat_ok = rast->flatshade && wvr->cs.flat_shade_supported &&
+                wildcat_hw_flat_mode() != 0 && !poly_hw &&
+                rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+                rast->fill_back == PIPE_POLYGON_MODE_FILL;
+   hw_flat = hw_flat_ok && wildcat_hw_flat_mode() == 2;
    ntris = wc_hwtl_triangle_count(info->mode, draw_one->count);
    if (!ntris) {
       wildcat_hwtl_fallback(wvr, "not a triangle-producing primitive");
@@ -14240,19 +14326,24 @@ probed:
          return false;
       }
       /*
-       * GL_FLAT is allowed once the primitive's lit colour cannot vary
-       * across it -- the per-primitive uniformity check below does the
-       * NORMAL as well as the colour.  That argument needs the light vector
-       * to be the same at every vertex too, so the position-dependent forms
-       * (positional, attenuated, spot, local viewer) still refuse.
+       * GL_FLAT by replication needs the primitive's lit colour to be
+       * the provoking vertex's at every corner, which the position-
+       * dependent forms (positional, attenuated, spot, local viewer) break:
+       * the light vector differs per vertex.  ABI 1.75 serves them with the
+       * Cougar flat bit instead -- the engine lights every corner and the
+       * bit spreads the provoking one, GL_FLAT exactly (docs/09-geometry-
+       * engine.md section 9.10.7).  Without the bit they still refuse.
        */
       if (rast->flatshade &&
           (sem->positional || sem->attenuated || sem->spot ||
            light.local_viewer)) {
-         wildcat_hwtl_fallback(wvr, "flat shading with position-dependent "
-                               "lighting (the lit colour varies inside the "
-                               "primitive)");
-         return false;
+         if (!hw_flat_ok) {
+            wildcat_hwtl_fallback(wvr, "flat shading with position-"
+                                  "dependent lighting (the lit colour "
+                                  "varies inside the primitive)");
+            return false;
+         }
+         hw_flat = true;
       }
       if (sem->cur_normal >= 0 &&
           (unsigned)sem->cur_normal * 16u + 12u <= cb->size) {
@@ -14510,8 +14601,9 @@ probed:
     * only way it can differ from a value comparison is by declaring two equal
     * colours unequal, which costs a fallback and never correctness.
     */
-   if (rast->flatshade && ((lit && (lit_attr || sem->in_color >= 0)) ||
-                          (!lit && col_slot >= 0 && col.linear))) {
+   if (rast->flatshade && !hw_flat &&
+       ((lit && (lit_attr || sem->in_color >= 0)) ||
+        (!lit && col_slot >= 0 && col.linear))) {
       /*
        * The same argument for a LIT draw.  The engine lights per vertex
        * and the rasterizer interpolates; GL_FLAT wants the provoking
@@ -14561,6 +14653,10 @@ probed:
       if (!pos_eye && wildcat_vbuf_lighting_position_free(&wvr->cs) &&
           (fill_only || !split_prim)) {
          flat_replicate = true;
+         ncheck = 0;
+      } else if (lit && hw_flat_ok) {
+         /* ABI 1.75: the eye-space forms -- the Cougar bit, no scan. */
+         hw_flat = true;
          ncheck = 0;
       } else if (lit) {
          if (lit_attr)
@@ -14777,6 +14873,7 @@ probed:
       return true;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
       return true;
+   fragment.flat_shade = hw_flat;
    wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
                                  rast->offset_scale, rast->offset_units);
    wildcat_cs_set_polygon_stipple(
@@ -14807,6 +14904,15 @@ probed:
          primitive.line_stipple_factor = 1u;
          primitive.line_stipple_pattern = 0xffffu;
       }
+      wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
+   } else if (hw_flat) {
+      /* ABI 1.75: the flat clip-output rows (0x92/0x93/0x97) carry the
+       * provoking colour onto the vertices a clip makes; the Cougar bit
+       * does the rest (docs/09-geometry-engine.md section 9.10.7). */
+      struct wc3c_primitive_raster_state primitive = wvr->cs.primitive_raster;
+
+      primitive.primitive = WC3C_PRIMITIVE_TRIANGLES;
+      primitive.flatshade = 1;
       wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
    } else {
       wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
@@ -14913,9 +15019,11 @@ probed:
    /* The fast packer's shape (see wc_pack_fast_triangles): proved once. */
    /* GL_FLAT replication rides along unlit (wc_pack_fast_triangles_flat):
     * there is no normal to replicate. */
+   /* ABI 1.75: the Cougar flat bit needs the corners rotated (the general
+    * loop below); the fast loops keep their order. */
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
       !pos_eye && !wvr->bitmap_alpha_carrier &&
-      !ngon_hw &&
+      !ngon_hw && !hw_flat &&
       (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT || pos_is_2d) &&
       pos_attr.aligned &&
       /* A float colour carries its clamp into the fast loop (col_mode 4
@@ -14969,7 +15077,8 @@ probed:
        * section 9.9.6).
        */
       if (wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
-          !clip_hw && !wvr->cs.msaa_active && !poly_hw && units <= 1u &&
+          !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
+          units <= 1u &&
           (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
           draw_one->count >= 4u) {
          if (info->mode == MESA_PRIM_QUADS)
@@ -15163,6 +15272,10 @@ probed:
          unsigned seq[3], vi_prov = 0;
 
          wc_hwtl_triangle(info->mode, emitted + t, seq);
+         if (hw_flat)
+            wc_hwtl_flat_triangle(info->mode, emitted + t,
+                                  rast->flatshade_first,
+                                  wildcat_hw_flat_corner(), seq);
          if (flat_replicate)
             vi_prov = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
                                            draw_one->index_bias,
