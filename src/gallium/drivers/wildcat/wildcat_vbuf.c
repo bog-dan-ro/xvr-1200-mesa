@@ -433,6 +433,8 @@ struct wildcat_tex_entry {
 
 /* ABI 1.31 fog: defined with its recognizer, below. */
 struct wildcat_fog_program {
+   /* WC3C_FOG_LINEAR, _EXP or _EXP2: which tail the factor is (wc_fog_tail). */
+   unsigned mode;
    int params_slot;
    int fog_color_slot;
    /* Constant primary colour, or -1 when the program reads COLOR[0]. */
@@ -3171,9 +3173,9 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
  *   3: END
  *
  * A single saturating MAD is what makes this GL_LINEAR: f = sat(fogc*s + b).
- * GL_EXP and GL_EXP2 lower to EX2 sequences instead, and are NOT recognized
- * here -- they keep diverting until their tokens have been read, because the
- * ramp this driver would upload depends on which curve it is.
+ * GL_EXP and GL_EXP2 lower to an EX2 tail in the same place instead; every
+ * recogniser below reads either at its fog stage (wc_fog_tail), and the mode
+ * picks the ramp the driver uploads.
  *
  * This adds the two exact one-sampler GL_MODULATE shapes dumped by glwcfog:
  *
@@ -3251,6 +3253,126 @@ wildcat_fog_src_abs_is(const struct tgsi_full_src_register *src, unsigned file,
           src->Register.SwizzleZ == z && src->Register.SwizzleW == w;
 }
 
+/*
+ * The exponential fog factors.  st/mesa lowers GL_EXP and GL_EXP2 to an EX2 of
+ * the density-scaled |fogc| (st_nir_lower_fog.c) where GL_LINEAR is one
+ * MAD_SAT, against the same STATE_FOG_PARAMS_OPTIMIZED vec4: .x/.y are the
+ * linear pair, .z = density/ln 2 and .w = density/sqrt(ln 2).  Dumped with
+ * SOFTPIPE_DEBUG=fs from glwcfog's exp, exp2, texexp2, litexp and
+ * twounitexp2 arms -- the same tails in the untextured, textured, lit and
+ * two-unit programs:
+ *
+ *   GL_EXP   MUL Tf.x, |IN[fog].xxxx|, C[p].zxxx
+ *            EX2_SAT Tf.x, -Tf.xxxx
+ *   GL_EXP2  MUL Tf.x, |IN[fog].xxxx|, C[p].wxxx
+ *            MUL Tf.x, Tf.xxxx, Tf.xxxx
+ *            EX2 Tf.x, -Tf.xxxx
+ *
+ * NIR drops the saturate from the EXP2 form: 2^-(x^2) is already in (0, 1],
+ * as 2^-x is for x >= 0, so a saturate is accepted on either and changes
+ * nothing.  The tail takes the place of the linear MAD_SAT, so every
+ * recogniser reads it at its fog stage through these two calls and leaves
+ * the rest of its program -- texture, modulate, LRP, alpha -- as it was.
+ */
+struct wc_fog_tail {
+   unsigned mode;		/* WC3C_FOG_EXP or WC3C_FOG_EXP2 */
+   int temp, params;
+   unsigned step;		/* instructions read; 0 = not opened */
+};
+
+/* The opening MUL of an exponential tail. */
+static bool
+wc_fog_tail_open(struct wc_fog_tail *t, const struct tgsi_full_instruction *inst,
+                 int fog_in)
+{
+   const struct tgsi_instruction *op = &inst->Instruction;
+   const int p = inst->Src[1].Register.Index;
+
+   if (op->Opcode != TGSI_OPCODE_MUL || op->Saturate ||
+       op->NumDstRegs != 1 || op->NumSrcRegs != 2 ||
+       inst->Dst[0].Register.Index < 0 ||
+       !wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY,
+                           inst->Dst[0].Register.Index, TGSI_WRITEMASK_X) ||
+       !wildcat_fog_src_abs_is(&inst->Src[0], TGSI_FILE_INPUT, fog_in,
+                               TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                               TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) ||
+       p < 0)
+      return false;
+   if (wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_CONSTANT, p,
+                          TGSI_SWIZZLE_Z, TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                          TGSI_SWIZZLE_X))
+      t->mode = WC3C_FOG_EXP;
+   else if (wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_CONSTANT, p,
+                               TGSI_SWIZZLE_W, TGSI_SWIZZLE_X,
+                               TGSI_SWIZZLE_X, TGSI_SWIZZLE_X))
+      t->mode = WC3C_FOG_EXP2;
+   else
+      return false;
+   t->temp = inst->Dst[0].Register.Index;
+   t->params = p;
+   t->step = 1;
+   return true;
+}
+
+/* A later instruction of an opened tail: 1 = the tail is complete, 0 = it
+ * continues, -1 = not this shape. */
+static int
+wc_fog_tail_next(struct wc_fog_tail *t, const struct tgsi_full_instruction *inst)
+{
+   const struct tgsi_instruction *op = &inst->Instruction;
+   const struct tgsi_src_register *s0 = &inst->Src[0].Register;
+
+   if (op->NumDstRegs != 1 ||
+       !wildcat_fog_dst_is(&inst->Dst[0], TGSI_FILE_TEMPORARY, t->temp,
+                           TGSI_WRITEMASK_X))
+      return -1;
+   if (t->mode == WC3C_FOG_EXP2 && t->step == 1) {
+      /* the square */
+      if (op->Opcode != TGSI_OPCODE_MUL || op->Saturate ||
+          op->NumSrcRegs != 2 ||
+          !wildcat_fog_src_is(&inst->Src[0], TGSI_FILE_TEMPORARY, t->temp,
+                              TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                              TGSI_SWIZZLE_X, TGSI_SWIZZLE_X) ||
+          !wildcat_fog_src_is(&inst->Src[1], TGSI_FILE_TEMPORARY, t->temp,
+                              TGSI_SWIZZLE_X, TGSI_SWIZZLE_X,
+                              TGSI_SWIZZLE_X, TGSI_SWIZZLE_X))
+         return -1;
+      t->step = 2;
+      return 0;
+   }
+   /* EX2 Tf.x, -Tf.xxxx */
+   if (op->Opcode != TGSI_OPCODE_EX2 || op->NumSrcRegs != 1 ||
+       s0->File != TGSI_FILE_TEMPORARY || s0->Index != t->temp ||
+       s0->Indirect || s0->Dimension || !s0->Negate || s0->Absolute ||
+       s0->SwizzleX != TGSI_SWIZZLE_X || s0->SwizzleY != TGSI_SWIZZLE_X ||
+       s0->SwizzleZ != TGSI_SWIZZLE_X || s0->SwizzleW != TGSI_SWIZZLE_X)
+      return -1;
+   t->step++;
+   return 1;
+}
+
+/*
+ * How many instructions past the linear form a program carries for its fog
+ * tail, read from the opcode counts: 0 for GL_LINEAR (one MAD), 1 for GL_EXP
+ * and 2 for GL_EXP2 (one EX2, and one or two more MULs than the linear
+ * program's `linear_muls`).  -1 for anything else.
+ */
+static int
+wc_fog_tail_extra(const struct tgsi_shader_info *info, unsigned linear_muls)
+{
+   const unsigned mad = info->opcode_count[TGSI_OPCODE_MAD];
+   const unsigned ex2 = info->opcode_count[TGSI_OPCODE_EX2];
+   const unsigned mul = info->opcode_count[TGSI_OPCODE_MUL];
+
+   if (mad == 1 && ex2 == 0 && mul == linear_muls)
+      return 0;
+   if (mad == 0 && ex2 == 1 && mul == linear_muls + 1)
+      return 1;
+   if (mad == 0 && ex2 == 1 && mul == linear_muls + 2)
+      return 2;
+   return -1;
+}
+
 static bool
 wildcat_vbuf_textured_fog_program(
    const struct sp_fragment_shader_variant *fs,
@@ -3262,7 +3384,15 @@ wildcat_vbuf_textured_fog_program(
    int color_in = -1, fog_in = -1, tex_in = -1;
    int sample_temp = -1, fog_temp = -1;
    bool match = true, direct = false, rgb_arm = false;
+   struct wc_fog_tail tail = { 0 };
+   /* The 2D program carries a coordinate MOV and so two MOVs; the 3D and
+    * cube programs one.  The fog tail adds 0, 1 or 2 instructions. */
+   const unsigned mov = info->opcode_count[TGSI_OPCODE_MOV];
+   const int extra = wc_fog_tail_extra(info, 1);
 
+   if (extra < 0 || (mov != 1 && mov != 2) ||
+       info->num_instructions != (mov == 2 ? 7u : 6u) + (unsigned)extra)
+      return false;
    if (info->processor != MESA_SHADER_FRAGMENT ||
        (info->num_inputs != 2 && info->num_inputs != 3) ||
        info->num_outputs != 1 ||
@@ -3278,13 +3408,8 @@ wildcat_vbuf_textured_fog_program(
         * directly (dumped: `TXP TEMP[0], IN[1], SAMP[0], 3D` and
         * `TEX TEMP[0], IN[1].xyzz, SAMP[0], CUBE`).
         */
-       (info->num_instructions != 7 && info->num_instructions != 6) ||
-       info->opcode_count[TGSI_OPCODE_MOV] !=
-          (info->num_instructions == 7 ? 2u : 1u) ||
        info->opcode_count[TGSI_OPCODE_TXP] +
           info->opcode_count[TGSI_OPCODE_TEX] != 1 ||
-       info->opcode_count[TGSI_OPCODE_MUL] != 1 ||
-       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
        info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
       return false;
@@ -3317,6 +3442,7 @@ wildcat_vbuf_textured_fog_program(
       return false;
 
    out->params_slot = -1;
+   out->mode = WC3C_FOG_LINEAR;
    out->fog_color_slot = -1;
    out->frag_color_slot = -1;
 
@@ -3439,6 +3565,23 @@ wildcat_vbuf_textured_fog_program(
          }
          break;
       case 3:
+         /* The fog factor: GL_EXP / GL_EXP2's tail, or the linear MAD_SAT. */
+         if (tail.step || op->Opcode == TGSI_OPCODE_MUL) {
+            const int r = tail.step ? wc_fog_tail_next(&tail, inst) :
+               (wc_fog_tail_open(&tail, inst, fog_in) &&
+                tail.temp != sample_temp ? 0 : -1);
+
+            match = r >= 0;
+            if (r == 0)
+               instruction--;
+            else if (r == 1) {
+               fog_temp = tail.temp;
+               out->params_slot = tail.params;
+               out->mode = tail.mode;
+            }
+            break;
+         }
+         out->mode = WC3C_FOG_LINEAR;
          match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
@@ -3518,6 +3661,9 @@ wildcat_vbuf_textured_fog_program(
    }
    tgsi_parse_free(&parse);
    out->base_rgb = rgb_arm;
+   if (out->mode != (extra == 0 ? WC3C_FOG_LINEAR :
+                     extra == 1 ? WC3C_FOG_EXP : WC3C_FOG_EXP2))
+      return false;
    return match && instruction == 7 && out->params_slot >= 0 &&
           out->fog_color_slot >= 0 &&
           (color_in >= 0 || out->frag_color_slot >= 0) &&
@@ -3563,10 +3709,15 @@ wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
    int color_in = -1, fog_in = -1, tex_in[2] = { -1, -1 };
    int temp[2] = { -1, -1 }, prod = -1, fog_temp = -1;
    bool match = true, rgba = false;
+   struct wc_fog_tail tail = { 0 };
+   int extra;
 
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
+   extra = wc_fog_tail_extra(info, 2);
+   if (extra < 0 || info->num_instructions != 10u + (unsigned)extra)
+      return false;
    if (info->processor != MESA_SHADER_FRAGMENT ||
        info->num_inputs != 4 || info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
@@ -3575,12 +3726,9 @@ wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
        info->const_buffers_declared != 1u ||
        info->immediate_count != 0 || info->uses_kill || info->writes_z ||
        info->indirect_files || info->dim_indirect_files ||
-       info->num_instructions != 10 ||
        info->opcode_count[TGSI_OPCODE_MOV] != 3 ||
        info->opcode_count[TGSI_OPCODE_TEX] +
              info->opcode_count[TGSI_OPCODE_TXP] != 2 ||
-       info->opcode_count[TGSI_OPCODE_MUL] != 2 ||
-       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
        info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
       return false;
@@ -3609,6 +3757,7 @@ wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
       return false;
 
    out->params_slot = -1;
+   out->mode = WC3C_FOG_LINEAR;
    out->fog_color_slot = -1;
    out->frag_color_slot = -1;
    out->two_unit = false;
@@ -3700,6 +3849,23 @@ wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
                                      TGSI_SWIZZLE_Z, TGSI_SWIZZLE_W));
          break;
       case 6:
+         /* The fog factor: GL_EXP / GL_EXP2's tail, or the linear MAD_SAT. */
+         if (tail.step || op->Opcode == TGSI_OPCODE_MUL) {
+            const int r = tail.step ? wc_fog_tail_next(&tail, inst) :
+               (wc_fog_tail_open(&tail, inst, fog_in) &&
+                tail.temp != temp[0] && tail.temp != temp[1] ? 0 : -1);
+
+            match = r >= 0;
+            if (r == 0)
+               instruction--;
+            else if (r == 1) {
+               fog_temp = tail.temp;
+               out->params_slot = tail.params;
+               out->mode = tail.mode;
+            }
+            break;
+         }
+         out->mode = WC3C_FOG_LINEAR;
          match = op->Opcode == TGSI_OPCODE_MAD && op->Saturate &&
                  op->NumDstRegs == 1 && op->NumSrcRegs == 3 &&
                  inst->Dst[0].Register.File == TGSI_FILE_TEMPORARY &&
@@ -3769,7 +3935,9 @@ wildcat_vbuf_two_unit_fog_program(const struct sp_fragment_shader_variant *fs,
    }
    tgsi_parse_free(&parse);
    if (!match || instruction != 10 || out->params_slot < 0 ||
-       out->fog_color_slot < 0)
+       out->fog_color_slot < 0 ||
+       out->mode != (extra == 0 ? WC3C_FOG_LINEAR :
+                     extra == 1 ? WC3C_FOG_EXP : WC3C_FOG_EXP2))
       return false;
    out->two_unit = true;
    out->coord_input[0] = (unsigned)tex_in[0];
@@ -3786,13 +3954,15 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
    unsigned instruction = 0;
-   int fog_in = -1, color_in = -1;
+   int fog_in = -1, color_in = -1, extra;
    bool match = true;
+   struct wc_fog_tail tail = { 0 };
 
    if (!fs || !fs->tokens)
       return false;
    info = &fs->info;
    out->two_unit = false;
+   out->mode = WC3C_FOG_LINEAR;
    if (info->samplers_declared && !textured_fog_supported)
       return false;
    /* ABI 1.53: two samplers -- the two-unit MODULATE prefix. */
@@ -3817,8 +3987,8 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
        info->samplers_declared != 0 ||
        info->immediate_count != 0 || info->uses_kill ||
        info->writes_z ||
-       info->num_instructions != 4 ||
-       info->opcode_count[TGSI_OPCODE_MAD] != 1 ||
+       (extra = wc_fog_tail_extra(info, 0)) < 0 ||
+       info->num_instructions != 4u + (unsigned)extra ||
        info->opcode_count[TGSI_OPCODE_LRP] != 1 ||
        info->opcode_count[TGSI_OPCODE_MOV] != 1 ||
        info->opcode_count[TGSI_OPCODE_END] != 1)
@@ -3857,6 +4027,21 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
       op = &inst->Instruction;
       switch (instruction++) {
       case 0:
+         /* GL_EXP / GL_EXP2: the exponential tail into TEMP[0]. */
+         if (tail.step || op->Opcode == TGSI_OPCODE_MUL) {
+            const int r = tail.step ? wc_fog_tail_next(&tail, inst) :
+               (wc_fog_tail_open(&tail, inst, fog_in) && tail.temp == 0 ?
+                0 : -1);
+
+            match = r >= 0;
+            if (r == 0)
+               instruction--;
+            else if (r == 1) {
+               out->params_slot = tail.params;
+               out->mode = tail.mode;
+            }
+            break;
+         }
          /* f = saturate(|fogc| * params.x + params.y) -- the abs is the
           * per-fragment |eye z| of the mesa #15407 fix and is REQUIRED
           * (see wildcat_fog_src_abs_is). */
@@ -3935,6 +4120,9 @@ wildcat_vbuf_fog_program(const struct sp_fragment_shader_variant *fs,
       }
    }
    tgsi_parse_free(&parse);
+   if (out->mode != (extra == 0 ? WC3C_FOG_LINEAR :
+                     extra == 1 ? WC3C_FOG_EXP : WC3C_FOG_EXP2))
+      return false;
    return match && instruction == 4 && out->params_slot >= 0 &&
           out->fog_color_slot >= 0 &&
           (color_in >= 0 || out->frag_color_slot >= 0) &&
@@ -3974,6 +4162,26 @@ wildcat_vbuf_fog_state(struct wildcat_vbuf_render *wvr,
    if (!ci->ptr || ci->size < need * 4 * sizeof(float))
       return false;
    c = (const float *)ci->ptr;
+
+   /*
+    * GL_EXP and GL_EXP2.  The program carries density/ln 2 in .z and
+    * density/sqrt(ln 2) in .w (STATE_FOG_PARAMS_OPTIMIZED), and the
+    * vendor's coordinate is 65536/6 x density over the EXP ramp and
+    * 65536/2.5 x density over the EXP2 ramp, bias 0
+    * (wc3c_fog_scale_bias, docs/09-geometry-engine.md section 9.15.2).
+    */
+   if (prog->mode == WC3C_FOG_EXP || prog->mode == WC3C_FOG_EXP2) {
+      const float k = c[prog->params_slot * 4 +
+                        (prog->mode == WC3C_FOG_EXP ? 2 : 3)];
+      const float density = prog->mode == WC3C_FOG_EXP ?
+         k * (float)M_LN2 : k * sqrtf((float)M_LN2);
+
+      if (!isfinite(k) || k < 0.0f ||
+          wc3c_fog_scale_bias(prog->mode, 0.0f, 0.0f, density, scale, bias))
+         return false;
+      *color = wc3c_pack_fog_color(&c[prog->fog_color_slot * 4]);
+      return true;
+   }
 
    /*
     * The vendor's own arithmetic, restored (ABI 1.32).
@@ -4403,7 +4611,7 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       wildcat_drops.soft_fog_declined++;
    } else if (wvr->fog_ok) {
       state->fog = 1;
-      state->fog_mode = WC3C_FOG_LINEAR;
+      state->fog_mode = wvr->fog_prog.mode;
       state->fog_color = wvr->fog_color;
       state->fog_scale = wvr->fog_scale;
       state->fog_bias = wvr->fog_bias;
@@ -16309,7 +16517,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          else if (!wildcat_vbuf_fog_state(wvr, &wvr->fog_prog,
                                           &wvr->fog_scale, &wvr->fog_bias,
                                           &wvr->fog_color))
-            wvr->fog_decline = "the fog constants are not a GL_LINEAR range";
+            wvr->fog_decline = "the fog constants are not a usable range "
+                               "or density";
          else if (!wildcat_vbuf_fog_modelview(wvr, sp))
             wvr->fog_decline = "no modelview readable from the vertex "
                                "program";
