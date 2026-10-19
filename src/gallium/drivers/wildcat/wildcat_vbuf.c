@@ -1224,6 +1224,8 @@ static struct {
    /* Vertices whose texture coordinate carried a q != 1, i.e. draws that used
     * glTexCoord4f/TXP projectively.  See wildcat_vbuf_rcp_q(). */
    unsigned proj_texcoord_vertices;
+   /* ABI 1.79: vertices with q != 1 sent projective, divided per fragment. */
+   unsigned proj_texcoord_fragment;
    /* ABI 1.72: fast-packer triangles sent in a packed layout.  Last, so no
     * counter above moves. */
    unsigned pack_packed_triangles;
@@ -1478,6 +1480,10 @@ static void wildcat_report_drops(void)
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
              wildcat_drops.hw_copies);
+   if (wildcat_drops.proj_texcoord_fragment)
+      mesa_logw("wildcat: projective texture coordinates: %u vertices with "
+                "q != 1 sent as (s, t, r, q), divided per fragment\n",
+                wildcat_drops.proj_texcoord_fragment);
    if (wildcat_drops.proj_texcoord_vertices)
       mesa_logw("wildcat: projective texture coordinates: %u vertices with "
                 "q != 1, divided at the vertex (exact while q is constant "
@@ -3028,6 +3034,31 @@ wildcat_vbuf_rcp_q(float q)
    return q == 0.0f ? 1.0f : 1.0f / q;
 }
 
+/*
+ * Whether some vertex of this batch carries a q other than 1 on the one 2D
+ * unit -- the only case the projective layout serves (ABI 1.79).
+ */
+static ATTRIBUTE_NOINLINE bool
+wildcat_vbuf_batch_projective(const struct wildcat_vbuf_render *wvr,
+                              const uint16_t *indices, unsigned n)
+{
+   unsigned i;
+
+   if (!wvr->cs.projective_supported || wvr->texture_units != 1 ||
+       !wvr->have_texcoord[0] || !wildcat_cs_textured(&wvr->cs) ||
+       wvr->cs.texture.target != WC3C_TEX_TARGET_2D)
+      return false;
+   for (i = 0; i < n; i++) {
+      const float *v = (const float *)(
+         (const uint8_t *)wvr->vertex_buffer +
+         (size_t)indices[i] * wvr->vertex_size);
+
+      if (v[wvr->coord_offset[0] + 3] != 1.0f)
+         return true;
+   }
+   return false;
+}
+
 static void
 wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
                          unsigned index, float inv_map_width,
@@ -3054,6 +3085,24 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
        * normalized 2D texture, 1/pot_w for a RECT one, whose coordinates arrive
        * in texels (see wildcat_vbuf_sync_texture_unit).
        */
+      if (texcoords == 4 && wvr->texture_units == 1) {
+         /* ABI 1.79: the projective (s, t, r, q), divided per fragment by
+          * the rasterizer.  The POT scale and bias apply to s/q, so in
+          * homogeneous form the bias is multiplied by q. */
+         const float *c = v + wvr->coord_offset[0];
+         const float q = wvr->have_texcoord[0] ? c[3] : 1.0f;
+
+         if (q != 1.0f)
+            wildcat_drops.proj_texcoord_fragment++;
+         wildcat_pack_float(&out[0], wvr->have_texcoord[0] ?
+                            c[0] * wvr->tex_s_scale[0] +
+                            wvr->tex_s_bias[0] * q : wvr->tex_s_bias[0]);
+         wildcat_pack_float(&out[1], wvr->have_texcoord[0] ?
+                            c[1] * wvr->tex_t_scale[0] +
+                            wvr->tex_t_bias[0] * q : wvr->tex_t_bias[0]);
+         wildcat_pack_float(&out[2], wvr->have_texcoord[0] ? c[2] : 0.0f);
+         wildcat_pack_float(&out[3], q);
+      } else
       for (unsigned u = 0; u < wvr->texture_units; u++) {
          const float *c = v + wvr->coord_offset[u];
          const bool have = wvr->have_texcoord[u];
@@ -9092,6 +9141,13 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    /* And no n-gon class: this path emits decomposed triangles (ABI 1.51). */
    wildcat_cs_set_ngon(&wvr->cs, 0);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
+   /* ABI 1.79: a triangle batch whose one 2D unit has some q != 1 sends the
+    * projective (s, t, r, q) for the rasterizer to divide per fragment; see
+    * wildcat_vbuf_rcp_q for why the per-vertex divide is only exact when q is
+    * constant across a primitive. */
+   wildcat_cs_set_projective(&wvr->cs,
+      primitive.primitive == WC3C_PRIMITIVE_TRIANGLES &&
+      wildcat_vbuf_batch_projective(wvr, indices, nr_indices));
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
                         &fragment))
@@ -14250,6 +14306,22 @@ wildcat_sp_restore_deferred(struct wildcat_vbuf_render *wvr)
    }
 }
 
+/*
+ * ABI 1.79: the states the projective (s, t, r, q) layout is taken in -- one
+ * 2D unit, unlit, no texgen, unfogged, no user clip, multisampling or
+ * polygon mode (the kernel's measured envelope).
+ */
+static bool
+wildcat_hwtl_projective_ok(const struct wildcat_vbuf_render *wvr,
+                           unsigned units, bool lit, uint32_t texgen_codes,
+                           bool clip_hw, bool poly_hw)
+{
+   return units == 1 && !lit && !texgen_codes &&
+          wvr->cs.projective_supported &&
+          wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
+          !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active && !poly_hw;
+}
+
 static void
 wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
 {
@@ -14506,6 +14578,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_vbuf_sync_texture(wvr, MESA_PRIM_TRIANGLES);
       wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
    }
+   /* A draw-module batch may have left the projective layout chosen. */
+   wildcat_cs_set_projective(&wvr->cs, false);
    textured = wildcat_cs_textured(&wvr->cs);
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
@@ -15037,6 +15111,18 @@ probed:
                           tex_a2[i][3][2] != 0.0f)) ||
           tex[i].a[3][3] + (tex[i].two ? tex_a2[i][3][3] : 0.0f) +
              tex[i].bias[3] != 1.0f) {
+         /*
+          * ABI 1.79: one unlit, unfogged 2D unit sends the projective
+          * (s, t, r, q) and the rasterizer divides per fragment; the kernel
+          * takes it on triangle lists beside nothing it has not measured.
+          */
+         if (tex[i].present && i == 0 &&
+             wildcat_hwtl_projective_ok(wvr, units, lit, texgen_codes,
+                                        clip_hw, poly_hw)) {
+            wildcat_cs_set_projective(&wvr->cs, true);
+            texcoords = wildcat_vbuf_texcoord_count(wvr);
+            continue;
+         }
          wildcat_hwtl_fallback(wvr, "the texture coordinate is projective or "
                                "not affine");
          return false;
@@ -15149,6 +15235,16 @@ probed:
       wildcat_hwtl_fallback(wvr, "a position format the packer cannot "
                             "decode");
       return false;
+   }
+   /* ABI 1.79: a four-component texcoord array whose q reaches the output
+    * (glTexCoord4) is projective too, though its map looks affine. */
+   if (!wvr->cs.projective && textured && tex_slot[0] >= 0 &&
+       tex[0].linear && tex[0].a[3][3] != 0.0f &&
+       util_format_get_nr_components(tex_attr[0].format) == 4 &&
+       wildcat_hwtl_projective_ok(wvr, units, lit, texgen_codes, clip_hw,
+                                  poly_hw)) {
+      wildcat_cs_set_projective(&wvr->cs, true);
+      texcoords = wildcat_vbuf_texcoord_count(wvr);
    }
    pos_is_2d = pos_attr.format == PIPE_FORMAT_R32G32_FLOAT;
 
@@ -15954,6 +16050,23 @@ probed:
 #endif
                      src_v = v;
                   }
+                  if (texcoords == 4 && units == 1) {
+                     /* ABI 1.79: the projective (s, t, r, q); the POT bias
+                      * applies to s/q, so it is multiplied by q here. */
+                     const float q = src_v[3];
+
+                     if (q != 1.0f)
+                        wildcat_drops.proj_texcoord_fragment++;
+                     wildcat_pack_float(&ot[0], src_v[0] *
+                                                wvr->tex_s_scale[u] +
+                                                wvr->tex_s_bias[u] * q);
+                     wildcat_pack_float(&ot[1], src_v[1] *
+                                                wvr->tex_t_scale[u] +
+                                                wvr->tex_t_bias[u] * q);
+                     wildcat_pack_float(&ot[2], src_v[2]);
+                     wildcat_pack_float(&ot[3], q);
+                     continue;
+                  }
                   /* s/q before the POT scale; see wildcat_vbuf_rcp_q().
                    * wc_hwtl_fetch() sets component 3 to 1 for every narrow
                    * format and wc_hwtl_apply() is a full 4x4, so this is the
@@ -16721,6 +16834,7 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
    wildcat_cs_set_lighting(&wvr->cs, NULL);
    wildcat_cs_set_texgen(&wvr->cs, 0, NULL, NULL);
    wildcat_cs_set_ngon(&wvr->cs, 0);
+   wildcat_cs_set_projective(&wvr->cs, false);
    wildcat_cs_set_clip(&wvr->cs, 0, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
    wildcat_cs_disable_texture_unit(&wvr->cs, 1);
