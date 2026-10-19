@@ -14380,7 +14380,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
              (info->mode == MESA_PRIM_TRIANGLES ||
               info->mode == MESA_PRIM_TRIANGLE_STRIP ||
               info->mode == MESA_PRIM_TRIANGLE_FAN) &&
-             !(rast->point_smooth &&
+             /* ABI 1.78: point smoothing under a POINT face */
+             !(rast->point_smooth && !wvr->cs.smooth_point_face_supported &&
                (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
                 rast->fill_back == PIPE_POLYGON_MODE_POINT));
    /*
@@ -14402,8 +14403,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
              /* GL_FLAT rides the same per-primitive colour-uniformity check
               * the triangle path uses (wc_hwtl_triangle knows these modes,
               * so the check below covers every corner of every quad). */
+             /* ABI 1.78 smooths a POINT face on the cull-class routine;
+              * GL_POLYGON's routine 0x25 is a different image */
              !(rast->point_smooth &&
-               rast->fill_front == PIPE_POLYGON_MODE_POINT) &&
+               rast->fill_front == PIPE_POLYGON_MODE_POINT &&
+               (!wvr->cs.smooth_point_face_supported ||
+                info->mode == MESA_PRIM_POLYGON)) &&
              (info->mode == MESA_PRIM_QUADS ?
               (draw_one->count >= 4u && draw_one->count % 4u == 0 &&
                draw_one->count <= 508u) :
@@ -15453,6 +15458,9 @@ probed:
       primitive.line_width = rast->line_width;
       primitive.flatshade = 0;
       primitive.point_smooth = rast->point_smooth;
+      primitive.smooth_point_face = rast->point_smooth &&
+         (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
+          rast->fill_back == PIPE_POLYGON_MODE_POINT);
       primitive.line_smooth = rast->line_smooth;
       primitive.line_stipple = rast->line_stipple_enable;
       if (primitive.line_stipple) {
@@ -15471,6 +15479,7 @@ probed:
 
       primitive.primitive = WC3C_PRIMITIVE_TRIANGLES;
       primitive.flatshade = 1;
+      primitive.smooth_point_face = 0;
       wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
    } else {
       wildcat_cs_set_primitive_raster(&wvr->cs, NULL);

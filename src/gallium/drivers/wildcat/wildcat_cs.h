@@ -285,6 +285,9 @@ struct wildcat_cs {
    /* ABI 1.76: up to 32 lights (DRM_WILDCAT_FEATURE_LIGHTS_32); 8 before. */
    /* ABI 1.77: lighting beside texgen (DRM_WILDCAT_FEATURE_LIT_TEXGEN). */
    bool lit_texgen_supported;
+   /* ABI 1.78: point smoothing under a GL_POINT face
+    * (DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE). */
+   bool smooth_point_face_supported;
    bool lights32_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */

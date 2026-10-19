@@ -382,6 +382,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->flat_shade_supported = features & DRM_WILDCAT_FEATURE_FLAT_SHADE;
    cs->lights32_supported = features & DRM_WILDCAT_FEATURE_LIGHTS_32;
    cs->lit_texgen_supported = features & DRM_WILDCAT_FEATURE_LIT_TEXGEN;
+   cs->smooth_point_face_supported =
+      features & DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -1518,6 +1520,9 @@ wildcat_cs_set_primitive_raster(
    else {
       cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
       cs->primitive_raster.flatshade = 0;
+      /* Read by the texture emitter without the polygon mode beside it,
+       * so a stale one would follow the next filled draw. */
+      cs->primitive_raster.smooth_point_face = 0;
    }
 }
 
@@ -1607,6 +1612,8 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES)
       return -1;
    execute_function = wildcat_cs_msaa_execute_function(cs, fragment);
+   /* ABI 1.78: vertex-state mask bit 0x40 for a smooth POINT face. */
+   cs->cull.smooth_point_class = cs->primitive_raster.smooth_point_face;
    /*
     * ABI 1.42: a clipped draw runs routine 0x24 for every primitive class.
     * Triangles only, and never beside multisampling -- both refused here so a
@@ -1748,8 +1755,12 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
           cs->clip.enabled ||
+          /* ABI 1.78 takes point smoothing under the POINT face */
           (cs->primitive_raster.point_smooth &&
-           wc3c_polygon_has(&cs->cull, WC3C_POLYGON_POINT)) ||
+           wc3c_polygon_has(&cs->cull, WC3C_POLYGON_POINT) &&
+           (!cs->primitive_raster.smooth_point_face ||
+            !cs->smooth_point_face_supported ||
+            cs->ngon == WC3C_CMD_PRIM_POLYGON)) ||
           (wc3c_polygon_two_sided(&cs->cull) &&
            (cs->texture1.enabled ||
             (cs->texture.enabled &&
