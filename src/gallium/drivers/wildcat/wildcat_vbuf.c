@@ -961,6 +961,17 @@ struct wildcat_vbuf_render {
     */
    uint32_t poly_stipple[32];
    bool poly_stipple_hw;
+   /*
+    * The Cougar applies GL_POLYGON_OFFSET_FILL per fragment on every native
+    * path (the polygon raster mode's offset bit and registers 13/14), so the
+    * draw module's offset stage is kept off FILL faces
+    * (draw_enable_poly_offset_fill).  With it on, a CPU-T&L draw was offset
+    * twice -- the stage moved the vertices' window z by units * 2 LSB and the
+    * hardware added units * 1 LSB more: glwcoffset measured 3 LSB per unit and
+    * twice the slope term.  Put back around every software divert, because
+    * softpipe has no other source of the offset.
+    */
+   bool poly_offset_hw;
 
    /*
     * Hardware-T&L probe scratch.  Kept with the context rather than on the
@@ -14230,6 +14241,25 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
               info->mode == MESA_PRIM_POLYGON ?
               (draw_one->count >= 3u && draw_one->count <= 511u) : false);
    poly_hw = poly_hw || ngon_hw;
+   /*
+    * GL_POLYGON_OFFSET_LINE / _POINT on an unfilled face.  The engine's
+    * generated edges and vertices rasterize with the Cougar line / point
+    * registers, whose offset bits no stream arms yet, so the engine draws them
+    * unoffset (glwcoffset `line` / `point`: 0 LSB).  The draw module offsets
+    * the triangle before its unfilled stage splits it, so it goes there.  Both
+    * factor and units zero is GL's no-op, as the vendor reads it
+    * (__C3ValidateRasterizationRegisters@00102f30 arms nothing then).
+    */
+   if (poly_hw && (rast->offset_scale != 0.0f || rast->offset_units != 0.0f) &&
+       ((rast->offset_line &&
+         (rast->fill_front == PIPE_POLYGON_MODE_LINE ||
+          rast->fill_back == PIPE_POLYGON_MODE_LINE)) ||
+        (rast->offset_point &&
+         (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
+          rast->fill_back == PIPE_POLYGON_MODE_POINT)))) {
+      wildcat_hwtl_fallback(wvr, "polygon offset on a LINE or POINT face");
+      return false;
+   }
    if (rast->rasterizer_discard || rast->clip_halfz ||
        (rast->clip_plane_enable && !clip_hw) ||
        ((rast->fill_front != PIPE_POLYGON_MODE_FILL ||
@@ -17190,11 +17220,15 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * poke at draw->pipeline. */
          if (wvr->poly_stipple_hw)
             draw_enable_poly_stipple(sp->draw, true);
+         if (wvr->poly_offset_hw)
+            draw_enable_poly_offset_fill(sp->draw, true);
          wildcat_sp_restore_deferred(wvr);
          wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
                                 num_draws);
          if (wvr->poly_stipple_hw)
             draw_enable_poly_stipple(sp->draw, false);
+         if (wvr->poly_offset_hw)
+            draw_enable_poly_offset_fill(sp->draw, false);
          draw_set_rasterize_stage(sp->draw, wvr->native_stage);
          draw_set_render(sp->draw, &wvr->base);
          wildcat_software_render_wvr = NULL;
@@ -19540,6 +19574,12 @@ wildcat_vbuf_install(struct pipe_context *context)
        softpipe->draw->pipeline.pstipple) {
       wvr->poly_stipple_hw = true;
       draw_enable_poly_stipple(softpipe->draw, false);
+   }
+   /* See poly_offset_hw.  A kernel without the feature renders without the
+    * hardware offset, so the draw module keeps applying it there. */
+   if (wvr->cs.polygon_offset_supported) {
+      wvr->poly_offset_hw = true;
+      draw_enable_poly_offset_fill(softpipe->draw, false);
    }
 
    /*
