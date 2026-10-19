@@ -881,6 +881,12 @@ struct wildcat_vbuf_render {
     * native backend only has the live scanout as a physical destination. */
    bool software_render;
    /*
+    * wildcat_hwtl_draw_multi hands a range the engine declined back to
+    * wildcat_draw_vbo; this skips the engine attempt there, which would only
+    * decline the same range again.
+    */
+   bool hwtl_skip;
+   /*
     * The divert's bounds pre-pass (wildcat_vbuf_draw_bounds): while set, the
     * vbuf render only accumulates window-space positions and emits nothing.
     */
@@ -1229,6 +1235,12 @@ static struct {
     * and the vertices that saved against the triangle lists. */
    unsigned native_quad_draws;
    uint64_t native_quad_verts_saved;
+   /* GL calls the engine took as several draws (wildcat_hwtl_draw_multi):
+    * the calls, the draws they became, and the ranges of them handed back
+    * after the first had been taken. */
+   unsigned multi_calls;
+   unsigned multi_draws;
+   unsigned multi_handed_back;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1387,6 +1399,11 @@ static void wildcat_report_drops(void)
                    "headers, %llu vertices fewer than triangle lists\n",
                    wildcat_drops.native_quad_draws,
                    (unsigned long long)wildcat_drops.native_quad_verts_saved);
+      if (wildcat_drops.multi_calls)
+         mesa_logw("wildcat: %u multi-draw, primitive-restart or instanced "
+                   "calls taken as %u engine draws, %u ranges handed back\n",
+                   wildcat_drops.multi_calls, wildcat_drops.multi_draws,
+                   wildcat_drops.multi_handed_back);
       if (wildcat_drops.flush_submits || wildcat_drops.flush_finishes)
          mesa_logw("wildcat: non-frame flushes: %u submitted without a "
                    "wait, %u finished (glFinish)\n",
@@ -9207,6 +9224,9 @@ struct wc_hwtl_attr {
     * too -- so it stays UINT_MAX and the caller is no less careful than the
     * software path. */
    unsigned max_index;
+   /* Mesa's own decoder for a format the switch in wc_hwtl_fetch does not
+    * list (wc_hwtl_generic_fetch); NULL for the listed ones. */
+   util_format_fetch_rgba_func_ptr fetch;
 };
 
 static void *(*wildcat_orig_create_vs_state)(struct pipe_context *,
@@ -13400,10 +13420,36 @@ wc_hwtl_fetch(const struct wc_hwtl_attr *a, unsigned index, float out[4])
       out[3] = 1.0f;
       return true;
    default:
+      /* Every other format the attribute resolution let through: GL's byte,
+       * short, int and double arrays (the vendor converts the same sources
+       * in __TCConvert*).  Missing components come back as (0, 0, 0, 1), GL's
+       * attribute default. */
+      if (a->fetch) {
+         a->fetch(out, p, 0, 0);
+         return true;
+      }
       out[0] = out[1] = out[2] = 0.0f;
       out[3] = 1.0f;
       return false;
    }
+}
+
+/*
+ * Mesa's decoder for a vertex format the switch above does not list -- the
+ * same per-format fetch the draw module's translate stage runs, so a draw
+ * decodes identically on either path.  It reads through memcpy, so an
+ * unaligned element is safe on sparc64.  NULL for a pure integer format,
+ * which no fixed-function attribute sources and which has no float fetch.
+ */
+static util_format_fetch_rgba_func_ptr
+wc_hwtl_generic_fetch(enum pipe_format f)
+{
+   const struct util_format_description *d = util_format_description(f);
+
+   if (!d || d->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       util_format_is_pure_integer(f))
+      return NULL;
+   return util_format_fetch_rgba_func(f);
 }
 
 /* Bytes wc_hwtl_fetch() reads; 0 for a format it does not decode. */
@@ -13418,7 +13464,26 @@ wc_hwtl_format_size(enum pipe_format f)
    case PIPE_FORMAT_R8G8B8A8_UNORM:
    case PIPE_FORMAT_B8G8R8A8_UNORM:	return 4;
    case PIPE_FORMAT_R8G8B8_UNORM:	return 3;
-   default:				return 0;
+   default:
+      return wc_hwtl_generic_fetch(f) ? util_format_get_blocksize(f) : 0;
+   }
+}
+
+/* Whether the switch in wc_hwtl_fetch lists the format itself. */
+static bool
+wc_hwtl_format_listed(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+   case PIPE_FORMAT_R32G32B32_FLOAT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8_UNORM:
+      return true;
+   default:
+      return false;
    }
 }
 
@@ -13434,12 +13499,21 @@ wc_hwtl_format_is_unorm8(enum pipe_format f)
           f == PIPE_FORMAT_R8G8B8_UNORM;
 }
 
-/* The IVA carries three position floats and nothing else, so only these two
- * formats can be handed to the geometry engine unchanged. */
-static bool
-wc_hwtl_position_format(enum pipe_format f)
+/*
+ * The position components a format carries, or 0 when the packer cannot
+ * decode it.  The packed vertex carries (x, y, z) and the engine supplies
+ * w = 1, so up to three components of any decodable type go out as they are
+ * (a missing z is 0, GL's default); a fourth is only right when every w is 1,
+ * which wildcat_hwtl_draw checks before taking the draw.
+ */
+static unsigned
+wc_hwtl_position_components(enum pipe_format f)
 {
-   return f == PIPE_FORMAT_R32G32B32_FLOAT || f == PIPE_FORMAT_R32G32_FLOAT;
+   const struct util_format_description *d = util_format_description(f);
+
+   if (!d || !wc_hwtl_format_size(f))
+      return 0;
+   return d->nr_channels;
 }
 
 static void
@@ -13640,6 +13714,34 @@ wc_hwtl_resolve(const struct pipe_draw_info *info, const void *idx,
    }
    v += bias;
    return v < 0 ? 0u : (unsigned)v;
+}
+
+/*
+ * Whether every vertex the draw reads has w == 1, so a four-component
+ * position array can go out as (x, y, z) beside the engine's own w = 1.
+ * piglit_draw_rect* -- and with it a large share of Piglit -- draws with vec4
+ * positions whose w is 1, which used to keep those draws off the engine.
+ * Any other w (a projective object position) keeps the draw module, whose
+ * clipper works in homogeneous space.  Its own function so the scan's locals
+ * stay out of wildcat_hwtl_draw's frame (hwtl-draw-locals-not-free).
+ */
+static ATTRIBUTE_NOINLINE bool
+wc_hwtl_position_w_is_one(const struct wc_hwtl_attr *a,
+                          const struct pipe_draw_info *info, const void *idx,
+                          const struct pipe_draw_start_count_bias *d,
+                          unsigned max_index)
+{
+   unsigned k;
+
+   for (k = 0; k < d->count; k++) {
+      float in[4];
+      unsigned vi = MIN2(wc_hwtl_resolve(info, idx, d->start, d->index_bias,
+                                         k), max_index);
+
+      if (!wc_hwtl_fetch(a, vi, in) || in[3] != 1.0f)
+         return false;
+   }
+   return true;
 }
 
 /*
@@ -14840,6 +14942,7 @@ probed:
 
          if (i >= 4 && i < 6 && !(tex[i - 4].present && tex[i - 4].two)) {
             dst[i]->max_index = UINT_MAX;
+            dst[i]->fetch = NULL;
             continue;
          }
          if (needed[i] >= ve->count) {
@@ -14866,6 +14969,21 @@ probed:
          dst[i]->stride = e->src_stride;
          dst[i]->format = (enum pipe_format)e->src_format;
          dst[i]->max_index = UINT_MAX;
+         /*
+          * Decide the decoder now, before anything is emitted.  A format the
+          * pack loop met undecoded used to drop the rest of the draw
+          * (hwtl_bad_format); one Mesa cannot fetch as floats is now a
+          * fallback, and every other one is decoded.
+          */
+         dst[i]->fetch = NULL;
+         if (!wc_hwtl_format_listed(dst[i]->format)) {
+            dst[i]->fetch = wc_hwtl_generic_fetch(dst[i]->format);
+            if (!dst[i]->fetch) {
+               wildcat_hwtl_fallback(wvr, "a vertex array format the packer "
+                                     "cannot decode");
+               return false;
+            }
+         }
          /*
           * Every element sits at base + index*stride, so if BOTH are 4-byte
           * aligned then every element is, and wc_hwtl_fetch() can use plain
@@ -14896,8 +15014,9 @@ probed:
       if (lit_attr)
          max_index = MIN2(max_index, nrm_attr.max_index);
    }
-   if (!wc_hwtl_position_format(pos_attr.format)) {
-      wildcat_hwtl_fallback(wvr, "the position array is not 2 or 3 floats");
+   if (!wc_hwtl_position_components(pos_attr.format)) {
+      wildcat_hwtl_fallback(wvr, "a position format the packer cannot "
+                            "decode");
       return false;
    }
    pos_is_2d = pos_attr.format == PIPE_FORMAT_R32G32_FLOAT;
@@ -14910,6 +15029,13 @@ probed:
          wildcat_hwtl_fallback(wvr, "an unmapped index buffer");
          return false;
       }
+   }
+   if (wc_hwtl_position_components(pos_attr.format) > 3 &&
+       !wc_hwtl_position_w_is_one(&pos_attr, info, idx, draw_one,
+                                  max_index)) {
+      wildcat_hwtl_fallback(wvr, "a four-component position whose w is "
+                            "not 1");
+      return false;
    }
 
    /*
@@ -15362,7 +15488,10 @@ probed:
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
       !pos_eye && !wvr->bitmap_alpha_carrier &&
       !ngon_hw && !hw_flat &&
-      (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT || pos_is_2d) &&
+      /* A vec4 position reaches here only with every w 1; the fast loops
+       * read x, y, z and skip it. */
+      (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT ||
+       pos_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT || pos_is_2d) &&
       pos_attr.aligned &&
       /* A float colour carries its clamp into the fast loop (col_mode 4
        * and 6); the unorm8 ones never need it. */
@@ -16747,6 +16876,116 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
                  const struct pipe_draw_indirect_info *indirect,
                  const struct pipe_draw_start_count_bias *draws,
+                 unsigned num_draws);
+
+/* The raw index at `i`, before the bias: what primitive restart compares. */
+static unsigned
+wc_hwtl_raw_index(const struct pipe_draw_info *info, const void *idx,
+                  unsigned i)
+{
+   switch (info->index_size) {
+   case 1:
+      return ((const uint8_t *)idx)[i];
+   case 2:
+      return ((const uint16_t *)idx)[i];
+   default:
+      return ((const uint32_t *)idx)[i];
+   }
+}
+
+/*
+ * One GL call can be several independent draws: the ranges of a multi-draw
+ * (immediate mode's glBegin/glEnd groups reach the driver this way too), the
+ * runs between primitive-restart indices, and the copies of an instanced
+ * draw -- fixed function reads no instance ID, so every copy is the same draw
+ * unless an attribute advances per instance, which the attribute resolution
+ * declines.  The engine takes them one at a time; before this only a lone
+ * draw was offered to it, so every multi-draw ran on the draw module, and a
+ * fogged one lost its fog there.
+ *
+ * Returns false only when the FIRST draw was declined with nothing emitted:
+ * the caller then sends the whole call wherever a declined draw goes.  A later
+ * decline (a range the engine cannot frame, or whose positions have a w that
+ * is not 1) sends just that range there, through wildcat_draw_vbo with the
+ * engine attempt skipped, and the ranges after it are offered to the engine
+ * again.
+ */
+static bool
+wildcat_hwtl_draw_multi(struct pipe_context *pipe,
+                        struct wildcat_vbuf_render *wvr,
+                        const struct pipe_draw_info *info,
+                        unsigned drawid_offset,
+                        const struct pipe_draw_start_count_bias *draws,
+                        unsigned num_draws)
+{
+   struct pipe_draw_info one = *info;
+   const void *idx = NULL;
+   unsigned taken = 0, inst, k;
+
+   if (num_draws == 1 && info->instance_count == 1 &&
+       !info->primitive_restart)
+      return wildcat_hwtl_draw(wvr, info, &draws[0]);
+
+   one.instance_count = 1;
+   one.primitive_restart = false;
+   if (info->primitive_restart && info->index_size) {
+      idx = info->has_user_indices ? info->index.user :
+            (info->index.resource ?
+             softpipe_resource_data(info->index.resource) : NULL);
+      if (!idx) {
+         wildcat_hwtl_fallback(wvr, "an unmapped index buffer");
+         return false;
+      }
+   }
+   for (inst = 0; inst < info->instance_count; inst++) {
+      one.start_instance = info->start_instance + inst;
+      for (k = 0; k < num_draws; k++) {
+         const unsigned end = draws[k].start + draws[k].count;
+         unsigned i = draws[k].start, run_start = draws[k].start;
+
+         /* Without restart the loop below runs once, for the whole range. */
+         for (;;) {
+            struct pipe_draw_start_count_bias run = draws[k];
+
+            if (idx) {
+               while (i < end &&
+                      wc_hwtl_raw_index(info, idx, i) != info->restart_index)
+                  i++;
+               run.start = run_start;
+               run.count = i - run_start;
+            }
+            if (run.count) {
+               if (wildcat_hwtl_draw(wvr, &one, &run)) {
+                  taken++;
+               } else if (!taken) {
+                  return false;
+               } else {
+                  wildcat_drops.multi_handed_back++;
+                  wvr->hwtl_skip = true;
+                  wildcat_draw_vbo(pipe, &one, drawid_offset +
+                                   (info->increment_draw_id ? k : 0),
+                                   NULL, &run, 1);
+                  wvr->hwtl_skip = false;
+               }
+            }
+            if (!idx || i >= end)
+               break;
+            run_start = ++i;
+         }
+      }
+   }
+   if (!taken)
+      return false;
+   wildcat_drops.multi_calls++;
+   wildcat_drops.multi_draws += taken;
+   return true;
+}
+
+static void
+wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
+                 unsigned drawid_offset,
+                 const struct pipe_draw_indirect_info *indirect,
+                 const struct pipe_draw_start_count_bias *draws,
                  unsigned num_draws)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
@@ -17033,17 +17272,21 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * stream is touched, so the divert below starts from clean state.
        */
       if (!other_divert && (!fog || wvr->fog_ok) &&
-          wildcat_hwtl_enabled() && num_draws == 1 &&
-          !indirect && draws[0].count && info->instance_count) {
+          wildcat_hwtl_enabled() && (num_draws > 1 || draws[0].count) &&
+          !indirect && info->instance_count) {
          /*
           * softpipe's own preamble, because the hardware path reads the derived
           * state -- the mapped constants and the vertex shader the probe runs --
-          * directly.
+          * directly.  A range wildcat_hwtl_draw_multi handed back skips the
+          * attempt: the engine already declined it.
           */
-         wildcat_sp_update_derived_native(wvr, sp, u_reduced_prim(info->mode));
-
-         if (wildcat_hwtl_draw(wvr, info, &draws[0]))
-            return;
+         if (!wvr->hwtl_skip) {
+            wildcat_sp_update_derived_native(wvr, sp,
+                                             u_reduced_prim(info->mode));
+            if (wildcat_hwtl_draw_multi(pipe, wvr, info, drawid_offset,
+                                        draws, num_draws))
+               return;
+         }
          /*
           * Declined.  Clearing fog_ok turns this into an ordinary fog divert
           * below, attributed to the `fog` counter like any other.
