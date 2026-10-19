@@ -160,7 +160,7 @@ offset_first_tri(struct draw_stage *stage,
    /* Now determine if we need to do offsetting for the point/line/fill mode */
    switch (fill_mode) {
    case PIPE_POLYGON_MODE_FILL:
-      do_offset = rast->offset_tri;
+      do_offset = rast->offset_tri && stage->draw->pipeline.poly_offset_fill;
       break;
    case PIPE_POLYGON_MODE_LINE:
       do_offset = rast->offset_line;

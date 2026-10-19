@@ -114,7 +114,7 @@ draw_need_pipeline(const struct draw_context *draw,
       /* polygon offset */
       if (rasterizer->offset_point ||
           rasterizer->offset_line ||
-          rasterizer->offset_tri)
+          (rasterizer->offset_tri && draw->pipeline.poly_offset_fill))
          return true;
 
       /* two-side lighting */
@@ -236,7 +236,7 @@ validate_pipeline(struct draw_stage *stage)
 
    if (rast->offset_point ||
        rast->offset_line ||
-       rast->offset_tri) {
+       (rast->offset_tri && draw->pipeline.poly_offset_fill)) {
       draw->pipeline.offset->next = next;
       next = draw->pipeline.offset;
       need_det = true;
