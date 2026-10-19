@@ -571,6 +571,23 @@ draw_enable_poly_stipple(struct draw_context *draw, bool enable)
 
 
 /**
+ * Tells the draw module whether or not to offset the depth of FILL faces.
+ *
+ * A driver whose rasterizer applies GL_POLYGON_OFFSET_FILL itself must keep the
+ * draw module from applying it too, or a filled polygon is offset twice: once
+ * here, on the window z of its vertices, and once per fragment in the hardware.
+ * Only the FILL arm moves.  A LINE or POINT face is still offset here, because
+ * it reaches the driver as lines and points, which carry no polygon slope.
+ */
+void
+draw_enable_poly_offset_fill(struct draw_context *draw, bool enable)
+{
+   draw_do_flush(draw, DRAW_FLUSH_STATE_CHANGE);
+   draw->pipeline.poly_offset_fill = enable;
+}
+
+
+/**
  * Tells draw module whether to convert points to quads for sprite mode.
  */
 void

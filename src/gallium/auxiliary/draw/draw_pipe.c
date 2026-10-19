@@ -73,6 +73,7 @@ draw_pipeline_init(struct draw_context *draw)
    draw->pipeline.line_smooth = true;
    draw->pipeline.line_stipple = true;
    draw->pipeline.poly_stipple = true;
+   draw->pipeline.poly_offset_fill = true;
    draw->pipeline.point_sprite = true;
 
    return true;
