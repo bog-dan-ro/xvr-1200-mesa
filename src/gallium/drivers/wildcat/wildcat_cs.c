@@ -384,6 +384,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->lit_texgen_supported = features & DRM_WILDCAT_FEATURE_LIT_TEXGEN;
    cs->smooth_point_face_supported =
       features & DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE;
+   cs->projective_supported =
+      features & DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -1122,6 +1124,10 @@ wildcat_cs_texcoords(const struct wildcat_cs *cs)
     * target -- generated coordinates are dummies, pass-through ones real. */
    if (cs->normals && cs->texgen.enabled)
       return 3u;
+   /* ABI 1.79: one 2D unit's projective (s, t, r, q). */
+   if (cs->projective && !cs->normals && cs->texture.enabled &&
+       !cs->texture1.enabled && cs->texture.target == WC3C_TEX_TARGET_2D)
+      return 4u;
    return cs->texture.enabled ?
       wc3c_tex_coord_components(cs->texture.target) : 0;
 }
@@ -1462,6 +1468,18 @@ wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
    memcpy(cs->texgen.normal_matrix, normal_matrix,
           sizeof(cs->texgen.normal_matrix));
    memcpy(cs->texgen.modelview, modelview, sizeof(cs->texgen.modelview));
+}
+
+/*
+ * ABI 1.79: the next primitives carry one 2D unit's projective (s, t, r, q),
+ * which the rasterizer divides per fragment, instead of a per-vertex s/q.
+ * Only meaningful for an unlit, unfogged triangle list on one 2D unit; the
+ * layer above chooses it only there.
+ */
+void
+wildcat_cs_set_projective(struct wildcat_cs *cs, bool projective)
+{
+   cs->projective = projective && cs->projective_supported;
 }
 
 void

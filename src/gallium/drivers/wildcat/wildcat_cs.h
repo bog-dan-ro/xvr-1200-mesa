@@ -288,6 +288,11 @@ struct wildcat_cs {
    /* ABI 1.78: point smoothing under a GL_POINT face
     * (DRM_WILDCAT_FEATURE_SMOOTH_POINT_FACE). */
    bool smooth_point_face_supported;
+   /* ABI 1.79: one 2D unit may carry the projective (s, t, r, q) layout
+    * (DRM_WILDCAT_FEATURE_PROJECTIVE_TEXCOORD); `projective` is this
+    * batch's choice (wildcat_cs_set_projective). */
+   bool projective_supported;
+   bool projective;
    bool lights32_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
@@ -750,6 +755,7 @@ void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
  * value, 0 disables).  The committed triangle payload is then emitted as one
  * primitive of that class instead of a triangle list. */
 void wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim);
+void wildcat_cs_set_projective(struct wildcat_cs *cs, bool projective);
 /* The filled native class for the next committed payload (0 = triangles). */
 void wildcat_cs_set_prim_class(struct wildcat_cs *cs, uint32_t prim);
 
