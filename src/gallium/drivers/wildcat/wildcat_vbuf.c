@@ -11235,8 +11235,9 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
          if (sem->light_pos[i] >= 0 || sem->light_position[i] >= 0)
             nl++;
-         if (sem->light_amb[i] >= 0 || sem->light_dif[i] >= 0 ||
-             sem->light_spec[i] >= 0) {
+         if ((sem->light_amb[i] >= 0 || sem->light_dif[i] >= 0 ||
+              sem->light_spec[i] >= 0) &&
+             !wildcat_two_sided_lights_enabled()) {
             *why = "two-sided lighting with colour material (not factorized)";
             return false;
          }
@@ -11540,7 +11541,204 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * per-face scenecolors in the emission registers, the scene-ambient
     * register pinned to 1 (model ambient 0, one light ambient 1).
     */
-   if (sem->two_sided && n > 1) {
+   if (sem->two_sided && (amb_tracked || dif_tracked || spec_tracked ||
+                          emis_tracked)) {
+      /*
+       * Two-sided COLOUR MATERIAL.  ffvertex_prog's get_lightprod() loads
+       * the RAW light colour for a term the vertex colour tracks on a
+       * face, and that face's product otherwise -- so a term tracked on
+       * either face puts its raw colour in the table, each face that
+       * tracks it gets its __TCColorMaterial@002211f4 bit (front = the
+       * mode bit, back = the bit doubled), and a face that does not keeps
+       * its product as the material "product / raw light", one ratio for
+       * every light.  A term no face tracks takes the ratio form below's
+       * rule (lights = front products).  The model ambient register is
+       * shared: a face whose scene colour Mesa folded keeps it as the
+       * emission minus what that register adds back.
+       */
+      static const unsigned terms = 3;
+      static const uint32_t bits[3] = { 0x01u, 0x04u, 0x10u };
+      uint32_t mask = 0;
+      bool amb_raw = false;
+      unsigned f;
+
+      for (unsigned t = 0; t < terms; t++) {
+         const int *raw = t == 0 ? sem->light_amb :
+                          t == 1 ? sem->light_dif : sem->light_spec;
+         const int *fp = t == 0 ? sem->prod_amb :
+                         t == 1 ? sem->prod_dif : sem->prod_spec;
+         const int *bp = t == 0 ? sem->prod_amb_b :
+                         t == 1 ? sem->prod_dif_b : sem->prod_spec_b;
+         float *fm = t == 0 ? out->ambient :
+                     t == 1 ? out->diffuse : out->specular;
+         float *bm = t == 0 ? out->back_ambient :
+                     t == 1 ? out->back_diffuse : out->back_specular;
+         bool has_raw = false, has_f = false, has_b = false;
+
+         for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+            if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+               continue;
+            has_raw |= WC_HAVE(raw[i]);
+            has_f |= WC_HAVE(fp[i]);
+            has_b |= WC_HAVE(bp[i]);
+         }
+         if (has_raw) {
+            if (!has_f)
+               mask |= bits[t];
+            if (!has_b)
+               mask |= bits[t] << 1;
+         }
+         if (t == 0)
+            amb_raw = has_raw;
+         for (unsigned ch = 0; ch < 3; ch++) {
+            float lmax = 0.0f, fref = 0.0f, bref = 0.0f;
+            bool use_back = false;
+            unsigned k = 0;
+
+            /* The light colours, and the light the ratios are read at. */
+            for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+               const float r = WC_HAVE(raw[i]) ? WC_SLOT(raw[i])[ch] : 0.0f;
+               const float fv = WC_HAVE(fp[i]) ? WC_SLOT(fp[i])[ch] : 0.0f;
+               const float bv = WC_HAVE(bp[i]) ? WC_SLOT(bp[i])[ch] : 0.0f;
+               const float l = has_raw ? r : fv;
+
+               if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+                  continue;
+               if (fabsf(l) > fabsf(lmax)) {
+                  lmax = l;
+                  fref = fv;
+                  bref = bv;
+               }
+            }
+            if (!has_raw && lmax == 0.0f) {
+               /* No front product in this channel: the lights carry the
+                * back ones (materials 0 and 1), as in the ratio form. */
+               use_back = true;
+               for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+                  const float bv = WC_HAVE(bp[i]) ? WC_SLOT(bp[i])[ch] : 0.0f;
+
+                  if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+                     continue;
+                  if (fabsf(bv) > fabsf(lmax)) {
+                     lmax = bv;
+                     bref = bv;
+                  }
+               }
+               fref = 0.0f;
+            }
+            if (has_raw) {
+               fm[ch] = !has_f ? 1.0f : lmax != 0.0f ? fref / lmax : 0.0f;
+               bm[ch] = !has_b ? 1.0f : lmax != 0.0f ? bref / lmax : 0.0f;
+            } else if (use_back) {
+               fm[ch] = 0.0f;
+               bm[ch] = lmax != 0.0f ? 1.0f : 0.0f;
+            } else {
+               fm[ch] = 1.0f;
+               bm[ch] = bref / lmax;
+            }
+            for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+               const float r = WC_HAVE(raw[i]) ? WC_SLOT(raw[i])[ch] : 0.0f;
+               const float fv = WC_HAVE(fp[i]) ? WC_SLOT(fp[i])[ch] : 0.0f;
+               const float bv = WC_HAVE(bp[i]) ? WC_SLOT(bp[i])[ch] : 0.0f;
+               struct wc3c_light *lt;
+               float *lc, l;
+
+               if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+                  continue;
+               lt = &out->lights[k++];
+               lc = t == 0 ? lt->ambient : t == 1 ? lt->diffuse :
+                    lt->specular;
+               l = has_raw ? r : use_back ? bv : fv;
+               lc[ch] = l;
+               /* Every untracked face's products must come back. */
+               if (((!has_raw || has_f) &&
+                    fabsf(l * fm[ch] - fv) > 1e-5f * (1.0f + fabsf(fv))) ||
+                   ((!has_raw || has_b) &&
+                    fabsf(l * bm[ch] - bv) > 1e-5f * (1.0f + fabsf(bv)))) {
+                  *why = "two-sided products no per-face material ratio "
+                         "expresses";
+                  return false;
+               }
+            }
+         }
+      }
+      /*
+       * The emission and the shared model ambient, per face.  The model
+       * ambient register multiplies each face's AMBIENT material register,
+       * which is the true material only where the ambient term carries raw
+       * light colours (some face tracks it).  Otherwise the register stays
+       * 0 and each face's emission carries its whole scene colour: Mesa's
+       * folded one, or emission + model ambient x the material ambient
+       * where the program builds it (a face that tracks another term).
+       * Measured: glwclight twosidedcm, GL_DIFFUSE on one face.
+       */
+      for (i = 0; i < 3; i++)
+         out->model_ambient[i] = amb_raw && WC_HAVE(sem->model_ambient) ?
+            WC_SLOT(sem->model_ambient)[i] : 0.0f;
+      for (f = 0; f < 2; f++) {
+         const int scene = f ? sem->scenecolor_b : sem->scenecolor;
+         const int emis = sem->mat[f ? MAT_ATTRIB_BACK_EMISSION :
+                                       MAT_ATTRIB_FRONT_EMISSION];
+         const int mamb = sem->mat[f ? MAT_ATTRIB_BACK_AMBIENT :
+                                       MAT_ATTRIB_FRONT_AMBIENT];
+         const float *ma = f ? out->back_ambient : out->ambient;
+         float *em = f ? out->back_emission : out->emission;
+
+         if (WC_HAVE(scene)) {
+            for (i = 0; i < 3; i++)
+               em[i] = WC_SLOT(scene)[i] - out->model_ambient[i] * ma[i];
+         } else if (WC_HAVE(emis) && amb_raw) {
+            memcpy(em, WC_SLOT(emis), 3 * sizeof(float));
+         } else if (WC_HAVE(emis) && WC_HAVE(mamb) &&
+                    WC_HAVE(sem->model_ambient)) {
+            for (i = 0; i < 3; i++)
+               em[i] = WC_SLOT(emis)[i] +
+                       WC_SLOT(sem->model_ambient)[i] * WC_SLOT(mamb)[i];
+         } else {
+            *why = "two-sided GL_EMISSION colour material (not measured)";
+            return false;
+         }
+      }
+      out->diffuse[3] = 1.0f;
+      out->back_diffuse[3] = 1.0f;
+      out->shininess = (sem->mat[8] >= 0 && WC_HAVE(sem->mat[8])) ?
+         WC_SLOT(sem->mat[8])[0] : 0.0f;
+      out->back_shininess = (sem->mat[9] >= 0 && WC_HAVE(sem->mat[9])) ?
+         WC_SLOT(sem->mat[9])[0] : 0.0f;
+      out->two_sided = 1;
+      if (!wc3c_color_material_mask_valid(mask)) {
+         *why = "a colour-material selection the vendor cannot produce";
+         return false;
+      }
+      out->color_material_mask = mask;
+      if (getenv("WILDCAT_LIGHT_DEBUG")) {
+         fprintf(stderr, "wildcat: two-sided colour material: mask 0x%02x, "
+                 "model ambient %g %g %g\n", mask, out->model_ambient[0],
+                 out->model_ambient[1], out->model_ambient[2]);
+         for (f = 0; f < n; f++)
+            fprintf(stderr, "  light %u amb %g %g %g dif %g %g %g spec %g %g %g\n", f,
+                    out->lights[f].ambient[0], out->lights[f].ambient[1],
+                    out->lights[f].ambient[2], out->lights[f].diffuse[0],
+                    out->lights[f].diffuse[1], out->lights[f].diffuse[2],
+                    out->lights[f].specular[0], out->lights[f].specular[1],
+                    out->lights[f].specular[2]);
+         fprintf(stderr, "  front amb %g %g %g dif %g %g %g spec %g %g %g em %g %g %g\n",
+                 out->ambient[0], out->ambient[1], out->ambient[2],
+                 out->diffuse[0], out->diffuse[1], out->diffuse[2],
+                 out->specular[0], out->specular[1], out->specular[2],
+                 out->emission[0], out->emission[1], out->emission[2]);
+         fprintf(stderr, "  back  amb %g %g %g dif %g %g %g spec %g %g %g em %g %g %g\n",
+                 out->back_ambient[0], out->back_ambient[1], out->back_ambient[2],
+                 out->back_diffuse[0], out->back_diffuse[1], out->back_diffuse[2],
+                 out->back_specular[0], out->back_specular[1], out->back_specular[2],
+                 out->back_emission[0], out->back_emission[1], out->back_emission[2]);
+         fprintf(stderr, "  slots: model_ambient %d scenecolor %d/%d mat amb %d/%d emis %d/%d\n",
+                 sem->model_ambient, sem->scenecolor, sem->scenecolor_b,
+                 sem->mat[MAT_ATTRIB_FRONT_AMBIENT], sem->mat[MAT_ATTRIB_BACK_AMBIENT],
+                 sem->mat[MAT_ATTRIB_FRONT_EMISSION], sem->mat[MAT_ATTRIB_BACK_EMISSION]);
+      }
+      return true;
+   } else if (sem->two_sided && n > 1) {
       /*
        * The RATIO factorization, for several lights.  Each product is
        * light x material, so per channel the front and back products of
