@@ -16418,6 +16418,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool shader_writes_depth;
       bool stencil_depth_equal;
       bool second_color, fog, texture_program, other_divert;
+      /* The separate-specular program: native only on the lit engine path. */
+      bool sepspec_engine_only = false;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
       bool uses_stencil = wildcat_vbuf_draw_uses_stencil(wvr);
       bool writes_depth = wildcat_vbuf_draw_writes_depth(wvr);
@@ -16455,14 +16457,21 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       stencil_depth_equal = uses_stencil && uses_depth && dsa &&
                             dsa->depth_func == PIPE_FUNC_EQUAL;
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
-      /* ABI 1.52: the separate-specular MODULATE program is the one COLOR[1]
+      /*
+       * ABI 1.52: the separate-specular MODULATE program is the one COLOR[1]
        * reader the engine can run -- the lit hardware path arms the four
-       * words, and a draw that falls back renders it on the draw module. */
+       * words.  ONLY that path: the draw module's vertex carries one colour,
+       * so a draw the engine path declines lost its specular there (glwclight
+       * sepspec2s read the folded 64/64/64 for GL's 255/255/255).  Such a
+       * draw goes to softpipe instead, as a fogged one does.
+       */
       if (second_color) {
          struct wildcat_texenv_program t;
 
-         if (wildcat_vbuf_texenv_sepspec_program(sp->fs_variant, 0, &t))
+         if (wildcat_vbuf_texenv_sepspec_program(sp->fs_variant, 0, &t)) {
             second_color = false;
+            sepspec_engine_only = true;
+         }
       }
       /*
        * C3 (GL 1.3 closure): a cube sampler asking for mipmapped
@@ -16593,8 +16602,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                                "hardware T&L census)";
          wvr->fog_ok = false;
       }
+      /* Not drawn on the engine: the draw module has no second colour. */
+      if (sepspec_engine_only)
+         second_color = true;
 
-      if (other_divert || (fog && !wvr->fog_ok)) {
+      if (other_divert || second_color || (fog && !wvr->fog_ok)) {
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
