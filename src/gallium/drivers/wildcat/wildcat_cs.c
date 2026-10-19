@@ -131,6 +131,22 @@ wildcat_cs_submit_disabled(void)
 }
 
 /*
+ * WILDCAT_CULL_BASE_LEGACY=1 restores the per-face cull pair this driver
+ * sent before following the vendor: the base keyed on the texture alone,
+ * and no live pair for a single 3D or cube unit.  The A/B for
+ * docs/09-geometry-engine.md section 9.6.4.
+ */
+static bool
+wildcat_cs_cull_base_legacy(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_CULL_BASE_LEGACY", false);
+   return cached != 0;
+}
+
+/*
  * Cross-draw batching.
  *
  * 154 submissions per Quake III frame collapse to 7.4, and one glwcscene frame
@@ -1031,6 +1047,22 @@ wildcat_cs_units(const struct wildcat_cs *cs)
    if (!cs->texture.enabled)
       return 0;
    return cs->texture1.enabled ? 2u : 1u;
+}
+
+/*
+ * The live per-face cull pair for a routine-0x22 draw, LAST among the state
+ * entries (the texture block writes the same register with the pass-through
+ * value).  The base follows the vendor's vertex-output rule: 0xc5 only for a
+ * textured face that is neither lit nor fogged.
+ */
+static void
+wildcat_cs_emit_live_cull_pair(struct wildcat_cs *cs)
+{
+   const bool lit = cs->lighting.enabled && cs->lighting_supported;
+
+   wc3c_emit_cull_functions_out(&cs->stream, &cs->cull, cs->texture.enabled,
+                                !wildcat_cs_cull_base_legacy() &&
+                                (lit || cs->fog_active));
 }
 
 /* Does this lit draw need the vendor's complex routine
@@ -1970,7 +2002,7 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        */
       if (wildcat_cs_units(cs) == 2u && cs->cull.enabled &&
           cs->two_unit_cull_supported)
-         wc3c_emit_cull_functions(&cs->stream, &cs->cull, 1);
+         wildcat_cs_emit_live_cull_pair(cs);
       if (cs->stream.failed)
          return -1;
       goto multisample_functions;
@@ -2011,8 +2043,7 @@ multisample_functions:
        * pair LAST, after everything that writes it.
        */
       if (cs->cull.enabled && wildcat_cs_complex_form(cs))
-         wc3c_emit_cull_functions(&cs->stream, &cs->cull,
-                                  cs->texture.enabled);
+         wildcat_cs_emit_live_cull_pair(cs);
    }
    /*
     * ABI 1.50: the texgen normal matrix, real values in the vendors' word
@@ -2026,7 +2057,20 @@ multisample_functions:
       if (cs->stream.failed)
          return -1;
       if (cs->cull.enabled)
-         wc3c_emit_cull_functions(&cs->stream, &cs->cull, 1);
+         wildcat_cs_emit_live_cull_pair(cs);
+   }
+   /*
+    * One 3D or cube unit that culls: the vendor emits the live pair for
+    * every draw (__TC3ValidateSystem), and this follows it.  Measured
+    * (glwcfog tex3dcull): this class culls with or without the pair, and
+    * the base (0xc4 or 0xc5) changes no pixel -- the hardware does not
+    * disagree with the vendor, so the vendor's stream is the one sent.
+    */
+   else if (cs->cull.enabled && !wildcat_cs_cull_base_legacy() &&
+            wildcat_cs_units(cs) != 2u && cs->texture.enabled &&
+            cs->texture.target != WC3C_TEX_TARGET_2D &&
+            !(cs->lighting.enabled && cs->lighting_supported)) {
+      wildcat_cs_emit_live_cull_pair(cs);
    }
    /*
     * ABI 1.42: the clip block goes out with every frame on a kernel that
