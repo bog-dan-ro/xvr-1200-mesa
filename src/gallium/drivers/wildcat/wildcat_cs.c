@@ -379,6 +379,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_LIGHTING_COMPLEX);
    cs->lit_fog_supported = cs->lighting_supported && cs->fog_supported &&
       (features & DRM_WILDCAT_FEATURE_LIT_FOG);
+   cs->flat_shade_supported = features & DRM_WILDCAT_FEATURE_FLAT_SHADE;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
