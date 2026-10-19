@@ -283,6 +283,8 @@ struct wildcat_cs {
     * (DRM_WILDCAT_FEATURE_FLAT_SHADE). */
    bool flat_shade_supported;
    /* ABI 1.76: up to 32 lights (DRM_WILDCAT_FEATURE_LIGHTS_32); 8 before. */
+   /* ABI 1.77: lighting beside texgen (DRM_WILDCAT_FEATURE_LIT_TEXGEN). */
+   bool lit_texgen_supported;
    bool lights32_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */

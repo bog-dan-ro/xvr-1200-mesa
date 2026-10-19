@@ -10933,6 +10933,27 @@ wildcat_texgen_enabled(void)
    return cached != 0;
 }
 
+/*
+ * ABI 1.77: lighting beside texgen (docs/09-geometry-engine.md section
+ * 9.16.6), directional lights, in one of two measured forms:
+ *   2 (default) the vendor's own state for the pair: light function 0x82
+ *     (eye space), the lights as Mesa holds them (eye space), the raw normal
+ *     and the real normal matrix the texgen block loads;
+ *   1 the lights in eye space, the packer's eye-space normal and an identity
+ *     normal matrix -- the anisotropic lighting form beside unlit texgen --
+ *     with light function 0x81;
+ *   0 refuses the pair (the draw module lights and generates).
+ */
+static int
+wildcat_lit_texgen_mode(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = (int)debug_get_num_option("WILDCAT_LIT_TEXGEN", 2);
+   return cached;
+}
+
 /* ABI 1.51: WILDCAT_NGON=0 is the same-build A/B for the native n-gons. */
 static bool
 wildcat_ngon_enabled(void)
@@ -10987,7 +11008,7 @@ wildcat_two_sided_lights_enabled(void)
 static bool
 wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                            const float *c, unsigned nvec4, bool complex_ok,
-                           bool fog_eye_form,
+                           bool fog_eye_form, int texgen_form,
                            struct wc3c_lighting_state *out,
                            float nm_out[9], unsigned *normal_mode,
                            float mv_out[12], float mvi_out[12],
@@ -11078,8 +11099,11 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
        * instead, where the handed vertex IS eye-space and the register is
        * the identity -- correct whichever way the routine reads it.
        */
-      const bool force_eye = fog_eye_form &&
-         (sem->positional || sem->attenuated || sem->spot || lv_shape_early);
+      const bool force_eye = (fog_eye_form &&
+         (sem->positional || sem->attenuated || sem->spot ||
+          lv_shape_early)) ||
+         /* the lit_texgen experiment: the lights stay in eye space */
+         texgen_form;
 
       for (r = 0; r < 4; r++)
          if (sem->mv_t[r] < 0 || !WC_HAVE(sem->mv_t[r]))
@@ -11186,6 +11210,12 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
                          lv_shape_early;
          bool unit = gl_normalize;
 
+         if (texgen_form && (pos_form || unit)) {
+            *why = "lighting beside texgen with a position-dependent light "
+                   "or GL_NORMALIZE (ABI 1.77 takes directional lights)";
+            return false;
+         }
+
          if (pos_form) {
             /*
              * A position-dependent light under the eye-space form.
@@ -11274,6 +11304,10 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          *normal_mode = unit ? WC_LIT_N_XFORM_UNIT : WC_LIT_N_XFORM;
          light_to_object = false;
          eye_cpu_normal = true;
+         /* The vendor's form: the engine transforms the raw normal through
+          * the real normal matrix the texgen frame carries. */
+         if (texgen_form == 2)
+            *normal_mode = WC_LIT_N_RAW;
       }
    }
    if (sem->positional && !complex_ok) {
@@ -14266,6 +14300,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool pos_eye = false;	/* positions leave the packer in eye space */
    /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
    uint32_t texgen_codes = 0;
+   /* ABI 1.77: the lighting was read in eye space for texgen beside it;
+    * texgen_state_ok: the per-draw state lets the texgen path run. */
+   bool lit_texgen_form = false, texgen_state_ok;
    struct wildcat_vbuf_map map;
    unsigned target_width, target_height;
    struct wc3c_fragment_state fragment;
@@ -14715,7 +14752,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
        * the probe path: hwtl_out holds this probe's interpreter answers.
        */
       e->texgen_codes = 0;
-      if (sem && sem->texgen_codes && !lit &&
+      if (sem && sem->texgen_codes &&
+          (!lit || (wvr->cs.lit_texgen_supported &&
+                    wildcat_lit_texgen_mode())) &&
           wvr->cs.texgen_supported && wvr->hwtl_nan_ok_slot >= 0) {
          const struct draw_buffer_info *cbv =
             &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
@@ -14749,6 +14788,33 @@ probed:
       lit = sem && sem->lit && wvr->cs.lighting_supported &&
             wildcat_lighting_enabled();
    }
+   /*
+    * ABI 1.50: the states the texgen path allows -- exactly the ones the
+    * kernel refuses beside texgen, so a recognized shape in a hostile state
+    * goes to the interpreter instead of being dropped at begin.  Decided
+    * before the lighting is read because ABI 1.77 reads a lit draw's lights
+    * in eye space when texgen will run beside them.
+    */
+   texgen_state_ok = sem && sem->texgen_codes &&
+       wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
+       wildcat_texgen_enabled() &&
+       textured && units == 1 &&
+       (int)wvr->coord_index[0] == sem->texgen_out &&
+       tex_slot[0] >= 0 &&
+       (wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
+        wvr->cs.texture.target == WC3C_TEX_TARGET_CUBE) &&
+       /* A cube lookup consumes r: it must be generated, not the dummy. */
+       (wvr->cs.texture.target != WC3C_TEX_TARGET_CUBE ||
+        ((sem->texgen_codes >> 16) & 0xffu) != 0xa8u) &&
+       /* The engine generates RAW GL coordinates: any sampler-side coord
+        * rescale (NPOT, subimage) would be skipped, so require identity. */
+       wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
+       wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f &&
+       wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
+       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+       rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+       rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+       (sem->in_normal >= 0 || sem->cur_normal >= 0);
    if (lit) {
       const struct draw_buffer_info *cb =
          &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
@@ -14756,13 +14822,21 @@ probed:
 
       const bool lit_fog = wvr->fog_ok && wvr->cs.lit_fog_supported &&
                            wildcat_lit_fog_enabled();
+      /* ABI 1.77: texgen will run beside these lights (one 2D unit),
+       * so they are read in eye space. */
+      const int texgen_form = texgen_state_ok &&
+         wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
+         wvr->cs.lit_texgen_supported ? wildcat_lit_texgen_mode() : 0;
+
+      lit_texgen_form = texgen_form != 0;
 
       wvr->lit_pos_eye = false;
       if (!cb->ptr || !cb->size ||
           !wildcat_vbuf_read_lighting(sem, cb->ptr, cb->size / 16u,
                                       wvr->cs.lighting_complex_supported &&
                                       wildcat_lighting_complex_enabled(),
-                                      lit_fog, &light, wvr->lit_nm,
+                                      lit_fog, texgen_form, &light,
+                                      wvr->lit_nm,
                                       &wvr->lit_normal_mode, wvr->lit_mv,
                                       wvr->lit_mvi, &wvr->lit_pos_eye,
                                       &why)) {
@@ -14873,28 +14947,9 @@ probed:
     * hostile state (or an unrecognized non-affine one) falls through to the
     * ordinary "not affine" refusal below.
     */
-   /* Unlit only: lighting beside texgen draws black on this firmware,
-    * measured four ways with a verified stream. */
-   if (!lit && sem && sem->texgen_codes &&
-       wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
-       wildcat_texgen_enabled() &&
-       textured && units == 1 &&
-       (int)wvr->coord_index[0] == sem->texgen_out &&
-       tex_slot[0] >= 0 &&
-       (wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
-        wvr->cs.texture.target == WC3C_TEX_TARGET_CUBE) &&
-       /* A cube lookup consumes r: it must be generated, not the dummy. */
-       (wvr->cs.texture.target != WC3C_TEX_TARGET_CUBE ||
-        ((sem->texgen_codes >> 16) & 0xffu) != 0xa8u) &&
-       /* The engine generates RAW GL coordinates: any sampler-side coord
-        * rescale (NPOT, subimage) would be skipped, so require identity. */
-       wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
-       wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f &&
-       wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
-       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
-       rast->fill_front == PIPE_POLYGON_MODE_FILL &&
-       rast->fill_back == PIPE_POLYGON_MODE_FILL &&
-       (sem->in_normal >= 0 || sem->cur_normal >= 0)) {
+   /* ABI 1.77: a lit draw takes it only when its lighting was read in eye
+    * space for it (lit_texgen_form, decided with texgen_state_ok above). */
+   if ((!lit || lit_texgen_form) && texgen_state_ok) {
       const struct draw_buffer_info *cb =
          &draw->pt.user.constants[MESA_SHADER_VERTEX][0];
 
@@ -14913,7 +14968,13 @@ probed:
       }
       /* normal_scale stays 1: GL_RESCALE_NORMAL is folded into the normal
        * matrix the engine gets, not into the vertex normals. */
+      if (lit) {
+         /* ABI 1.77 (wildcat_lit_texgen_mode). */
+         light.texgen = 1;
+         light.texgen_function = wildcat_lit_texgen_mode() == 2 ? 0x82u : 0u;
+      }
    }
+
    /* Same rule as the draw-module path: no COLOR varying means the colour is
     * a fragment constant, and only a lone vec4 can be claimed as one.  This is
     * NOT cached -- the fragment constant changes independently of the vertex
@@ -15419,9 +15480,18 @@ probed:
    wildcat_cs_set_lighting(&wvr->cs, lit ? &light : NULL);
    /* ABI 1.50: the verified matrices live in the cache entry this draw hit
     * or filled. */
-   wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
-                         wvr->hwtl_fill->texgen_it,
-                         wvr->hwtl_fill->texgen_mv);
+   {
+      /* Lighting beside texgen in its first form hands the engine eye-space
+       * normals (the lighting reader's XFORM mode), so the texgen normal
+       * matrix is the identity there. */
+      static const float id3[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+
+      wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
+                            lit && light.texgen &&
+                            lit_normal_mode != WC_LIT_N_RAW ? id3 :
+                            wvr->hwtl_fill->texgen_it,
+                            wvr->hwtl_fill->texgen_mv);
+   }
    /* ABI 1.51: the native n-gon class for this draw (0 for everything
     * else, so no stale class survives into a later triangle draw). */
    wildcat_cs_set_ngon(&wvr->cs, !ngon_hw ? 0u :

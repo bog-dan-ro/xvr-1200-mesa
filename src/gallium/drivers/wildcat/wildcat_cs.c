@@ -381,6 +381,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_LIT_FOG);
    cs->flat_shade_supported = features & DRM_WILDCAT_FEATURE_FLAT_SHADE;
    cs->lights32_supported = features & DRM_WILDCAT_FEATURE_LIGHTS_32;
+   cs->lit_texgen_supported = features & DRM_WILDCAT_FEATURE_LIT_TEXGEN;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -1651,8 +1652,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
           cs->clip.enabled || fragment->fog ||
-          /* Lighting stays out: measured black on this firmware. */
-          (cs->lighting.enabled && cs->lighting_supported) ||
+          /* ABI 1.77: lighting beside texgen, directional lights only
+           * (the layer above reads them in eye space); an older kernel
+           * refuses the pair. */
+          (cs->lighting.enabled && cs->lighting_supported &&
+           (!cs->lighting.texgen || !cs->lit_texgen_supported)) ||
           cs->texture1.enabled || !cs->texture.enabled ||
           (cs->texture.target != WC3C_TEX_TARGET_2D &&
            cs->texture.target != WC3C_TEX_TARGET_CUBE) ||
@@ -2325,7 +2329,11 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
-                                        wildcat_cs_complex_form(cs) ?
+                                        /* texgen beside lighting sets
+                                         * mask bit 0x80 too: the complex
+                                         * routine, one light or many */
+                                        wildcat_cs_complex_form(cs) ||
+                                        cs->texgen.enabled ?
                                         ((cs->cull.enabled ||
                                           cs->lighting.two_sided) ?
                                          0x22u : 0x20u) :
