@@ -93,6 +93,7 @@
 #include "compiler/nir/nir.h"
 #include "compiler/shader_enums.h"
 #include "mesa/program/prog_statevars.h"
+#include "mesa/main/config.h"
 /* softpipe_resource(): its `timestamp` field is the write counter the resident
  * texture cache keys on.  Softpipe bumps it in transfer_unmap for every
  * PIPE_MAP_WRITE and uses it for the same purpose -- expiring its tile caches. */
@@ -518,7 +519,12 @@ struct wc_fs_memo {
  * uniform.
  */
 #define WC_VS_SEM_MAX	32u
-#define WC_VS_SEM_LIGHTS 8u
+/* Every light the GL core can enable: Mesa's MAX_LIGHTS, 8 in the tree and
+ * 32 in the packaged build (packages/debian/README.md).  The engine takes 32
+ * since ABI 1.76; an older kernel 8, which the draw checks. */
+#define WC_VS_SEM_LIGHTS ((unsigned)MAX_LIGHTS)
+static_assert(MAX_LIGHTS <= WC3C_MAX_LIGHTS,
+              "more GL lights than the engine's light table holds");
 
 /*
  * What the packer must do to the vertex normal before the engine dots
@@ -14596,6 +14602,12 @@ probed:
                                       wvr->lit_mvi, &wvr->lit_pos_eye,
                                       &why)) {
          wildcat_hwtl_fallback(wvr, why);
+         return false;
+      }
+      if (light.count > WC3C_MAX_LIGHTS_ABI_1_75 &&
+          !wvr->cs.lights32_supported) {
+         wildcat_hwtl_fallback(wvr, "more than 8 lights without the "
+                               "kernel's 32-light table (ABI 1.76)");
          return false;
       }
       if (sem->in_normal < 0 && sem->cur_normal < 0) {
