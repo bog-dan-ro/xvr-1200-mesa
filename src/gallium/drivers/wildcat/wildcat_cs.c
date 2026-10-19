@@ -358,6 +358,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_POLYGON_MODE);
    cs->texgen_supported =
       (features & DRM_WILDCAT_FEATURE_TEXGEN) != 0;
+   cs->linear_texgen_supported = cs->texgen_supported &&
+      (features & DRM_WILDCAT_FEATURE_LINEAR_TEXGEN) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1458,6 +1460,7 @@ void
 wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
                       const float *normal_matrix, const float *modelview)
 {
+   cs->texgen.matrix_live = false;
    if (!codes || !normal_matrix || !modelview || !cs->texgen_supported) {
       cs->texgen.enabled = false;
       cs->texgen.codes = 0;
@@ -1468,6 +1471,42 @@ wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
    memcpy(cs->texgen.normal_matrix, normal_matrix,
           sizeof(cs->texgen.normal_matrix));
    memcpy(cs->texgen.modelview, modelview, sizeof(cs->texgen.modelview));
+}
+
+/* Whether a packed code set generates some coordinate GL_OBJECT_LINEAR. */
+static bool
+wildcat_cs_texgen_linear(uint32_t codes)
+{
+   for (unsigned i = 0; i < 4; i++)
+      if (((codes >> (8u * i)) & 0xffu) == WC3C_TEXGEN_OBJECT)
+         return true;
+   return false;
+}
+
+void
+wildcat_cs_set_texgen_linear(struct wildcat_cs *cs, uint32_t codes,
+                             const float planes[4][4], const float *matrix)
+{
+   static const float id3[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+   static const float id4[16] = {
+      1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1
+   };
+
+   if ((!codes && !matrix) || !cs->linear_texgen_supported) {
+      wildcat_cs_set_texgen(cs, 0, NULL, NULL);
+      return;
+   }
+   cs->texgen.enabled = true;
+   cs->texgen.codes = codes;
+   cs->texgen.matrix_live = matrix != NULL;
+   memcpy(cs->texgen.normal_matrix, id3, sizeof(cs->texgen.normal_matrix));
+   memcpy(cs->texgen.modelview, id4, sizeof(cs->texgen.modelview));
+   if (planes)
+      memcpy(cs->texgen.planes, planes, sizeof(cs->texgen.planes));
+   else
+      memset(cs->texgen.planes, 0, sizeof(cs->texgen.planes));
+   memcpy(cs->texgen.matrix, matrix ? matrix : id4,
+          sizeof(cs->texgen.matrix));
 }
 
 /*
@@ -1686,7 +1725,13 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           (cs->texture.target != WC3C_TEX_TARGET_2D &&
            cs->texture.target != WC3C_TEX_TARGET_CUBE) ||
           cs->cull.polygon_front != WC3C_POLYGON_FILL ||
-          cs->cull.polygon_back != WC3C_POLYGON_FILL)
+          cs->cull.polygon_back != WC3C_POLYGON_FILL ||
+          /* ABI 1.80: object-linear codes and a live matrix, one 2D
+           * unit, unlit. */
+          ((cs->texgen.matrix_live ||
+            wildcat_cs_texgen_linear(cs->texgen.codes)) &&
+           (!cs->linear_texgen_supported || cs->lighting.enabled ||
+            cs->texture.target != WC3C_TEX_TARGET_2D)))
          return -1;
       execute_function = cs->cull.enabled ? WC_TC_EXEC_STR_CULL : WC_TC_EXEC_STR;
    }
@@ -1764,6 +1809,15 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->texgen.enabled)
       cs->normals = true;
    cs->texture.texgen_codes = cs->texgen.enabled ? cs->texgen.codes : 0;
+   /* ABI 1.80: the planes and the live matrix ride the same block. */
+   cs->texture.texture_matrix_live =
+      cs->texgen.enabled && cs->texgen.matrix_live;
+   if (cs->texgen.enabled) {
+      memcpy(cs->texture.texgen_planes, cs->texgen.planes,
+             sizeof(cs->texture.texgen_planes));
+      memcpy(cs->texture.texture_matrix, cs->texgen.matrix,
+             sizeof(cs->texture.texture_matrix));
+   }
    /* ABI 1.48: the facing computation for two-sided lighting rides the cull
     * control (0x200) whether or not culling is on. */
    cs->cull.two_sided_light = cs->normals && cs->lighting.two_sided;
@@ -1938,8 +1992,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        * only when the emitter ran with the texture enabled (the restore form
        * is texture-gated in the kernel, so an off-texture block must keep the
        * flag armed for the next textured one). */
-      if (cs->texture.enabled)
+      if (cs->texture.enabled) {
          cs->texture.prev_texgen_codes = cs->texture.texgen_codes;
+         cs->texture.prev_texture_matrix_live =
+            cs->texture.texture_matrix_live;
+      }
       if (cs->stream.failed)
          return -1;
    }
