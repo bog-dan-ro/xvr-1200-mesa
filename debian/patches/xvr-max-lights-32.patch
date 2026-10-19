@@ -1,0 +1,97 @@
+Description: 32 lights (GL_MAX_LIGHTS), the XVR-1200 geometry engine's table
+ The Wildcat/XVR-1200 geometry engine takes 32 lights: the vendor driver loads
+ a 704-word light block (22 words a light) and a six-bit light count in
+ register 27, and the xvr-1200 kernel validator accepts that since ABI 1.76
+ (DRM_WILDCAT_FEATURE_LIGHTS_32).  Mesa's MAX_LIGHTS is a core compile-time
+ constant, 8, so this raises it to 32 and lets glEnable/glIsEnabled take
+ GL_LIGHT0 + 8 .. GL_LIGHT0 + 31 (the cases are spelled out per light).
+ glGetBooleanv(GL_LIGHT0 + i) for i >= 8 stays GL_INVALID_ENUM: the get table
+ is generated from enum names, and GL defines names only up to GL_LIGHT7.
+ .
+ Applied only by the package build, never to the development tree: changing
+ main/config.h rebuilds nearly all of Mesa, which takes about an hour on the
+ blade.  The wildcat driver follows MAX_LIGHTS either way and holds a draw to
+ 8 lights on a kernel without the 32-light table.
+Author: BogDan Vatra <bogdan@kde.org>
+Forwarded: not-needed
+Last-Update: 2026-10-19
+
+diff --git a/src/mesa/main/config.h b/src/mesa/main/config.h
+index d9a8bee4a2d..1246d75de82 100644
+--- a/src/mesa/main/config.h
++++ b/src/mesa/main/config.h
+@@ -57,7 +57,7 @@
+ #define MAX_LIST_NESTING 64
+ 
+ /** Maximum number of lights */
+-#define MAX_LIGHTS 8
++#define MAX_LIGHTS 32
+ 
+ /**
+  * Maximum number of user-defined clipping planes supported by any driver in
+diff --git a/src/mesa/main/enable.c b/src/mesa/main/enable.c
+index 9af858a6aeb..5c441147d2e 100644
+--- a/src/mesa/main/enable.c
++++ b/src/mesa/main/enable.c
+@@ -625,6 +625,30 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+       case GL_LIGHT5:
+       case GL_LIGHT6:
+       case GL_LIGHT7:
++      case GL_LIGHT0 + 8:
++      case GL_LIGHT0 + 9:
++      case GL_LIGHT0 + 10:
++      case GL_LIGHT0 + 11:
++      case GL_LIGHT0 + 12:
++      case GL_LIGHT0 + 13:
++      case GL_LIGHT0 + 14:
++      case GL_LIGHT0 + 15:
++      case GL_LIGHT0 + 16:
++      case GL_LIGHT0 + 17:
++      case GL_LIGHT0 + 18:
++      case GL_LIGHT0 + 19:
++      case GL_LIGHT0 + 20:
++      case GL_LIGHT0 + 21:
++      case GL_LIGHT0 + 22:
++      case GL_LIGHT0 + 23:
++      case GL_LIGHT0 + 24:
++      case GL_LIGHT0 + 25:
++      case GL_LIGHT0 + 26:
++      case GL_LIGHT0 + 27:
++      case GL_LIGHT0 + 28:
++      case GL_LIGHT0 + 29:
++      case GL_LIGHT0 + 30:
++      case GL_LIGHT0 + 31:
+          if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
+             goto invalid_enum_error;
+          if (ctx->Light.Light[cap-GL_LIGHT0].Enabled == state)
+@@ -1702,6 +1726,30 @@ _mesa_IsEnabled( GLenum cap )
+       case GL_LIGHT5:
+       case GL_LIGHT6:
+       case GL_LIGHT7:
++      case GL_LIGHT0 + 8:
++      case GL_LIGHT0 + 9:
++      case GL_LIGHT0 + 10:
++      case GL_LIGHT0 + 11:
++      case GL_LIGHT0 + 12:
++      case GL_LIGHT0 + 13:
++      case GL_LIGHT0 + 14:
++      case GL_LIGHT0 + 15:
++      case GL_LIGHT0 + 16:
++      case GL_LIGHT0 + 17:
++      case GL_LIGHT0 + 18:
++      case GL_LIGHT0 + 19:
++      case GL_LIGHT0 + 20:
++      case GL_LIGHT0 + 21:
++      case GL_LIGHT0 + 22:
++      case GL_LIGHT0 + 23:
++      case GL_LIGHT0 + 24:
++      case GL_LIGHT0 + 25:
++      case GL_LIGHT0 + 26:
++      case GL_LIGHT0 + 27:
++      case GL_LIGHT0 + 28:
++      case GL_LIGHT0 + 29:
++      case GL_LIGHT0 + 30:
++      case GL_LIGHT0 + 31:
+          if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
+             goto invalid_enum_error;
+          return ctx->Light.Light[cap-GL_LIGHT0].Enabled;

@@ -380,6 +380,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->lit_fog_supported = cs->lighting_supported && cs->fog_supported &&
       (features & DRM_WILDCAT_FEATURE_LIT_FOG);
    cs->flat_shade_supported = features & DRM_WILDCAT_FEATURE_FLAT_SHADE;
+   cs->lights32_supported = features & DRM_WILDCAT_FEATURE_LIGHTS_32;
    cs->logicop_supported = features & DRM_WILDCAT_FEATURE_LOGICOP;
    cs->stencil_supported = features & DRM_WILDCAT_FEATURE_STENCIL;
    cs->texenv_color_supported = features & DRM_WILDCAT_FEATURE_TEXENV_COLOR;
@@ -1702,6 +1703,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    cs->normals = false;
    if (cs->lighting.enabled) {
       if (!cs->lighting_supported ||
+          /* ABI 1.76: more than 8 lights needs the 32-light table. */
+          (cs->lighting.count > WC3C_MAX_LIGHTS_ABI_1_75 &&
+           !cs->lights32_supported) ||
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
           cs->clip.enabled ||
