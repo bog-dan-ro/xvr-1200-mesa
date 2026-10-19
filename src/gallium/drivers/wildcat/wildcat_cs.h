@@ -233,13 +233,22 @@ struct wildcat_cs {
     * `modelview` is the real modelview in stream order, the engine's source
     * for the per-vertex eye vector.  A texgen draw carries the normal in the
     * ABI 1.48 STR3+colour+N3+XYZ layout, unlit.
+    *
+    * ABI 1.80: `planes` are the GL_OBJECT_LINEAR rows (S, T, R, Q) for the
+    * codes that are WC3C_TEXGEN_OBJECT, and `matrix` the unit-0 texture
+    * matrix in register order (row-major), live when `matrix_live`.  A live
+    * matrix is texgen state on its own (`codes` may then be 0).
     */
    bool texgen_supported;
+   bool linear_texgen_supported;
    struct {
       bool enabled;
+      bool matrix_live;
       uint32_t codes;
       float normal_matrix[9];
       float modelview[16];
+      float planes[4][4];
+      float matrix[16];
    } texgen;
    /*
     * ABI 1.51: the native n-gon draw for the next begin -- 0 for none, else
@@ -751,6 +760,16 @@ void wildcat_cs_set_lighting(struct wildcat_cs *cs,
  */
 void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
                            const float *normal_matrix, const float *modelview);
+/*
+ * ABI 1.80: GL_OBJECT_LINEAR codes with their `planes` (rows S, T, R, Q; NULL
+ * when no code is WC3C_TEXGEN_OBJECT) and/or a live texture `matrix`
+ * (row-major, NULL for the identity) for the next begin.  Neither reads the
+ * normal or the modelview, so the identity goes out for both.  Held to the
+ * texgen contract above, one 2D unit.
+ */
+void wildcat_cs_set_texgen_linear(struct wildcat_cs *cs, uint32_t codes,
+                                  const float planes[4][4],
+                                  const float *matrix);
 /* ABI 1.51: the native n-gon class for the next begin (a WC3C_CMD_PRIM_*
  * value, 0 disables).  The committed triangle payload is then emitted as one
  * primitive of that class instead of a triangle list. */

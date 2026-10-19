@@ -1245,6 +1245,11 @@ static struct {
    unsigned multi_handed_back;
    /* Line batches whose GL stipple the Cougar drew. */
    unsigned lines_stipple_hw;
+   /* ABI 1.80: hardware T&L draws whose texture coordinate the engine
+    * generated from object-linear planes / multiplied by a live texture
+    * matrix. */
+   unsigned hwtl_texgen_linear;
+   unsigned hwtl_tex_matrix;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1480,6 +1485,11 @@ static void wildcat_report_drops(void)
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
              wildcat_drops.hw_copies);
+   if (wildcat_drops.hwtl_texgen_linear || wildcat_drops.hwtl_tex_matrix)
+      mesa_logw("wildcat: hardware T&L: %u draws with object-linear texgen "
+                "planes and %u with a live texture matrix on the engine\n",
+                wildcat_drops.hwtl_texgen_linear,
+                wildcat_drops.hwtl_tex_matrix);
    if (wildcat_drops.proj_texcoord_fragment)
       mesa_logw("wildcat: projective texture coordinates: %u vertices with "
                 "q != 1 sent as (s, t, r, q), divided per fragment\n",
@@ -11027,6 +11037,32 @@ wildcat_texgen_enabled(void)
 }
 
 /*
+ * ABI 1.80: WILDCAT_TEXGEN_LINEAR=0 keeps a texture coordinate generated from
+ * the position (GL_OBJECT_LINEAR / GL_EYE_LINEAR, any texture matrix folded
+ * in) in the packer's affine map, and WILDCAT_TEX_MATRIX=0 the texture matrix
+ * on a vertex texcoord -- the same-build A/B for each.
+ */
+static bool
+wildcat_texgen_linear_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TEXGEN_LINEAR", true);
+   return cached != 0;
+}
+
+static bool
+wildcat_tex_matrix_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TEX_MATRIX", true);
+   return cached != 0;
+}
+
+/*
  * ABI 1.77: lighting beside texgen (docs/09-geometry-engine.md section
  * 9.16.6), directional lights, in one of two measured forms:
  *   2 (default) the vendor's own state for the pair: light function 0x82
@@ -14409,6 +14445,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool pos_eye = false;	/* positions leave the packer in eye space */
    /* ABI 1.50: the verified texgen verdict this draw takes (0 = none). */
    uint32_t texgen_codes = 0;
+   /* ABI 1.80: 1 = object-linear planes, 2 = a live texture matrix. */
+   unsigned linear_texgen = 0;
+   float linear_planes[4][4], linear_matrix[16];
    /* ABI 1.77: the lighting was read in eye space for texgen beside it;
     * texgen_state_ok: the per-draw state lets the texgen path run. */
    bool lit_texgen_form = false, texgen_state_ok;
@@ -15251,6 +15290,98 @@ probed:
       wildcat_cs_set_projective(&wvr->cs, true);
       texcoords = wildcat_vbuf_texcoord_count(wvr);
    }
+   /*
+    * ABI 1.80: the engine's own linear texture-coordinate machinery.  The
+    * reader already holds every texcoord output as an affine map of the
+    * inputs, with GL_EYE_LINEAR's modelview and any texture matrix folded in,
+    * so two shapes need nothing from GL's texgen state:
+    *
+    *  - S and T a function of the POSITION alone: GL_OBJECT_LINEAR codes on
+    *    S and T with the map's rows as the planes (every position has w = 1,
+    *    so the constant term joins the w column; the POT scale and bias fold
+    *    in the same way) -- register 51's object-linear pair, 0xa2;
+    *  - a function of the vertex TEXCOORD alone, not the identity: the live
+    *    texture matrix, register 51 0xa1, the engine multiplying the (s, t)
+    *    the packer sends raw.  The layout's r is 0 and its q 1, so the matrix
+    *    carries the constant term in its q column, and a texcoord array that
+    *    feeds r is only taken while the map ignores r.
+    *
+    * Both ride the texgen class (complex routine, normal-carrying layout with
+    * the normal unread), one 2D unit, unlit, unfogged, FILL, no clip or
+    * multisampling, q constant 1.  Anything mixed keeps the packer's map.
+    */
+   if (!texgen_codes && !lit && textured && units == 1 && tex_slot[0] >= 0 &&
+       !wvr->cs.projective && wvr->cs.linear_texgen_supported &&
+       wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
+       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+       rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+       rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+       tex[0].present && tex[0].linear &&
+       tex[0].a[3][0] == 0.0f && tex[0].a[3][1] == 0.0f &&
+       tex[0].a[3][2] == 0.0f) {
+      const struct wc_hwtl_slot *t = &tex[0];
+      const float (*a2)[4] = tex_a2 ? tex_a2[0] : NULL;
+      const float s_scale = wvr->tex_s_scale[0], s_bias = wvr->tex_s_bias[0];
+      const float t_scale = wvr->tex_t_scale[0], t_bias = wvr->tex_t_bias[0];
+
+      if (t->src == pos.src && wildcat_texgen_linear_enabled() &&
+          /* the second input (the texcoord's r and q) may only feed R and
+           * Q, and q must come to 1 from a narrow texcoord's w */
+          (!t->two ||
+           (a2[0][0] == 0.0f && a2[0][1] == 0.0f && a2[0][2] == 0.0f &&
+            a2[0][3] == 0.0f && a2[1][0] == 0.0f && a2[1][1] == 0.0f &&
+            a2[1][2] == 0.0f && a2[1][3] == 0.0f &&
+            a2[3][0] == 0.0f && a2[3][1] == 0.0f && a2[3][2] == 0.0f &&
+            (a2[3][3] == 0.0f ||
+             util_format_get_nr_components(tex_attr2[0].format) < 4))) &&
+          t->a[3][3] + (t->two ? a2[3][3] : 0.0f) + t->bias[3] == 1.0f) {
+         float planes[4][4];
+
+         memset(planes, 0, sizeof(planes));
+         for (i = 0; i < 4; i++) {
+            planes[0][i] = t->a[0][i] * s_scale;
+            planes[1][i] = t->a[1][i] * t_scale;
+         }
+         planes[0][3] += t->bias[0] * s_scale + s_bias;
+         planes[1][3] += t->bias[1] * t_scale + t_bias;
+         texgen_codes = WC3C_TEXGEN_OFF << 24 | WC3C_TEXGEN_OFF << 16 |
+                        WC3C_TEXGEN_OBJECT << 8 | WC3C_TEXGEN_OBJECT;
+         memcpy(linear_planes, planes, sizeof(linear_planes));
+         linear_texgen = 1;
+         /* Generated: the pack loop writes the dummy STR words. */
+         tex_slot[0] = -1;
+         wildcat_drops.hwtl_texgen_linear++;
+      } else if (t->src != pos.src && !t->two &&
+                 wildcat_tex_matrix_enabled() &&
+                 !wc_hwtl_is_identity(t) &&
+                 t->a[3][3] + t->bias[3] == 1.0f &&
+                 /* the packer sends (s, t) raw: no POT rescale to fold */
+                 s_scale == 1.0f && s_bias == 0.0f &&
+                 t_scale == 1.0f && t_bias == 0.0f &&
+                 util_format_get_nr_components(tex_attr[0].format) < 4 &&
+                 (util_format_get_nr_components(tex_attr[0].format) < 3 ||
+                  (t->a[0][2] == 0.0f && t->a[1][2] == 0.0f))) {
+         static const struct wc_hwtl_slot identity = {
+            .present = true, .linear = true,
+            .a = { { 1, 0, 0, 0 }, { 0, 1, 0, 0 },
+                   { 0, 0, 1, 0 }, { 0, 0, 0, 1 } },
+         };
+         const unsigned src = t->src;
+         unsigned r;
+
+         for (r = 0; r < 4; r++) {
+            linear_matrix[r * 4 + 0] = t->a[r][0];
+            linear_matrix[r * 4 + 1] = t->a[r][1];
+            linear_matrix[r * 4 + 2] = t->a[r][2];
+            linear_matrix[r * 4 + 3] = t->a[r][3] + t->bias[r];
+         }
+         linear_texgen = 2;
+         /* The engine applies the map: the packer sends the raw (s, t). */
+         tex[0] = identity;
+         tex[0].src = src;
+         wildcat_drops.hwtl_tex_matrix++;
+      }
+   }
    pos_is_2d = pos_attr.format == PIPE_FORMAT_R32G32_FLOAT;
 
    if (info->index_size) {
@@ -15628,11 +15759,18 @@ probed:
        * matrix is the identity there. */
       static const float id3[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 
-      wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
-                            lit && light.texgen &&
-                            lit_normal_mode != WC_LIT_N_RAW ? id3 :
-                            wvr->hwtl_fill->texgen_it,
-                            wvr->hwtl_fill->texgen_mv);
+      if (linear_texgen)
+         wildcat_cs_set_texgen_linear(&wvr->cs, texgen_codes,
+                                      linear_texgen == 1 ? linear_planes :
+                                      NULL,
+                                      linear_texgen == 2 ? linear_matrix :
+                                      NULL);
+      else
+         wildcat_cs_set_texgen(&wvr->cs, texgen_codes,
+                               lit && light.texgen &&
+                               lit_normal_mode != WC_LIT_N_RAW ? id3 :
+                               wvr->hwtl_fill->texgen_it,
+                               wvr->hwtl_fill->texgen_mv);
    }
    /* ABI 1.51: the native n-gon class for this draw (0 for everything
     * else, so no stale class survives into a later triangle draw). */
@@ -15710,7 +15848,8 @@ probed:
       !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format)) &&
       (wildcat_color_clamp_mode() == 1 ||
        (wildcat_color_clamp_mode() == 2 &&
-        (wvr->cs.msaa_active || poly_hw || ngon_hw || texgen_codes)));
+        (wvr->cs.msaa_active || poly_hw || ngon_hw || texgen_codes ||
+         linear_texgen)));
    for (i = 0; i < 2; i++) {
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
          (tex[i].linear && !tex[i].two && wc_hwtl_is_identity(&tex[i]));
@@ -15731,6 +15870,7 @@ probed:
    /* ABI 1.75: the Cougar flat bit needs the corners rotated (the general
     * loop below); the fast loops keep their order. */
    pack_fast = wildcat_pack_fast_enabled() && !lit && !texgen_codes &&
+      !linear_texgen &&
       !pos_eye && !wvr->bitmap_alpha_carrier &&
       !ngon_hw && !hw_flat &&
       /* A vec4 position reaches here only with every w 1; the fast loops
@@ -16143,7 +16283,7 @@ probed:
             if (rgba)
                wildcat_pack_float(&o[base + 3],
                                   wvr->bitmap_alpha_carrier ? 1.0f : v[3]);
-            if (lit || texgen_codes) {
+            if (lit || texgen_codes || linear_texgen) {
                /* ABI 1.44: the normal, between the colour and the position,
                 * scaled as Mesa's object-space path scales it.  ABI 1.50: a
                 * texgen draw carries the RAW normal (normal_scale stays 1;
