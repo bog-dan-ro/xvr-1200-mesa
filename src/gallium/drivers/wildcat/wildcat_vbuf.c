@@ -9140,6 +9140,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    wildcat_cs_set_texgen(&wvr->cs, 0, NULL, NULL);
    /* And no n-gon class: this path emits decomposed triangles (ABI 1.51). */
    wildcat_cs_set_ngon(&wvr->cs, 0);
+   /* And no user clip planes: the draw module has clipped these primitives
+    * already, and the clip routine (0x24) takes triangles only, so a plane
+    * set left by a clipped hardware-T&L draw would refuse a point or line
+    * batch at begin (glwcclip's `after` arm). */
+   wildcat_cs_set_clip(&wvr->cs, 0, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
    /* ABI 1.79: a triangle batch whose one 2D unit has some q != 1 sends the
     * projective (s, t, r, q) for the rasterizer to divide per fragment; see
