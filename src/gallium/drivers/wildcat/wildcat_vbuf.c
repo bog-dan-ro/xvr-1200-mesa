@@ -10887,6 +10887,22 @@ wildcat_native_quads_enabled(void)
 }
 
 /*
+ * Two-sided lighting beyond the single directional light: several lights
+ * through the per-face ratio, and positional, attenuated or spot lights
+ * (wildcat_vbuf_read_lighting).  WILDCAT_TWO_SIDED_LIGHTS=0 is the A/B: those
+ * draws go to the draw module again.
+ */
+static bool
+wildcat_two_sided_lights_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TWO_SIDED_LIGHTS", true);
+   return cached != 0;
+}
+
+/*
  * Build the ABI 1.44 lighting state from a lit program's constants.
  *
  * What the engine wants is the vendor's: raw light colours, the material as
@@ -11206,9 +11222,9 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
       return false;
    }
    if (sem->two_sided) {
-      /* ABI 1.48: only the single-light folded-product directional shape is
-       * factorized (the white-light trick below); the rest stays exact on
-       * the CPU. */
+      /* The folded products are factorized into per-face materials: one
+       * light by the white-light trick, several by the ratio (both below).
+       * Colour material stays exact on the CPU. */
       unsigned nl = 0;
 
       if (!complex_ok) {
@@ -11225,11 +11241,12 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
             return false;
          }
       }
-      if (nl != 1) {
+      if (nl != 1 && !wildcat_two_sided_lights_enabled()) {
          *why = "two-sided lighting with several lights (not factorized)";
          return false;
       }
-      if (sem->positional || sem->attenuated || sem->spot) {
+      if ((sem->positional || sem->attenuated || sem->spot) &&
+          !wildcat_two_sided_lights_enabled()) {
          *why = "two-sided lighting beside a positional, attenuated or spot "
                 "light (not measured)";
          return false;
@@ -11523,7 +11540,88 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
     * per-face scenecolors in the emission registers, the scene-ambient
     * register pinned to 1 (model ambient 0, one light ambient 1).
     */
-   if (sem->two_sided) {
+   if (sem->two_sided && n > 1) {
+      /*
+       * The RATIO factorization, for several lights.  Each product is
+       * light x material, so per channel the front and back products of
+       * every light stand in one ratio, the back material over the front
+       * one.  The light then carries its FRONT product, the front material
+       * register is 1 and the back one the ratio -- or, in a channel where
+       * every front product is zero, the light carries the back product
+       * with materials 0 and 1.  Products that do not stand in one ratio
+       * cannot come from GL; they are refused rather than approximated.
+       */
+      static const unsigned terms = 3;
+
+      for (unsigned t = 0; t < terms; t++) {
+         const int *fp = t == 0 ? sem->prod_amb :
+                         t == 1 ? sem->prod_dif : sem->prod_spec;
+         const int *bp = t == 0 ? sem->prod_amb_b :
+                         t == 1 ? sem->prod_dif_b : sem->prod_spec_b;
+         float *fm = t == 0 ? out->ambient :
+                     t == 1 ? out->diffuse : out->specular;
+         float *bm = t == 0 ? out->back_ambient :
+                     t == 1 ? out->back_diffuse : out->back_specular;
+
+         for (unsigned ch = 0; ch < 3; ch++) {
+            float rf = 0.0f, rb = 0.0f, ob = 0.0f;
+            bool use_back;
+            unsigned k = 0;
+
+            for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+               const float f = WC_HAVE(fp[i]) ? WC_SLOT(fp[i])[ch] : 0.0f;
+               const float b = WC_HAVE(bp[i]) ? WC_SLOT(bp[i])[ch] : 0.0f;
+
+               if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+                  continue;
+               if (fabsf(f) > fabsf(rf)) {
+                  rf = f;
+                  rb = b;
+               }
+               if (fabsf(b) > fabsf(ob))
+                  ob = b;
+            }
+            use_back = rf == 0.0f;
+            fm[ch] = use_back ? 0.0f : 1.0f;
+            bm[ch] = use_back ? (ob != 0.0f ? 1.0f : 0.0f) : rb / rf;
+            for (i = 0; i < WC_VS_SEM_LIGHTS; i++) {
+               const float f = WC_HAVE(fp[i]) ? WC_SLOT(fp[i])[ch] : 0.0f;
+               const float b = WC_HAVE(bp[i]) ? WC_SLOT(bp[i])[ch] : 0.0f;
+               struct wc3c_light *lt;
+               float *lc, l;
+
+               if (sem->light_pos[i] < 0 && sem->light_position[i] < 0)
+                  continue;
+               lt = &out->lights[k++];
+               lc = t == 0 ? lt->ambient : t == 1 ? lt->diffuse :
+                    lt->specular;
+               l = use_back ? b : f;
+               lc[ch] = l;
+               if (fabsf(l * fm[ch] - f) > 1e-5f * (1.0f + fabsf(f)) ||
+                   fabsf(l * bm[ch] - b) > 1e-5f * (1.0f + fabsf(b))) {
+                  *why = "two-sided products no per-face material ratio "
+                         "expresses";
+                  return false;
+               }
+            }
+         }
+      }
+      for (i = 0; i < 3; i++) {
+         out->model_ambient[i] = 0.0f;
+         out->emission[i] = WC_HAVE(sem->scenecolor) ?
+            WC_SLOT(sem->scenecolor)[i] : 0.0f;
+         out->back_emission[i] = WC_HAVE(sem->scenecolor_b) ?
+            WC_SLOT(sem->scenecolor_b)[i] : 0.0f;
+      }
+      out->diffuse[3] = 1.0f;
+      out->back_diffuse[3] = 1.0f;
+      out->shininess = (sem->mat[8] >= 0 && WC_HAVE(sem->mat[8])) ?
+         WC_SLOT(sem->mat[8])[0] : 0.0f;
+      out->back_shininess = (sem->mat[9] >= 0 && WC_HAVE(sem->mat[9])) ?
+         WC_SLOT(sem->mat[9])[0] : 0.0f;
+      out->color_material_mask = 0;
+      out->two_sided = 1;
+   } else if (sem->two_sided) {
       struct wc3c_light *lt0 = &out->lights[0];
 
       for (i = 0; i < 3; i++) {
