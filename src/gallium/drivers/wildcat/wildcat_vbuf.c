@@ -1241,6 +1241,8 @@ static struct {
    unsigned multi_calls;
    unsigned multi_draws;
    unsigned multi_handed_back;
+   /* Line batches whose GL stipple the Cougar drew. */
+   unsigned lines_stipple_hw;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1399,6 +1401,9 @@ static void wildcat_report_drops(void)
                    "headers, %llu vertices fewer than triangle lists\n",
                    wildcat_drops.native_quad_draws,
                    (unsigned long long)wildcat_drops.native_quad_verts_saved);
+      if (wildcat_drops.lines_stipple_hw)
+         mesa_logw("wildcat: %u stippled line batches drawn with the "
+                   "Cougar's own stipple\n", wildcat_drops.lines_stipple_hw);
       if (wildcat_drops.multi_calls)
          mesa_logw("wildcat: %u multi-draw, primitive-restart or instanced "
                    "calls taken as %u engine draws, %u ranges handed back\n",
@@ -1670,6 +1675,28 @@ wildcat_fog_enabled(void)
  * they leave the register's phase field zero and send the rows in order.  That
  * half is measured, by tests/probe/glwcstipple.
  */
+/*
+ * GL line stipple on independent GL_LINES by the Cougar (CG_LNCTRL's
+ * 0x40000f00 enable, the factor in bits [20:13], the pattern in CG_LNSTPAT --
+ * __C3ValidateRasterizationRegisters@00102f30) instead of the draw module's
+ * stage, which cuts each line into its "on" runs on the CPU.  The Cougar
+ * restarts the counter at every segment of a GL_LINES packet, as GL does for
+ * independent lines (glwclstipple, measured with a 12-pixel first segment).
+ * Strips and loops keep the stage: the draw module hands this backend their
+ * segments one by one, so the counter's phase across a joint is only right on
+ * the CPU.  Not under multisampling (unmeasured there).
+ * WILDCAT_LINE_STIPPLE_HW=0 keeps every stippled line on the stage.
+ */
+static bool
+wildcat_line_stipple_hw_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_LINE_STIPPLE_HW", true);
+   return cached != 0;
+}
+
 static bool
 wildcat_pstipple_enabled(void)
 {
@@ -8977,13 +9004,15 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    primitive.flatshade = rast && rast->flatshade;
    primitive.point_smooth = rast && rast->point_smooth;
    primitive.line_smooth = rast && rast->line_smooth;
-   /* draw's stipple stage has already cut the primitive into its phase-correct
-    * on-runs by the time it reaches this backend.  Applying Cougar stipple to
-    * those lines again corrupts both repeat factors and strip/loop phase.
-    * Gallium stores factor - 1, so decode it only for the dormant native path. */
+   /* While draw's stipple stage is in the pipeline it has already cut the
+    * primitive into its phase-correct on-runs, and Cougar stipple on top would
+    * corrupt both the repeat factor and the strip/loop phase.  Independent
+    * GL_LINES run without the stage (wildcat_line_stipple_hw_enabled) and get
+    * the Cougar's.  Gallium stores factor - 1. */
    primitive.line_stipple = rast && rast->line_stipple_enable &&
       !wvr->softpipe->draw->pipeline.line_stipple;
    if (primitive.line_stipple) {
+      wildcat_drops.lines_stipple_hw++;
       primitive.line_stipple_factor = rast->line_stipple_factor + 1u;
       primitive.line_stipple_pattern = rast->line_stipple_pattern;
    } else {
@@ -17111,6 +17140,21 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (wvr)
       wildcat_vbuf_recheck_scanout_before_render(wvr);
 
+   /* See wildcat_line_stipple_hw_enabled: the draw module's stipple stage
+    * stays out of independent stippled GL_LINES.  The setter flushes, so it
+    * runs only on a change. */
+   if (wvr) {
+      const struct pipe_rasterizer_state *r = wvr->softpipe->rasterizer;
+      const bool stage = !(info->mode == MESA_PRIM_LINES && r &&
+                           r->line_stipple_enable &&
+                           wvr->cs.points_lines_supported &&
+                           !wvr->cs.msaa_active &&
+                           wildcat_line_stipple_hw_enabled());
+
+      if (wvr->softpipe->draw->pipeline.line_stipple != stage)
+         draw_enable_line_stipple(wvr->softpipe->draw, stage);
+   }
+
    if (wvr) {
       struct softpipe_context *sp = wvr->softpipe;
       const struct pipe_framebuffer_state *fb = &sp->framebuffer;
@@ -17577,9 +17621,18 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             draw_enable_poly_stipple(sp->draw, true);
          if (wvr->poly_offset_hw)
             draw_enable_poly_offset_fill(sp->draw, true);
-         wildcat_sp_restore_deferred(wvr);
-         wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect, draws,
-                                num_draws);
+         {
+            /* softpipe has only the stage for line stipple either */
+            const bool line_stage = sp->draw->pipeline.line_stipple;
+
+            if (!line_stage)
+               draw_enable_line_stipple(sp->draw, true);
+            wildcat_sp_restore_deferred(wvr);
+            wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect,
+                                   draws, num_draws);
+            if (!line_stage)
+               draw_enable_line_stipple(sp->draw, false);
+         }
          if (wvr->poly_stipple_hw)
             draw_enable_poly_stipple(sp->draw, false);
          if (wvr->poly_offset_hw)
