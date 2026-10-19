@@ -4337,7 +4337,8 @@ wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
                      struct wc3c_fragment_state *state,
-                     const struct wildcat_vbuf_map *map, bool flip_y)
+                     const struct wildcat_vbuf_map *map, bool flip_y,
+                     const struct pipe_viewport_state *vp)
 {
    const unsigned target_width = map->target_width;
    const unsigned target_height = map->target_height;
@@ -4347,11 +4348,39 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
    const struct pipe_scissor_state *sc;
    const bool partial = fb_width != target_width || fb_height != target_height;
    unsigned minx, miny, maxx, maxy;
+   unsigned vminx = 0, vminy = 0, vmaxx = fb_width, vmaxy = fb_height;
    unsigned x0, y0, x1, y1;
+   bool vp_clip = false;
 
    state->scissor = 0;
    if (!fb_width || !fb_height)
       return true;
+   /*
+    * Hardware T&L only (`vp` non-NULL): the VIEWPORT rectangle.  GL clips a
+    * triangle to the clip volume, which maps onto the viewport, but the engine
+    * clips only against its guard band and leaves the rest to the rasterizer --
+    * so a viewport smaller than the framebuffer used to be painted past
+    * (piglit triangle-guardband-viewport, once its vec4 rectangle reached the
+    * engine).  The draw module clips to the viewport itself and passes NULL.
+    * Rounded outwards, so no pixel inside the viewport is ever lost.
+    */
+   if (vp) {
+      const float ax = fabsf(vp->scale[0]), ay = fabsf(vp->scale[1]);
+      const float fx0 = floorf(vp->translate[0] - ax);
+      const float fy0 = floorf(vp->translate[1] - ay);
+      const float fx1 = ceilf(vp->translate[0] + ax);
+      const float fy1 = ceilf(vp->translate[1] + ay);
+
+      if (fx0 > 0.0f)
+         vminx = fx0 < (float)fb_width ? (unsigned)fx0 : fb_width;
+      if (fy0 > 0.0f)
+         vminy = fy0 < (float)fb_height ? (unsigned)fy0 : fb_height;
+      if (fx1 < (float)fb_width)
+         vmaxx = fx1 > 0.0f ? (unsigned)fx1 : 0;
+      if (fy1 < (float)fb_height)
+         vmaxy = fy1 > 0.0f ? (unsigned)fy1 : 0;
+      vp_clip = vminx || vminy || vmaxx < fb_width || vmaxy < fb_height;
+   }
    /*
     * A framebuffer that occupies only part of the target must be scissored even
     * when GL_SCISSOR_TEST is off.  GL discards fragments outside the
@@ -4361,7 +4390,7 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
     * screen instead of being dropped.  The draw-module path is already clipped
     * to the framebuffer, so there this is only belt and braces.
     */
-   if (!partial && (!rast || !rast->scissor))
+   if (!partial && (!rast || !rast->scissor) && !vp_clip)
       return true;
 
    if (rast && rast->scissor) {
@@ -4376,6 +4405,10 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
       miny = 0;
       maxy = fb_height;
    }
+   minx = MAX2(minx, vminx);
+   miny = MAX2(miny, vminy);
+   maxx = MIN2(maxx, vmaxx);
+   maxy = MIN2(maxy, vmaxy);
    if (minx >= maxx || miny >= maxy) {
       /* GL says an empty scissor discards everything. */
       wildcat_drops.drops_scissor++;
@@ -8975,7 +9008,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       return;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
-   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
+   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y, NULL))
       return;
 
    /* st passes glPolygonOffset through 1:1 (offset_units = OffsetUnits,
@@ -15335,7 +15368,7 @@ probed:
       return true;
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return true;
-   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y))
+   if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y, vp))
       return true;
    fragment.flat_shade = hw_flat;
    wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
