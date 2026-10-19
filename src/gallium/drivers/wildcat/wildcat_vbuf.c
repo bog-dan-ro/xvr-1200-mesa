@@ -1684,7 +1684,10 @@ wildcat_fog_enabled(void)
  * independent lines (glwclstipple, measured with a 12-pixel first segment).
  * Strips and loops keep the stage: the draw module hands this backend their
  * segments one by one, so the counter's phase across a joint is only right on
- * the CPU.  Not under multisampling (unmeasured there).
+ * the CPU.  Not for smooth lines: the stage cuts a dash at a fractional
+ * position and the smooth line's end coverage feathers it, where the Cougar's
+ * stipple switches whole pixels (Piglit line-smooth-stipple probes the
+ * feathered ends).  Not under multisampling (unmeasured there).
  * WILDCAT_LINE_STIPPLE_HW=0 keeps every stippled line on the stage.
  */
 static bool
@@ -17146,7 +17149,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
    if (wvr) {
       const struct pipe_rasterizer_state *r = wvr->softpipe->rasterizer;
       const bool stage = !(info->mode == MESA_PRIM_LINES && r &&
-                           r->line_stipple_enable &&
+                           r->line_stipple_enable && !r->line_smooth &&
                            wvr->cs.points_lines_supported &&
                            !wvr->cs.msaa_active &&
                            wildcat_line_stipple_hw_enabled());
