@@ -5,6 +5,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <string.h>
 
 #include <xf86drm.h>
 
@@ -48,8 +49,15 @@ wildcat_drm_screen_create(int fd, const struct pipe_screen_config *config)
       return NULL;
 
    info.size = sizeof(info);
-   have_info = drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info) == 0 &&
-               info.abi_major == DRM_WILDCAT_ABI_MAJOR;
+   have_info = drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info) == 0;
+   if (!have_info) {
+      /* A pre-1.81 kernel takes only its own size, which ends before
+       * features2; ask again at that size (features2 stays 0). */
+      memset(&info, 0, sizeof(info));
+      info.size = offsetof(struct drm_wildcat_get_info, features2);
+      have_info = drmIoctl(fd, DRM_IOCTL_WILDCAT_GET_INFO, &info) == 0;
+   }
+   have_info = have_info && info.abi_major == DRM_WILDCAT_ABI_MAJOR;
 
    screen = wildcat_screen_create(winsys, config, fd,
                                   have_info ? &info : NULL);

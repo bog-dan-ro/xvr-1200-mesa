@@ -360,6 +360,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_TEXGEN) != 0;
    cs->linear_texgen_supported = cs->texgen_supported &&
       (features & DRM_WILDCAT_FEATURE_LINEAR_TEXGEN) != 0;
+   /* features2 reads 0 from a pre-1.81 kernel (the winsys asked at the
+    * 1.80 size). */
+   cs->texgen_fog_supported = cs->texgen_supported &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_FOG) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1715,7 +1719,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       if (!cs->texgen_supported ||
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
-          cs->clip.enabled || fragment->fog ||
+          cs->clip.enabled ||
+          /* ABI 1.81: fog beside unlit texgen */
+          (fragment->fog &&
+           (!cs->texgen_fog_supported || cs->lighting.enabled)) ||
           /* ABI 1.77: lighting beside texgen, directional lights only
            * (the layer above reads them in eye space); an older kernel
            * refuses the pair. */
@@ -2054,6 +2061,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
       textured.separate_specular = cs->lighting.enabled &&
                                    cs->lighting_supported &&
                                    cs->lighting.separate_specular;
+      /* ABI 1.81: the fog block re-emits the packed-vertex selector, which
+       * texgen and a live texture matrix move to the complex row. */
+      textured.complex_texcoord = cs->texgen.enabled && cs->texgen_supported;
       /*
        * ABI 1.34.  CG_DLCTRL has no enable bit, so the ROP stays latched across
        * submissions and the frame that turns logic op off has to say so once --
