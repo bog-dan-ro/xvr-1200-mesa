@@ -252,6 +252,9 @@ struct wildcat_cs {
    /* ABI 1.84: lit filled quads and quad strips
     * (DRM_WILDCAT_FEATURE2_LIT_NGON). */
    bool lit_ngon_supported;
+   /* ABI 1.85: texgen beside filled quads and quad strips
+    * (DRM_WILDCAT_FEATURE2_TEXGEN_NGON). */
+   bool texgen_ngon_supported;
    struct {
       bool enabled;
       bool matrix_live;

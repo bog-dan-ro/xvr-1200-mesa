@@ -370,6 +370,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_CLIP) != 0;
    cs->lit_ngon_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_LIT_NGON) != 0;
+   cs->texgen_ngon_supported = cs->texgen_supported &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2521,8 +2523,9 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * routine a triangle list of this state runs.  The layer above sets the
     * class only where the triangles would take the plain path below: no
     * clip or multisample routine, unlit, no texgen, at most one 2D unit.
+    * A texgen quad (ABI 1.85) is the texgen branch's, below.
     */
-   if (cs->prim_class) {
+   if (cs->prim_class && !cs->texgen.enabled) {
       uint32_t floats, iva, exec;
 
       if (cs->clip.enabled || cs->texgen.enabled ||
@@ -2550,15 +2553,32 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
    if (cs->texgen.enabled) {
       /* ABI 1.82: under multisampling, the msaa routine begin chose (0x21);
        * ABI 1.83: clipped, routine 0x24. */
+      const uint32_t exec = cs->clip.enabled ? WC3C_EXEC_FUNCTION_CLIP :
+                            cs->msaa_active &&
+                            (cs->msctrl & WC3C_MSAA_ENABLE) ?
+                            cs->stream_execute_function :
+                            cs->cull.enabled ? 0x22u : 0x20u;
+      uint32_t floats, iva;
+
+      /* ABI 1.85: a texgen filled quad list or strip -- the same routine
+       * and layout under the class's own begin header. */
+      if (cs->prim_class) {
+         if (!cs->texgen_ngon_supported || cs->clip.enabled ||
+             (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+             !wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs),
+                                        cs->rgba_vertices, &floats, &iva))
+            return -1;
+         if (cs->prim_class == WC3C_CMD_PRIM_QUADS)
+            wc3c_emit_quads_iva(&cs->stream, vertices, n_vertices, floats,
+                                iva, exec);
+         else
+            wc3c_emit_quad_strip_iva(&cs->stream, vertices, n_vertices,
+                                     floats, iva, exec);
+         return cs->stream.failed ? -1 : 0;
+      }
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
-                                        cs->rgba_vertices,
-                                        cs->clip.enabled ?
-                                        WC3C_EXEC_FUNCTION_CLIP :
-                                        cs->msaa_active &&
-                                        (cs->msctrl & WC3C_MSAA_ENABLE) ?
-                                        cs->stream_execute_function :
-                                        cs->cull.enabled ? 0x22u : 0x20u);
+                                        cs->rgba_vertices, exec);
       return cs->stream.failed ? -1 : 0;
    }
 
