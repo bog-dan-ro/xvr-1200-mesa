@@ -378,6 +378,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_MSAA_NGON) != 0;
    cs->clip_ngon_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_CLIP_NGON) != 0;
+   cs->ngon_faces_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_NGON_FACES) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1774,7 +1776,8 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    }
    /*
     * ABI 1.51: the native n-gon classes, held to the wc3dngon-measured
-    * contract -- non-FILL same-face LINE or POINT, untextured, unlit,
+    * contract -- a LINE or POINT face (ABI 1.89: the other face may
+    * differ, glwcpoly quadtwosided/polytwosided), untextured, unlit,
     * unfogged, no texgen, clipping or multisampling.  The non-FILL polygon
     * runs routine 0x25 as the whole-submission table image; quads and quad
     * strips ride the ordinary routine (__TC3FillVertexExecAddressTable
@@ -1788,8 +1791,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           (cs->lighting.enabled && cs->lighting_supported) ||
           cs->texgen.enabled ||
           cs->texture.enabled || cs->texture1.enabled ||
-          cs->cull.polygon_front != cs->cull.polygon_back ||
-          cs->cull.polygon_front == WC3C_POLYGON_FILL)
+          /* ABI 1.89: the two faces may differ */
+          (wc3c_polygon_two_sided(&cs->cull) &&
+           !cs->ngon_faces_supported) ||
+          (cs->cull.polygon_front == WC3C_POLYGON_FILL &&
+           cs->cull.polygon_back == WC3C_POLYGON_FILL))
          return -1;
       if (cs->ngon == WC3C_CMD_PRIM_POLYGON)
          execute_function = 0x25u;
