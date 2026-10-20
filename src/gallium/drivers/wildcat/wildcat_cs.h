@@ -241,6 +241,8 @@ struct wildcat_cs {
     */
    bool texgen_supported;
    bool linear_texgen_supported;
+   /* ABI 1.81: fog beside unlit texgen (DRM_WILDCAT_FEATURE2_TEXGEN_FOG). */
+   bool texgen_fog_supported;
    struct {
       bool enabled;
       bool matrix_live;
