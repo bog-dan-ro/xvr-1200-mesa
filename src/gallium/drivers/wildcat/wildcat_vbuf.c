@@ -15996,7 +15996,11 @@ probed:
           /* ABI 1.87: beside multisampling, the msaa routine */
           (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
           !poly_hw && !hw_flat &&
-          units <= 1u &&
+          /* ABI 1.90: two units on the per-attribute stream, without
+           * clipping or multisampling */
+          (units <= 1u ||
+           (units == 2u && wvr->cs.two_unit_ngon_supported && !clip_hw &&
+            !wvr->cs.msaa_active)) &&
           (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
           draw_one->count >= 4u) {
          if (info->mode == MESA_PRIM_QUADS)
@@ -16168,7 +16172,12 @@ probed:
    if (!pack_fast &&
        (lit || texgen_codes || linear_texgen ||
         /* ABI 1.86: an unlit 3D/cube textured quad */
-        (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D)) &&
+        (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D) ||
+        /* ABI 1.90: two units (the per-attribute stream) */
+        units == 2u) &&
+       (units != 2u ||
+        (wvr->cs.two_unit_ngon_supported && !clip_hw &&
+         !wvr->cs.msaa_active)) &&
        (!lit || wvr->cs.lit_ngon_supported) &&
        /* ABI 1.85: texgen (shape-read or linear) quads */
        ((!texgen_codes && !linear_texgen) ||
@@ -16178,7 +16187,7 @@ probed:
        (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
        !poly_hw && !hw_flat &&
        !flat_replicate && !rast->flatshade &&
-       units <= 1u &&
+       units <= 2u &&
        (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
         wvr->cs.target_ngon_supported) &&
        draw_one->count >= 4u &&
