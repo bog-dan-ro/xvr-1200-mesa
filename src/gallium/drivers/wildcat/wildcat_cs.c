@@ -1663,6 +1663,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    /* ABI 1.72: every draw starts from the float layouts; the hardware T&L
     * path re-arms a packed one after this returns. */
    cs->packed = 0;
+   /* Every return before the batching below is a refusal of the state,
+    * with nothing emitted (wildcat_cs.h). */
+   cs->begin_refused = true;
    if (!fragment)
       return -1;
    if (cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES &&
@@ -1863,6 +1866,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
              cs->texture.target != WC3C_TEX_TARGET_2D))))
          return -1;
    }
+
+   /* The state is one the kernel takes; what fails from here on is the
+    * submission itself. */
+   cs->begin_refused = false;
 
    /*
     * Batching.  When primitives are already committed and another state block

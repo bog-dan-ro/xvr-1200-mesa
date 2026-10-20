@@ -310,6 +310,13 @@ struct wildcat_cs {
     * batch's choice (wildcat_cs_set_projective). */
    bool projective_supported;
    bool projective;
+   /*
+    * Set by wildcat_cs_begin when it returned -1 because it refuses the
+    * state combination -- before anything was emitted -- as opposed to a
+    * failed submission.  The caller can then hand the draw to another path
+    * instead of losing it.
+    */
+   bool begin_refused;
    bool lights32_supported;
    bool readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */

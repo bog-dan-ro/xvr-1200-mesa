@@ -1250,6 +1250,8 @@ static struct {
     * matrix. */
    unsigned hwtl_texgen_linear;
    unsigned hwtl_tex_matrix;
+   /* Draw-module batches whose state wildcat_cs_begin refused: not drawn. */
+   unsigned begin_refused;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1485,6 +1487,9 @@ static void wildcat_report_drops(void)
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
              wildcat_drops.hw_copies);
+   if (wildcat_drops.begin_refused)
+      mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
+                "refused their state\n", wildcat_drops.begin_refused);
    if (wildcat_drops.hwtl_texgen_linear || wildcat_drops.hwtl_tex_matrix)
       mesa_logw("wildcat: hardware T&L: %u draws with object-linear texgen "
                 "planes and %u with a live texture matrix on the engine\n",
@@ -9165,8 +9170,14 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       wildcat_vbuf_batch_projective(wvr, indices, nr_indices));
 
    if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
-                        &fragment))
+                        &fragment)) {
+      /* The draw module has already reduced this draw as far as it can;
+       * a refused state is lost here, so it is counted where it can be
+       * seen. */
+      if (wvr->cs.begin_refused)
+         wildcat_drops.begin_refused++;
       return;
+   }
 
    while (emitted < nr_indices) {
       unsigned chunk = MIN2(nr_indices - emitted, max_chunk);
@@ -15820,8 +15831,18 @@ probed:
                                   mode_map[rast->fill_back & 3u]);
    }
 
-   if (wildcat_cs_begin(&wvr->cs, target_width, target_height, &fragment))
+   if (wildcat_cs_begin(&wvr->cs, target_width, target_height, &fragment)) {
+      /* A state combination the stream layer refuses (nothing emitted) is
+       * a fallback, not a lost draw: every caller of this path decides its
+       * state through the same checks, so a refusal here is a combination
+       * the checks above did not foresee. */
+      if (wvr->cs.begin_refused) {
+         wildcat_hwtl_fallback(wvr, "the stream layer refused this state "
+                               "combination");
+         return false;
+      }
       return true;
+   }
 
    /* The constant-colour cases can be resolved once for the whole draw. */
    if (lit) {
