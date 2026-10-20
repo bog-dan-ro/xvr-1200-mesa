@@ -16156,7 +16156,10 @@ probed:
     * last two).  Smooth shading only: the flat helpers work per triangle, and
     * which corner the engine takes for a flat quad is not measured.
     */
-   if (!pack_fast && (lit || texgen_codes || linear_texgen) &&
+   if (!pack_fast &&
+       (lit || texgen_codes || linear_texgen ||
+        /* ABI 1.86: an unlit 3D/cube textured quad */
+        (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D)) &&
        (!lit || wvr->cs.lit_ngon_supported) &&
        /* ABI 1.85: texgen (shape-read or linear) quads */
        ((!texgen_codes && !linear_texgen) ||
@@ -16165,7 +16168,8 @@ probed:
        !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
        !flat_replicate && !rast->flatshade &&
        units <= 1u &&
-       (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
+       (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
+        wvr->cs.target_ngon_supported) &&
        draw_one->count >= 4u &&
        (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP)) {
       gen_class = info->mode == MESA_PRIM_QUADS ? WC3C_CMD_PRIM_QUADS :
