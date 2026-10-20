@@ -277,6 +277,8 @@ struct wildcat_cs {
    /* ABI 1.92: the native texel formats in the texture ioctl
     * (DRM_WILDCAT_FEATURE2_TEXEL_FORMATS). */
    bool texel_formats_supported;
+   /* ABI 1.93: GL_COMBINE stage words (DRM_WILDCAT_FEATURE2_TEXENV_COMBINE). */
+   bool texenv_combine_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -735,6 +737,11 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit,
                              uint32_t wrap_r, uint32_t border_color,
                              uint32_t env_mode, uint32_t base_format,
                              uint32_t env_color);
+
+/* ABI 1.93: the GL_COMBINE state a unit uses when it is bound with env_mode
+ * WC3C_TEXENV_COMBINE.  Kept across binds; read only under that mode. */
+void wildcat_cs_set_texenv_combine(struct wildcat_cs *cs, uint32_t unit,
+                                   const struct wc3c_tex_combine *combine);
 
 /* ABI 1.92: the storage of the map(s) a unit was just bound to, a
  * DRM_WILDCAT_TEX_FORMAT_*.  Must follow the bind, which resets it to RGBA8. */

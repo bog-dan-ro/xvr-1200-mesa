@@ -386,6 +386,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN) != 0;
    cs->texel_formats_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXEL_FORMATS) != 0;
+   /* GL_CONSTANT is the stage's environment colour, ABI 1.35. */
+   cs->texenv_combine_supported =
+      (features & DRM_WILDCAT_FEATURE_TEXENV_COLOR) &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXENV_COMBINE) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1099,6 +1103,15 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
  * `nBaseLevel` (__CGValidateTexture) because its configuration word carries the
  * true level-0 extents, while ours carries the view's first level's.
  */
+void
+wildcat_cs_set_texenv_combine(struct wildcat_cs *cs, uint32_t unit,
+                              const struct wc3c_tex_combine *combine)
+{
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+
+   tex->combine = *combine;
+}
+
 /*
  * ABI 1.92.  The textureMemoryFormat term of the configuration word follows the
  * map's storage class, DRI __CGTextureInternalFormatTable@0022cac0: RGBA8 and
