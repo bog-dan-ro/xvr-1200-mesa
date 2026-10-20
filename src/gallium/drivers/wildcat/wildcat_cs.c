@@ -364,6 +364,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * 1.80 size). */
    cs->texgen_fog_supported = cs->texgen_supported &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_FOG) != 0;
+   cs->texgen_msaa_supported = cs->texgen_supported &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_MSAA) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1623,7 +1625,10 @@ wildcat_cs_msaa_execute_function(const struct wildcat_cs *cs,
 {
    if (!cs->msaa_active || !(cs->msctrl & WC3C_MSAA_ENABLE))
       return WC3C_EXEC_FUNCTION;
+   /* ABI 1.82: texgen's complex bit beside multisampling's is 0x21 too
+    * (__TC3VertexFunctionTable[0xc0..0xff]). */
    if (wildcat_cs_units(cs) == 2u ||
+       (cs->texgen.enabled && cs->texgen_supported) ||
        (cs->texture.enabled &&
         (cs->texture.target == WC3C_TEX_TARGET_3D ||
          cs->texture.target == WC3C_TEX_TARGET_CUBE)))
@@ -1718,7 +1723,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->texgen.enabled) {
       if (!cs->texgen_supported ||
           cs->primitive_raster.primitive != WC3C_PRIMITIVE_TRIANGLES ||
-          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          /* ABI 1.82: multisampling beside unlit texgen */
+          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE) &&
+           (!cs->texgen_msaa_supported || cs->lighting.enabled)) ||
           cs->clip.enabled ||
           /* ABI 1.81: fog beside unlit texgen */
           (fragment->fog &&
@@ -1740,7 +1747,11 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
            (!cs->linear_texgen_supported || cs->lighting.enabled ||
             cs->texture.target != WC3C_TEX_TARGET_2D)))
          return -1;
-      execute_function = cs->cull.enabled ? WC_TC_EXEC_STR_CULL : WC_TC_EXEC_STR;
+      /* ABI 1.82: multisampling keeps its own routine, 0x21 here
+       * (wildcat_cs_msaa_execute_function). */
+      if (!(cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)))
+         execute_function = cs->cull.enabled ? WC_TC_EXEC_STR_CULL :
+                                               WC_TC_EXEC_STR;
    }
    /*
     * ABI 1.51: the native n-gon classes, held to the wc3dngon-measured
@@ -2505,9 +2516,13 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * emitted the register-122 discard pair; 0x22 culls only through it).
     */
    if (cs->texgen.enabled) {
+      /* ABI 1.82: under multisampling, the msaa routine begin chose (0x21). */
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
+                                        cs->msaa_active &&
+                                        (cs->msctrl & WC3C_MSAA_ENABLE) ?
+                                        cs->stream_execute_function :
                                         cs->cull.enabled ? 0x22u : 0x20u);
       return cs->stream.failed ? -1 : 0;
    }

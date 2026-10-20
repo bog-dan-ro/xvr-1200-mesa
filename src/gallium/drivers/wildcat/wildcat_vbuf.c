@@ -14968,7 +14968,9 @@ probed:
        wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
        /* ABI 1.81: fog beside unlit texgen */
        (!wvr->fog_ok || (wvr->cs.texgen_fog_supported && !lit)) &&
-       !clip_hw && !wvr->cs.msaa_active &&
+       /* ABI 1.82: multisampling beside unlit texgen */
+       (!wvr->cs.msaa_active || (wvr->cs.texgen_msaa_supported && !lit)) &&
+       !clip_hw &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL &&
        rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        (sem->in_normal >= 0 || sem->cur_normal >= 0);
@@ -15309,16 +15311,18 @@ probed:
     *    feeds r is only taken while the map ignores r.
     *
     * Both ride the texgen class (complex routine, normal-carrying layout with
-    * the normal unread), one 2D unit, unlit, FILL, no clip or multisampling,
-    * q constant 1 -- fogged only on an ABI 1.81 kernel.  Anything mixed keeps
-    * the packer's map.
+    * the normal unread), one 2D unit, unlit, FILL, no user clip, q constant 1
+    * -- fogged only on an ABI 1.81 kernel, multisampled only on 1.82.
+    * Anything mixed keeps the packer's map.
     */
    if (!texgen_codes && !lit && textured && units == 1 && tex_slot[0] >= 0 &&
        !wvr->cs.projective && wvr->cs.linear_texgen_supported &&
        wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
        /* ABI 1.81: fog beside unlit texgen */
        (!wvr->fog_ok || (wvr->cs.texgen_fog_supported && !lit)) &&
-       !clip_hw && !wvr->cs.msaa_active &&
+       /* ABI 1.82: multisampling beside unlit texgen */
+       (!wvr->cs.msaa_active || (wvr->cs.texgen_msaa_supported && !lit)) &&
+       !clip_hw &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL &&
        rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        tex[0].present && tex[0].linear &&

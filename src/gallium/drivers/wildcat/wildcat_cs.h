@@ -243,6 +243,9 @@ struct wildcat_cs {
    bool linear_texgen_supported;
    /* ABI 1.81: fog beside unlit texgen (DRM_WILDCAT_FEATURE2_TEXGEN_FOG). */
    bool texgen_fog_supported;
+   /* ABI 1.82: 4x multisampling beside unlit texgen
+    * (DRM_WILDCAT_FEATURE2_TEXGEN_MSAA). */
+   bool texgen_msaa_supported;
    struct {
       bool enabled;
       bool matrix_live;
