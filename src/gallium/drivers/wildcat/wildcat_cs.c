@@ -366,6 +366,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_FOG) != 0;
    cs->texgen_msaa_supported = cs->texgen_supported &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_MSAA) != 0;
+   cs->texgen_clip_supported = cs->texgen_supported &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_CLIP) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1726,7 +1728,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
           /* ABI 1.82: multisampling beside unlit texgen */
           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE) &&
            (!cs->texgen_msaa_supported || cs->lighting.enabled)) ||
-          cs->clip.enabled ||
+          /* ABI 1.83: user clip planes beside unlit texgen */
+          (cs->clip.enabled &&
+           (!cs->texgen_clip_supported || cs->lighting.enabled)) ||
           /* ABI 1.81: fog beside unlit texgen */
           (fragment->fog &&
            (!cs->texgen_fog_supported || cs->lighting.enabled)) ||
@@ -1748,8 +1752,10 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
             cs->texture.target != WC3C_TEX_TARGET_2D)))
          return -1;
       /* ABI 1.82: multisampling keeps its own routine, 0x21 here
-       * (wildcat_cs_msaa_execute_function). */
-      if (!(cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)))
+       * (wildcat_cs_msaa_execute_function); ABI 1.83: a clipped draw keeps
+       * 0x24. */
+      if (!(cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) &&
+          !cs->clip.enabled)
          execute_function = cs->cull.enabled ? WC_TC_EXEC_STR_CULL :
                                                WC_TC_EXEC_STR;
    }
@@ -2197,11 +2203,17 @@ multisample_functions:
     * state selects below, computed here from the same terms.
     */
    if (cs->user_clip_supported) {
-      uint32_t pl = (wildcat_cs_units(cs) == 2u ||
+      /* ABI 1.83: texgen's complex bit -- points and lines 0x20, triangles
+       * 0x20 / 0x22. */
+      const bool texgen_on = cs->texgen.enabled && cs->texgen_supported;
+      uint32_t pl = (wildcat_cs_units(cs) == 2u || texgen_on ||
                      (cs->texture.enabled &&
                       cs->texture.target != WC3C_TEX_TARGET_2D)) ?
          WC3C_EXEC_FUNCTION_STR : WC3C_EXEC_FUNCTION;
-      uint32_t tris = wildcat_cs_units(cs) == 2u ?
+      uint32_t tris = texgen_on ?
+                      (cs->cull.enabled ? WC_TC_EXEC_STR_CULL :
+                                          WC_TC_EXEC_STR) :
+                      wildcat_cs_units(cs) == 2u ?
          (cs->cull.enabled && cs->two_unit_cull_supported ?
           WC3C_EXEC_FUNCTION_CULL_STR : WC3C_EXEC_FUNCTION_STR) :
          wc3c_target_exec_function(&cs->cull,
@@ -2516,10 +2528,13 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * emitted the register-122 discard pair; 0x22 culls only through it).
     */
    if (cs->texgen.enabled) {
-      /* ABI 1.82: under multisampling, the msaa routine begin chose (0x21). */
+      /* ABI 1.82: under multisampling, the msaa routine begin chose (0x21);
+       * ABI 1.83: clipped, routine 0x24. */
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices,
+                                        cs->clip.enabled ?
+                                        WC3C_EXEC_FUNCTION_CLIP :
                                         cs->msaa_active &&
                                         (cs->msctrl & WC3C_MSAA_ENABLE) ?
                                         cs->stream_execute_function :
