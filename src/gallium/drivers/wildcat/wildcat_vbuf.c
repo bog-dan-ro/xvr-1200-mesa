@@ -471,6 +471,9 @@ struct wildcat_texenv_program {
     * format it was compiled for, so the sampler view has to; see
     * wildcat_vbuf_decal_view_ok. */
    bool base_format_from_view;
+   /* ABI 1.93: env_mode WC3C_TEXENV_COMBINE's combiner state
+    * (wildcat_vbuf_texenv_combine_program). */
+   struct wc3c_tex_combine combine;
 };
 
 /*
@@ -1177,6 +1180,8 @@ static struct {
    /* ABI 1.92: uploads made in a native class narrower than RGBA8 (by
     * DRM_WILDCAT_TEX_FORMAT_*), the bytes they sent, and what the same texels
     * would have been as RGBA8. */
+   /* ABI 1.93: programs read as GL_COMBINE (per shader variant). */
+   unsigned texenv_combine_reads;
    unsigned tex_class_uploads;
    unsigned tex_class_format_uploads[8];
    uint64_t tex_class_bytes;
@@ -1387,6 +1392,9 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.texenv_combine_reads)
+         mesa_logw("wildcat: %u fragment programs read as GL_COMBINE\n",
+                   wildcat_drops.texenv_combine_reads);
       if (wildcat_drops.tex_blocks_peak)
          mesa_logw("wildcat: texture memory: peak %.2f MiB held (%llu "
                    "blocks of 2 KiB)\n",
@@ -7931,6 +7939,588 @@ wildcat_vbuf_fs_memo(struct wildcat_vbuf_render *wvr,
    return m;
 }
 
+/*
+ * ABI 1.93: GL_COMBINE, read by what the program COMPUTES.
+ *
+ * st/mesa compiles glTexEnv(GL_COMBINE) through NIR (ff_fragment_shader.c
+ * emit_combine), and what reaches softpipe has been optimised: the shape moves
+ * with every function, source, operand and scale, and with which of them happen
+ * to coincide.  So instead of matching tokens, the program is evaluated on a
+ * set of inputs -- the sampled texel, the primary colour and the constants --
+ * and every configuration the vendor's combiner can take
+ * (wc3c_tex_combine_words, __C3ValidateTexturing's 0x8570 arm) is evaluated as
+ * GL defines it on the same inputs.  A configuration that agrees on all of them
+ * computes the program's function.  RGB and alpha are searched separately, as
+ * GL specifies them separately.
+ *
+ * The evaluator knows the ALU subset fixed-function programs use and refuses
+ * anything else, so an unknown program diverts exactly as before.
+ */
+#define WC_FS_EVAL_TEMPS	32u
+#define WC_FS_EVAL_CONSTS	32u
+#define WC_FS_EVAL_IMMS		16u
+#define WC_FS_EVAL_INSTS	48u
+#define WC_FS_EVAL_VECTORS	16u
+
+struct wc_fs_eval_src {
+   unsigned file, index, swizzle[4];
+   bool negate, absolute;
+};
+
+struct wc_fs_eval_inst {
+   unsigned opcode;
+   bool saturate;
+   unsigned dst_file, dst_index, write_mask;
+   unsigned nsrc;
+   struct wc_fs_eval_src src[3];
+};
+
+struct wc_fs_eval_program {
+   unsigned ninst;
+   struct wc_fs_eval_inst inst[WC_FS_EVAL_INSTS];
+   float imm[WC_FS_EVAL_IMMS][4];
+   int color_input;		/* IN index of COLOR[0], -1 none */
+   unsigned color_output;	/* OUT index of COLOR[0] */
+   uint32_t const_read;		/* CONST[0] slots read */
+};
+
+/* The program's inputs for one evaluation. */
+struct wc_fs_eval_in {
+   float texel[4];
+   float color[4];
+   float konst[WC_FS_EVAL_CONSTS][4];
+};
+
+static bool
+wc_fs_eval_decode(const struct sp_fragment_shader_variant *fs,
+                  unsigned texture_unit, struct wc_fs_eval_program *p)
+{
+   const struct tgsi_shader_info *info = &fs->info;
+   struct tgsi_parse_context parse;
+   unsigned nimm = 0;
+   bool ok = true;
+
+   memset(p, 0, sizeof(*p));
+   p->color_input = -1;
+   if (info->processor != MESA_SHADER_FRAGMENT || info->num_outputs != 1 ||
+       info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
+       info->samplers_declared != (1u << texture_unit) ||
+       info->uses_kill || info->writes_z ||
+       (info->const_buffers_declared & ~1u) ||
+       /* None: the sampler is declared and bound, but no source names the
+        * texture -- a combiner of the primary colour and the constant. */
+       info->opcode_count[TGSI_OPCODE_TEX] +
+          info->opcode_count[TGSI_OPCODE_TXP] > 1 ||
+       info->num_instructions > WC_FS_EVAL_INSTS)
+      return false;
+   for (unsigned i = 0; i < info->num_inputs; i++) {
+      if (info->input_semantic_name[i] == TGSI_SEMANTIC_COLOR &&
+          info->input_semantic_index[i] == 0)
+         p->color_input = (int)i;
+      else if (info->input_semantic_name[i] != TGSI_SEMANTIC_TEXCOORD &&
+               info->input_semantic_name[i] != TGSI_SEMANTIC_GENERIC)
+         return false;	/* fog, the secondary colour, the position ... */
+   }
+   if (tgsi_parse_init(&parse, fs->tokens) != TGSI_PARSE_OK)
+      return false;
+   while (ok && !tgsi_parse_end_of_tokens(&parse)) {
+      tgsi_parse_token(&parse);
+      if (parse.FullToken.Token.Type == TGSI_TOKEN_TYPE_IMMEDIATE) {
+         const struct tgsi_full_immediate *im = &parse.FullToken.FullImmediate;
+
+         /* nir_to_tgsi declares float immediates as UINT32 holding the
+          * float's bits ({1073741824, 1065353216} is {2.0, 1.0}); the union
+          * reads them the same way whatever the declared type. */
+         if (nimm >= WC_FS_EVAL_IMMS ||
+             (im->Immediate.DataType != TGSI_IMM_FLOAT32 &&
+              im->Immediate.DataType != TGSI_IMM_UINT32 &&
+              im->Immediate.DataType != TGSI_IMM_INT32)) {
+            ok = false;
+            break;
+         }
+         for (unsigned c = 0; c < 4; c++)
+            p->imm[nimm][c] = c < im->Immediate.NrTokens - 1 ?
+                              im->u[c].Float : 0.0f;
+         nimm++;
+      } else if (parse.FullToken.Token.Type == TGSI_TOKEN_TYPE_DECLARATION) {
+         const struct tgsi_full_declaration *d =
+            &parse.FullToken.FullDeclaration;
+
+         if (d->Declaration.File == TGSI_FILE_TEMPORARY &&
+             d->Range.Last >= WC_FS_EVAL_TEMPS)
+            ok = false;
+         if (d->Declaration.File == TGSI_FILE_OUTPUT)
+            p->color_output = d->Range.First;
+      } else if (parse.FullToken.Token.Type ==
+                 TGSI_TOKEN_TYPE_INSTRUCTION) {
+         const struct tgsi_full_instruction *fi =
+            &parse.FullToken.FullInstruction;
+         struct wc_fs_eval_inst *in;
+
+         if (fi->Instruction.Opcode == TGSI_OPCODE_END)
+            break;
+         if (p->ninst >= WC_FS_EVAL_INSTS || fi->Instruction.NumDstRegs != 1 ||
+             fi->Dst[0].Register.Indirect ||
+             (fi->Dst[0].Register.File != TGSI_FILE_TEMPORARY &&
+              fi->Dst[0].Register.File != TGSI_FILE_OUTPUT)) {
+            ok = false;
+            break;
+         }
+         switch (fi->Instruction.Opcode) {
+         case TGSI_OPCODE_MOV: case TGSI_OPCODE_MUL: case TGSI_OPCODE_ADD:
+         case TGSI_OPCODE_MAD: case TGSI_OPCODE_FMA: case TGSI_OPCODE_LRP:
+         case TGSI_OPCODE_DP2: case TGSI_OPCODE_DP3: case TGSI_OPCODE_DP4:
+         case TGSI_OPCODE_MAX: case TGSI_OPCODE_MIN:
+         case TGSI_OPCODE_TEX: case TGSI_OPCODE_TXP:
+            break;
+         default:
+            ok = false;
+            break;
+         }
+         if (!ok)
+            break;
+         in = &p->inst[p->ninst++];
+         in->opcode = fi->Instruction.Opcode;
+         in->saturate = fi->Instruction.Saturate;
+         in->dst_file = fi->Dst[0].Register.File;
+         in->dst_index = fi->Dst[0].Register.Index;
+         in->write_mask = fi->Dst[0].Register.WriteMask;
+         in->nsrc = fi->Instruction.NumSrcRegs;
+         if (in->dst_file == TGSI_FILE_TEMPORARY &&
+             in->dst_index >= WC_FS_EVAL_TEMPS)
+            ok = false;
+         for (unsigned s = 0; s < in->nsrc && s < 3; s++) {
+            const struct tgsi_full_src_register *sr = &fi->Src[s];
+            struct wc_fs_eval_src *e = &in->src[s];
+
+            e->file = sr->Register.File;
+            e->index = sr->Register.Index;
+            e->swizzle[0] = sr->Register.SwizzleX;
+            e->swizzle[1] = sr->Register.SwizzleY;
+            e->swizzle[2] = sr->Register.SwizzleZ;
+            e->swizzle[3] = sr->Register.SwizzleW;
+            e->negate = sr->Register.Negate;
+            e->absolute = sr->Register.Absolute;
+            if (sr->Register.Indirect ||
+                (e->file == TGSI_FILE_CONSTANT &&
+                 ((sr->Register.Dimension && sr->Dimension.Index) ||
+                  e->index >= WC_FS_EVAL_CONSTS)) ||
+                (e->file == TGSI_FILE_IMMEDIATE && e->index >= nimm) ||
+                (e->file == TGSI_FILE_TEMPORARY &&
+                 e->index >= WC_FS_EVAL_TEMPS))
+               ok = false;
+            else if (e->file != TGSI_FILE_CONSTANT &&
+                     e->file != TGSI_FILE_TEMPORARY &&
+                     e->file != TGSI_FILE_INPUT &&
+                     e->file != TGSI_FILE_IMMEDIATE &&
+                     e->file != TGSI_FILE_SAMPLER &&
+                     e->file != TGSI_FILE_SAMPLER_VIEW)
+               ok = false;
+         }
+      }
+   }
+   tgsi_parse_free(&parse);
+   if (!ok || !p->ninst)
+      return false;
+   /*
+    * The constants that reach the output.  A sample's coordinate does not --
+    * the texel is an input of the evaluation whatever it was sampled at -- and
+    * a client that sets glTexCoord outside glBegin has st fold the coordinate
+    * into a constant of its own, which must not count as a colour.  Walked
+    * backwards over whole temporaries, a full write ending a value's life.
+    */
+   {
+      uint32_t live = 0;
+
+      for (unsigned i = p->ninst; i-- > 0;) {
+         const struct wc_fs_eval_inst *ins = &p->inst[i];
+         const bool tex = ins->opcode == TGSI_OPCODE_TEX ||
+                          ins->opcode == TGSI_OPCODE_TXP;
+
+         if (ins->dst_file == TGSI_FILE_TEMPORARY) {
+            if (!(live & (1u << ins->dst_index)))
+               continue;
+            if (ins->write_mask == TGSI_WRITEMASK_XYZW)
+               live &= ~(1u << ins->dst_index);
+         }
+         for (unsigned k = tex ? 1u : 0u; k < ins->nsrc && k < 3; k++) {
+            const struct wc_fs_eval_src *e = &ins->src[k];
+
+            if (e->file == TGSI_FILE_TEMPORARY)
+               live |= 1u << e->index;
+            else if (e->file == TGSI_FILE_CONSTANT)
+               p->const_read |= 1u << e->index;
+         }
+      }
+   }
+   return true;
+}
+
+static void
+wc_fs_eval_fetch(const struct wc_fs_eval_program *p,
+                 const struct wc_fs_eval_in *in, const float temp[][4],
+                 const struct wc_fs_eval_src *s, float v[4])
+{
+   const float zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+   const float *r = zero;
+
+   switch (s->file) {
+   case TGSI_FILE_TEMPORARY:
+      r = temp[s->index];
+      break;
+   case TGSI_FILE_INPUT:
+      /* A texture coordinate only ever feeds the sample, whose answer is
+       * the input `texel` whatever it is. */
+      r = (int)s->index == p->color_input ? in->color : zero;
+      break;
+   case TGSI_FILE_CONSTANT:
+      r = in->konst[s->index];
+      break;
+   case TGSI_FILE_IMMEDIATE:
+      r = p->imm[s->index];
+      break;
+   default:
+      break;
+   }
+   for (unsigned c = 0; c < 4; c++) {
+      float x = r[s->swizzle[c]];
+
+      if (s->absolute)
+         x = fabsf(x);
+      v[c] = s->negate ? -x : x;
+   }
+}
+
+static void
+wc_fs_eval_run(const struct wc_fs_eval_program *p,
+               const struct wc_fs_eval_in *in, float out[4])
+{
+   float temp[WC_FS_EVAL_TEMPS][4];
+
+   memset(temp, 0, sizeof(temp));
+   memset(out, 0, 4 * sizeof(float));
+   for (unsigned i = 0; i < p->ninst; i++) {
+      const struct wc_fs_eval_inst *ins = &p->inst[i];
+      float a[4] = {0}, b[4] = {0}, c[4] = {0}, r[4];
+      float *d = ins->dst_file == TGSI_FILE_OUTPUT ? out :
+                 temp[ins->dst_index];
+
+      if (ins->nsrc > 0)
+         wc_fs_eval_fetch(p, in, (const float (*)[4])temp, &ins->src[0], a);
+      if (ins->nsrc > 1)
+         wc_fs_eval_fetch(p, in, (const float (*)[4])temp, &ins->src[1], b);
+      if (ins->nsrc > 2)
+         wc_fs_eval_fetch(p, in, (const float (*)[4])temp, &ins->src[2], c);
+      for (unsigned k = 0; k < 4; k++) {
+         switch (ins->opcode) {
+         case TGSI_OPCODE_MOV: r[k] = a[k]; break;
+         case TGSI_OPCODE_MUL: r[k] = a[k] * b[k]; break;
+         case TGSI_OPCODE_ADD: r[k] = a[k] + b[k]; break;
+         case TGSI_OPCODE_MAD:
+         case TGSI_OPCODE_FMA: r[k] = a[k] * b[k] + c[k]; break;
+         case TGSI_OPCODE_LRP: r[k] = a[k] * b[k] + (1.0f - a[k]) * c[k];
+            break;
+         case TGSI_OPCODE_DP2: r[k] = a[0] * b[0] + a[1] * b[1]; break;
+         case TGSI_OPCODE_DP3:
+            r[k] = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            break;
+         case TGSI_OPCODE_DP4:
+            r[k] = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+            break;
+         case TGSI_OPCODE_MAX: r[k] = MAX2(a[k], b[k]); break;
+         case TGSI_OPCODE_MIN: r[k] = MIN2(a[k], b[k]); break;
+         case TGSI_OPCODE_TEX:
+         case TGSI_OPCODE_TXP: r[k] = in->texel[k]; break;
+         default: r[k] = 0.0f; break;
+         }
+         if (ins->saturate)
+            r[k] = CLAMP(r[k], 0.0f, 1.0f);
+      }
+      for (unsigned k = 0; k < 4; k++)
+         if (ins->write_mask & (1u << k))
+            d[k] = r[k];
+   }
+}
+
+/* Inputs the search compares on: half spread over [0, 1], half small enough
+ * that no sum or scale saturates, from a fixed generator so a verdict is the
+ * same every time. */
+static void
+wc_fs_eval_vectors(struct wc_fs_eval_in v[WC_FS_EVAL_VECTORS],
+                   float tex[WC_FS_EVAL_VECTORS][4],
+                   float col[WC_FS_EVAL_VECTORS][4],
+                   float k[WC_FS_EVAL_VECTORS][4])
+{
+   uint32_t seed = 0x2545f491u;
+
+   memset(v, 0, WC_FS_EVAL_VECTORS * sizeof(v[0]));
+   for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+      const float span = i < WC_FS_EVAL_VECTORS / 2 ? 1.0f : 0.2f;
+
+      for (unsigned c = 0; c < 4; c++) {
+         seed = seed * 1103515245u + 12345u;
+         tex[i][c] = span * (float)((seed >> 8) & 0xffffu) / 65535.0f;
+         seed = seed * 1103515245u + 12345u;
+         col[i][c] = span * (float)((seed >> 8) & 0xffffu) / 65535.0f;
+         seed = seed * 1103515245u + 12345u;
+         k[i][c] = span * (float)((seed >> 8) & 0xffffu) / 65535.0f;
+      }
+   }
+}
+
+/* One argument of a combiner function, as GL defines it. */
+static void
+wc_combine_arg(unsigned source, unsigned operand, const float tex[4],
+               const float col[4], const float k[4], float out[4])
+{
+   const float *s = source == WC3C_COMBINE_SRC_TEXTURE0 ? tex :
+                    source == WC3C_COMBINE_SRC_CONSTANT ? k : col;
+
+   for (unsigned c = 0; c < 4; c++) {
+      switch (operand) {
+      case WC3C_COMBINE_OP_COLOR: out[c] = s[c]; break;
+      case WC3C_COMBINE_OP_ONE_MINUS_COLOR: out[c] = 1.0f - s[c]; break;
+      case WC3C_COMBINE_OP_ALPHA: out[c] = s[3]; break;
+      default: out[c] = 1.0f - s[3]; break;
+      }
+   }
+}
+
+/* GL's combiner function on channel `c`, scaled and clamped. */
+static float
+wc_combine_eval(unsigned func, unsigned scale, const float a[3][4],
+                unsigned c)
+{
+   float r;
+
+   switch (func) {
+   case WC3C_COMBINE_REPLACE: r = a[0][c]; break;
+   case WC3C_COMBINE_MODULATE: r = a[0][c] * a[1][c]; break;
+   case WC3C_COMBINE_ADD: r = a[0][c] + a[1][c]; break;
+   case WC3C_COMBINE_ADD_SIGNED: r = a[0][c] + a[1][c] - 0.5f; break;
+   case WC3C_COMBINE_INTERPOLATE:
+      r = a[0][c] * a[2][c] + a[1][c] * (1.0f - a[2][c]);
+      break;
+   case WC3C_COMBINE_SUBTRACT: r = a[0][c] - a[1][c]; break;
+   default:		/* the DOT3 functions: scale does not apply */
+      r = 4.0f * ((a[0][0] - 0.5f) * (a[1][0] - 0.5f) +
+                  (a[0][1] - 0.5f) * (a[1][1] - 0.5f) +
+                  (a[0][2] - 0.5f) * (a[1][2] - 0.5f));
+      return CLAMP(r, 0.0f, 1.0f);
+   }
+   return CLAMP(r * (float)scale, 0.0f, 1.0f);
+}
+
+static unsigned
+wc_combine_nargs(unsigned func)
+{
+   return func == WC3C_COMBINE_REPLACE ? 1u :
+          func == WC3C_COMBINE_INTERPOLATE ? 3u : 2u;
+}
+
+/*
+ * Search one channel group (RGB, `alpha` false; or alpha) for a function,
+ * arguments and scale that reproduce `want` on every input vector.  First
+ * match wins, simplest function first; any configuration that agrees computes
+ * the same thing.
+ */
+static bool
+wc_combine_search(bool alpha, unsigned nsources, const unsigned *sources,
+                  const float tex[][4], const float col[][4],
+                  const float k[][4], const float want[][4],
+                  struct wc3c_tex_combine *out)
+{
+   static const unsigned scales[3] = { 1u, 2u, 4u };
+   /* GL_DOT3_RGBA before GL_DOT3_RGB: a DOT3_RGBA program's RGB matches
+    * DOT3_RGB too, and no alpha function can then reproduce its alpha. */
+   static const unsigned funcs[8] = {
+      WC3C_COMBINE_REPLACE, WC3C_COMBINE_MODULATE, WC3C_COMBINE_ADD,
+      WC3C_COMBINE_ADD_SIGNED, WC3C_COMBINE_INTERPOLATE,
+      WC3C_COMBINE_SUBTRACT, WC3C_COMBINE_DOT3_RGBA, WC3C_COMBINE_DOT3_RGB,
+   };
+   const unsigned nfuncs = alpha ? 6u : 8u;
+   const unsigned nops = alpha ? 2u : 4u;
+   const unsigned ops_base = alpha ? WC3C_COMBINE_OP_ALPHA :
+                                     WC3C_COMBINE_OP_COLOR;
+   const unsigned c0 = alpha ? 3u : 0u, c1 = alpha ? 4u : 3u;
+
+   for (unsigned fi = 0; fi < nfuncs; fi++) {
+      const unsigned func = funcs[fi];
+      const unsigned nargs = wc_combine_nargs(func);
+      const unsigned per_arg = nsources * nops;
+      unsigned combos = 1;
+      const bool dot3 = func >= WC3C_COMBINE_DOT3_RGB;
+
+      for (unsigned i = 0; i < nargs; i++)
+         combos *= per_arg;
+      for (unsigned si = 0; si < (dot3 ? 1u : 3u); si++) {
+         for (unsigned combo = 0; combo < combos; combo++) {
+            unsigned src[3] = {0}, op[3] = {0}, rest = combo;
+            bool match = true;
+
+            for (unsigned i = 0; i < nargs; i++) {
+               src[i] = sources[(rest % per_arg) / nops];
+               op[i] = ops_base + rest % per_arg % nops;
+               rest /= per_arg;
+            }
+            /* The DOT3 word carries no inversion: the vendor writes
+             * 0x302d0021 whatever the operands, and the engine then takes
+             * the dot product of the UNinverted arguments (glwccombine,
+             * 2026-10-20) -- only the read-alpha bit, which lives in the
+             * combine word, survives. */
+            if (dot3 && (op[0] == WC3C_COMBINE_OP_ONE_MINUS_COLOR ||
+                         op[0] == WC3C_COMBINE_OP_ONE_MINUS_ALPHA ||
+                         op[1] == WC3C_COMBINE_OP_ONE_MINUS_COLOR ||
+                         op[1] == WC3C_COMBINE_OP_ONE_MINUS_ALPHA))
+               continue;
+            for (unsigned v = 0; match && v < WC_FS_EVAL_VECTORS; v++) {
+               float a[3][4];
+
+               for (unsigned i = 0; i < nargs; i++)
+                  wc_combine_arg(src[i], op[i], tex[v], col[v], k[v], a[i]);
+               /* GL_DOT3_RGBA writes alpha too: its RGB search checks all
+                * four channels. */
+               for (unsigned c = c0;
+                    match && c < (func == WC3C_COMBINE_DOT3_RGBA ? 4u : c1);
+                    c++)
+                  match = fabsf(wc_combine_eval(func, scales[si], a, c) -
+                                want[v][c]) < 1e-4f;
+            }
+            if (!match)
+               continue;
+            for (unsigned i = 0; i < 3; i++) {
+               if (alpha) {
+                  out->alpha_source[i] = i < nargs ? src[i] :
+                     out->alpha_source[i];
+                  out->alpha_operand[i] = i < nargs ? op[i] :
+                     out->alpha_operand[i];
+               } else {
+                  out->rgb_source[i] = i < nargs ? src[i] : out->rgb_source[i];
+                  out->rgb_operand[i] = i < nargs ? op[i] :
+                     out->rgb_operand[i];
+               }
+            }
+            if (alpha) {
+               out->alpha_func = (uint8_t)func;
+               out->alpha_scale = (uint8_t)scales[si];
+            } else {
+               out->rgb_func = (uint8_t)func;
+               out->rgb_scale = (uint8_t)scales[si];
+            }
+            return true;
+         }
+      }
+   }
+   return false;
+}
+
+/*
+ * The whole reader.  The constant slots the program reads are the
+ * environment colour (GL_CONSTANT) and, when st/mesa folded a constant
+ * glColor into one, the primary colour; with two slots, each assignment is
+ * tried.  The texture is hardware unit 0 (a lone sampler is lowered onto it),
+ * GL_PREVIOUS on unit 0 is the primary colour, and the primary colour is the
+ * vendor's selector 0, as in its fixed arms.
+ */
+static bool
+wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
+                                    unsigned texture_unit,
+                                    struct wildcat_texenv_program *out)
+{
+   struct wc_fs_eval_program *p;
+   struct wc_fs_eval_in v[WC_FS_EVAL_VECTORS];
+   float tex[WC_FS_EVAL_VECTORS][4], col[WC_FS_EVAL_VECTORS][4];
+   float k[WC_FS_EVAL_VECTORS][4], want[WC_FS_EVAL_VECTORS][4];
+   int slots[2] = { -1, -1 };
+   unsigned nslots = 0;
+   bool ok = false;
+
+   if (!fs || !fs->tokens)
+      return false;
+   p = calloc(1, sizeof(*p));
+   if (!p)
+      return false;
+   if (!wc_fs_eval_decode(fs, texture_unit, p))
+      goto out;
+   for (unsigned s = 0; s < WC_FS_EVAL_CONSTS; s++)
+      if (p->const_read & (1u << s)) {
+         if (nslots == 2)
+            goto out;
+         slots[nslots++] = (int)s;
+      }
+   wc_fs_eval_vectors(v, tex, col, k);
+   /* Assignment a: slot[a] is the environment colour, the other (if any) the
+    * folded primary colour.  With no colour input and one slot, that slot may
+    * be either. */
+   for (unsigned a = 0; a < (nslots ? nslots : 1u) && !ok; a++) {
+      for (unsigned primary_in_const = 0; primary_in_const < 2 && !ok;
+           primary_in_const++) {
+         const int k_slot = nslots ? slots[a] : -1;
+         const int c_slot = nslots == 2 ? slots[a ^ 1u] : -1;
+         const unsigned sources[3] = {
+            WC3C_COMBINE_SRC_TEXTURE0, WC3C_COMBINE_SRC_PREVIOUS,
+            WC3C_COMBINE_SRC_CONSTANT,
+         };
+         struct wc3c_tex_combine c = {
+            .rgb_source = { WC3C_COMBINE_SRC_TEXTURE0,
+                            WC3C_COMBINE_SRC_PREVIOUS,
+                            WC3C_COMBINE_SRC_CONSTANT },
+            .alpha_source = { WC3C_COMBINE_SRC_TEXTURE0,
+                              WC3C_COMBINE_SRC_PREVIOUS,
+                              WC3C_COMBINE_SRC_CONSTANT },
+            .rgb_operand = { WC3C_COMBINE_OP_COLOR, WC3C_COMBINE_OP_COLOR,
+                             WC3C_COMBINE_OP_ALPHA },
+            .alpha_operand = { WC3C_COMBINE_OP_ALPHA, WC3C_COMBINE_OP_ALPHA,
+                               WC3C_COMBINE_OP_ALPHA },
+            .rgb_scale = 1, .alpha_scale = 1,
+         };
+         /* A lone slot standing for the primary colour (no COLOR input). */
+         const bool lone_primary = primary_in_const && nslots == 1 &&
+                                   p->color_input < 0;
+
+         if (primary_in_const && !lone_primary)
+            continue;
+         for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+            memcpy(v[i].texel, tex[i], sizeof(tex[i]));
+            memcpy(v[i].color, col[i], sizeof(col[i]));
+            if (lone_primary)
+               memcpy(v[i].konst[slots[0]], col[i], sizeof(col[i]));
+            else if (k_slot >= 0)
+               memcpy(v[i].konst[k_slot], k[i], sizeof(k[i]));
+            if (c_slot >= 0)
+               memcpy(v[i].konst[c_slot], col[i], sizeof(col[i]));
+            wc_fs_eval_run(p, &v[i], want[i]);
+         }
+         if (!wc_combine_search(false, (k_slot >= 0 && !lone_primary) ? 3u :
+                                2u, sources, tex, col, k, want, &c))
+            continue;
+         if (c.rgb_func != WC3C_COMBINE_DOT3_RGBA &&
+             !wc_combine_search(true, (k_slot >= 0 && !lone_primary) ? 3u :
+                                2u, sources, tex, col, k, want, &c))
+            continue;
+         out->env_mode = WC3C_TEXENV_COMBINE;
+         out->base_format = WC3C_TEX_BASE_RGBA;
+         out->env_color_slot = lone_primary ? -1 : k_slot;
+         out->primary_color_slot = lone_primary ? slots[0] : c_slot;
+         out->combine = c;
+         ok = true;
+      }
+   }
+out:
+   free(p);
+   return ok;
+}
+
+static bool
+wildcat_texenv_combine_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TEXENV_COMBINE", true);
+   return cached != 0;
+}
+
 static bool
 wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
                                  const struct sp_fragment_shader_variant *fs,
@@ -7953,6 +8543,14 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
       if (m->ok && m->u.texenv.env_mode == WC3C_TEXENV_DECAL &&
           !wvr->cs.texenv_decal_supported)
          m->ok = false;
+      /* ABI 1.93: no shape matched -- read it by what it computes. */
+      if (!m->ok && wvr->cs.texenv_combine_supported &&
+          wildcat_texenv_combine_enabled()) {
+         m->ok = wildcat_vbuf_texenv_combine_program(fs, texture_unit,
+                                                     &m->u.texenv);
+         if (m->ok)
+            wildcat_drops.texenv_combine_reads++;
+      }
    }
    if (m->ok)
       *out = m->u.texenv;
@@ -9369,6 +9967,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    if (texenv_ok) {
       env_mode = texenv.env_mode;
       base_format = texenv.base_format;
+      if (env_mode == WC3C_TEXENV_COMBINE)
+         wildcat_cs_set_texenv_combine(&wvr->cs, 0, &texenv.combine);
       wvr->texenv_primary_slot = texenv.primary_color_slot;
       wvr->texenv_separate_specular = texenv.separate_specular;
       if (texenv.env_color_slot >= 0 &&
@@ -9405,7 +10005,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    if (sp->fs_variant->tokens &&
        debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
       static const char *const modes[] = { "GL_MODULATE", "GL_REPLACE",
-                                           "GL_BLEND", "GL_ADD", "GL_DECAL" };
+                                           "GL_BLEND", "GL_ADD", "GL_DECAL",
+                                           "GL_COMBINE" };
       static const void *dumped[32];
       static unsigned ndumped;
       unsigned i;
