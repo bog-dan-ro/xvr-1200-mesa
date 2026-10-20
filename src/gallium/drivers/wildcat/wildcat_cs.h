@@ -249,6 +249,9 @@ struct wildcat_cs {
    /* ABI 1.83: user clip planes beside unlit texgen
     * (DRM_WILDCAT_FEATURE2_TEXGEN_CLIP). */
    bool texgen_clip_supported;
+   /* ABI 1.84: lit filled quads and quad strips
+    * (DRM_WILDCAT_FEATURE2_LIT_NGON). */
+   bool lit_ngon_supported;
    struct {
       bool enabled;
       bool matrix_live;

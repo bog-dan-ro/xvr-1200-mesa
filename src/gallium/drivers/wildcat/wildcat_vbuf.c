@@ -14487,6 +14487,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool ngon_hw;
    /* A filled quad list or quad strip packed natively (WC3C_CMD_PRIM_*). */
    uint32_t nat_class = 0;
+   /* ABI 1.84: the general packer's native quad class (lit quads). */
+   uint32_t gen_class = 0;
+   unsigned gen_unit = 3, gen_total = 0, gen_first = 0;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -16134,12 +16137,44 @@ probed:
       return true;
    }
 
-   while (emitted < ntris) {
+   /*
+    * ABI 1.84: a LIT filled quad list or quad strip in draw order under its
+    * own begin header -- the triangles' lit routine, four vertices a quad
+    * instead of six.  The loop below packs "units" of consecutive vertices
+    * instead of triangles: four for a quad, two for a strip step, in packets
+    * of at most 508 / 510 vertices (a strip's next packet restarts on the
+    * last two).  Smooth shading only: the flat helpers work per triangle, and
+    * which corner the engine takes for a flat quad is not measured.
+    */
+   if (!pack_fast && lit && wvr->cs.lit_ngon_supported &&
+       wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
+       !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
+       !flat_replicate && !rast->flatshade && !texgen_codes &&
+       units <= 1u &&
+       (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
+       draw_one->count >= 4u &&
+       (info->mode == MESA_PRIM_QUADS || info->mode == MESA_PRIM_QUAD_STRIP)) {
+      gen_class = info->mode == MESA_PRIM_QUADS ? WC3C_CMD_PRIM_QUADS :
+                                                  WC3C_CMD_PRIM_QUAD_STRIP;
+      gen_unit = gen_class == WC3C_CMD_PRIM_QUADS ? 4u : 2u;
+      gen_total = draw_one->count - draw_one->count % gen_unit;
+   }
+
+   while (gen_class ? gen_first + 4u <= gen_total : emitted < ntris) {
       unsigned chunk = MIN2(ntris - emitted, WC3C_MAX_PRIM_TRI_VERTICES / 3u);
+      /* The vertices this packet carries, and its units (triangles, or the
+       * quad class's vertex runs). */
+      unsigned nverts = chunk * 3u, nunits = chunk, upv = 3u;
       int64_t pack_t0;
       unsigned t, c, n = 0;
 
-      if (!wildcat_cs_room_for(&wvr->cs, chunk * 3u)) {
+      if (gen_class) {
+         nverts = MIN2(gen_total - gen_first,
+                       gen_class == WC3C_CMD_PRIM_QUADS ? 508u : 510u);
+         upv = gen_unit;
+         nunits = nverts / upv;
+      }
+      if (!wildcat_cs_room_for(&wvr->cs, nverts)) {
          if (wildcat_cs_submit(&wvr->cs))
             return true;
          wildcat_vbuf_mark_native_outputs(wvr);
@@ -16155,7 +16190,7 @@ probed:
       stride = wildcat_vbuf_hw_stride(wvr, rgba);
       texcoords = wildcat_vbuf_texcoord_count(wvr);
       uint32_t *packed =
-         wildcat_cs_triangle_payload(&wvr->cs, chunk * 3u);
+         wildcat_cs_triangle_payload(&wvr->cs, nverts);
 
       if (!packed)
          return true;
@@ -16167,10 +16202,14 @@ probed:
          wc_pack_fast_dispatch(pf, info->mode, packed, emitted, chunk);
          wildcat_drops.pack_fast_triangles += chunk;
       } else
-      for (t = 0; t < chunk; t++) {
-         unsigned seq[3], vi_prov = 0;
+      for (t = 0; t < nunits; t++) {
+         unsigned seq[4], vi_prov = 0;
 
-         wc_hwtl_triangle(info->mode, emitted + t, seq);
+         if (gen_class) {
+            for (c = 0; c < upv; c++)
+               seq[c] = gen_first + t * upv + c;
+         } else
+            wc_hwtl_triangle(info->mode, emitted + t, seq);
          if (hw_flat)
             wc_hwtl_flat_triangle(info->mode, emitted + t,
                                   rast->flatshade_first,
@@ -16182,7 +16221,7 @@ probed:
                                                              emitted + t,
                                                              rast->flatshade_first)),
                            max_index);
-         for (c = 0; c < 3; c++, n++) {
+         for (c = 0; c < upv; c++, n++) {
             uint32_t *o = &packed[n * stride];
             unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
                                                draw_one->index_bias, seq[c]),
@@ -16405,12 +16444,30 @@ probed:
       }
       wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
 
+      if (gen_class) {
+         unsigned quads = gen_class == WC3C_CMD_PRIM_QUADS ? nverts / 4u :
+                                                            nverts / 2u - 1u;
+
+         wildcat_cs_set_prim_class(&wvr->cs, gen_class);
+         if (wildcat_cs_commit_triangle_payload(&wvr->cs, nverts)) {
+            wildcat_cs_set_prim_class(&wvr->cs, 0);
+            return true;
+         }
+         wildcat_cs_set_prim_class(&wvr->cs, 0);
+         wildcat_drops.draws_submitted++;
+         wildcat_drops.hwtl_triangles += 2u * quads;
+         wildcat_drops.native_quad_verts_saved += 6ull * quads - nverts;
+         gen_first += gen_class == WC3C_CMD_PRIM_QUADS ? nverts : nverts - 2u;
+         continue;
+      }
       if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk * 3u))
          return true;
       wildcat_drops.draws_submitted++;
       wildcat_drops.hwtl_triangles += chunk;
       emitted += chunk;
    }
+   if (gen_class)
+      wildcat_drops.native_quad_draws++;
 
    /*
     * Cross-call batching: leave the stream open so the next GL draw appends
