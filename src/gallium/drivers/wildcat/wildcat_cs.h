@@ -271,9 +271,15 @@ struct wildcat_cs {
     * per-attribute stream under the class's header
     * (DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON). */
    bool two_unit_ngon_supported;
+   /* ABI 1.91: texgen on either unit of a two-unit draw
+    * (DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN). */
+   bool two_unit_texgen_supported;
    struct {
       bool enabled;
       bool matrix_live;
+      /* ABI 1.91: the hardware unit that generates (1 only beside a
+       * second unit). */
+      unsigned unit;
       uint32_t codes;
       float normal_matrix[9];
       float modelview[16];
@@ -487,10 +493,10 @@ struct wildcat_cs {
     * section 10b measured as affordable against halving the fragment count.
     *
     * Sized for the largest primitive the hardware takes in the widest layout:
-    * [s0,t0,s1,t1,r,g,b,a,x,y,z].
+    * [s0,t0,s1,t1,r,g,b,a,nx,ny,nz,x,y,z] (ABI 1.91: texgen's normal).
     */
    float attr_scratch[WC3C_MAX_PRIM_TRI_VERTICES *
-		      WC3C_ST2_RGBA_FLOATS_PER_VERTEX];
+		      (WC3C_ST2_RGBA_FLOATS_PER_VERTEX + 3)];
 
    uint32_t words[WILDCAT_CS_MAX_WORDS];
    struct wc3c_entry entries[WC3C_MAX_ENTRIES];
@@ -804,6 +810,8 @@ void wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
  * normal or the modelview, so the identity goes out for both.  Held to the
  * texgen contract above, one 2D unit.
  */
+/* ABI 1.91: which hardware unit the texgen set above generates for. */
+void wildcat_cs_set_texgen_unit(struct wildcat_cs *cs, unsigned unit);
 void wildcat_cs_set_texgen_linear(struct wildcat_cs *cs, uint32_t codes,
                                   const float planes[4][4],
                                   const float *matrix);
