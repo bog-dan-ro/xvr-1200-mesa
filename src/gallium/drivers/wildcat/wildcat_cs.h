@@ -274,6 +274,9 @@ struct wildcat_cs {
    /* ABI 1.91: texgen on either unit of a two-unit draw
     * (DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN). */
    bool two_unit_texgen_supported;
+   /* ABI 1.92: the native texel formats in the texture ioctl
+    * (DRM_WILDCAT_FEATURE2_TEXEL_FORMATS). */
+   bool texel_formats_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -573,6 +576,11 @@ struct wildcat_cs {
    int64_t swap_submit_ns;
    int64_t swap_wait_ns;
    unsigned swap_count;
+
+   /* Texture memory this file holds, in 2048-byte allocator blocks, now and
+    * at most; see wildcat_cs_tex_alloc. */
+   uint64_t tex_blocks_live;
+   uint64_t tex_blocks_peak;
 };
 
 /*
@@ -628,9 +636,15 @@ int wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
  * success; ENOSPC (which the caller must distinguish, so errno is left set)
  * means the pool is full and something has to be freed.
  */
+/*
+ * `format` (ABI 1.92) is a DRM_WILDCAT_TEX_FORMAT_*: the map's storage at
+ * ALLOC, the host layout of the texels at an upload.  Anything but RGBA8
+ * needs cs->texel_formats_supported.
+ */
 int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target,
                          uint32_t width, uint32_t height, uint32_t depth,
-                         uint32_t level, uint32_t *out_address);
+                         uint32_t level, uint32_t format,
+                         uint32_t *out_address);
 /*
  * ABI 1.60.  Fill an already-allocated texture from another process's render
  * target with the engine, instead of mapping that process's pixels and
@@ -647,19 +661,25 @@ int wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
 
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
-                          uint32_t depth, const void *rgba8);
-/* ABI 1.67: load rows [y, y + rows) of a 2D map from `rgba8`, which holds
+                          uint32_t depth, uint32_t format,
+                          const void *texels);
+/* ABI 1.67: load rows [y, y + rows) of a 2D map from `texels`, which holds
  * width * rows texels.  Only when cs->tex_rows_supported. */
 int wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
                                uint32_t width, uint32_t height, uint32_t y,
-                               uint32_t rows, const void *rgba8);
+                               uint32_t rows, uint32_t format,
+                               const void *texels);
 /* ABI 1.70: load columns [x, x + cols) of rows [y, y + rows) of a 2D map from
- * `rgba8`, whose rows are `stride` bytes apart (0 = packed).  Only when
+ * `texels`, whose rows are `stride` bytes apart (0 = packed).  Only when
  * cs->tex_rect_supported. */
 int wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
                                uint32_t width, uint32_t height, uint32_t x,
                                uint32_t y, uint32_t cols, uint32_t rows,
-                               uint32_t stride, const void *rgba8);
+                               uint32_t stride, uint32_t format,
+                               const void *texels);
+/* Host bytes per texel of a DRM_WILDCAT_TEX_FORMAT_*, 0 for an unknown one
+ * (the kernel's __CGTexelFormatTable dwBytesPerTexel). */
+uint32_t wildcat_cs_tex_format_bytes(uint32_t format);
 /* The `size` a struct drm_wildcat_texture request declares to this kernel. */
 uint32_t wildcat_cs_tex_req_size(const struct wildcat_cs *cs);
 
@@ -694,7 +714,7 @@ void wildcat_snapshots_release(struct wildcat_snapshots *snapshots,
                                int drm_fd, const void *res);
 void wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target,
                          uint32_t address, uint32_t width, uint32_t height,
-                         uint32_t depth);
+                         uint32_t depth, uint32_t format);
 
 /* Largest texture this path can carry, in texels each way, given the kernel's
  * upload bounce.  Refusing up front is what lets the caller warn and draw
@@ -715,6 +735,11 @@ void wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit,
                              uint32_t wrap_r, uint32_t border_color,
                              uint32_t env_mode, uint32_t base_format,
                              uint32_t env_color);
+
+/* ABI 1.92: the storage of the map(s) a unit was just bound to, a
+ * DRM_WILDCAT_TEX_FORMAT_*.  Must follow the bind, which resets it to RGBA8. */
+void wildcat_cs_bind_texture_format(struct wildcat_cs *cs, uint32_t unit,
+                                    uint32_t format);
 
 /* Optional mip chain for a unit already bound above; see the definition.  Must
  * follow the bind, which resets the chain to a single level. */

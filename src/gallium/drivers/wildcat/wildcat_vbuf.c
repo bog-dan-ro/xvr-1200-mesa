@@ -384,6 +384,9 @@ struct wildcat_tex_entry {
    unsigned swizzle[4];
    unsigned mirror_axes;
    enum wildcat_tex_mode mode;
+   /* ABI 1.92: the DRM_WILDCAT_TEX_FORMAT_* every map and level of this entry
+    * is stored in (wildcat_vbuf_texel_format); RGBA8 when it is 0. */
+   uint32_t format;
    /*
     * The shared object this entry was filled FROM, when it was filled by the
     * engine out of another process's render target, else 0.
@@ -1171,6 +1174,14 @@ static struct {
    unsigned tex_row_updates;
    uint64_t tex_row_bytes;
    unsigned tex_rect_direct;	/* ABI 1.70 updates sent straight from the resource */
+   /* ABI 1.92: uploads made in a native class narrower than RGBA8 (by
+    * DRM_WILDCAT_TEX_FORMAT_*), the bytes they sent, and what the same texels
+    * would have been as RGBA8. */
+   unsigned tex_class_uploads;
+   unsigned tex_class_format_uploads[8];
+   uint64_t tex_class_bytes;
+   uint64_t tex_blocks_peak;	/* the cs's, mirrored at each swap */
+   uint64_t tex_class_rgba8_bytes;
    /* ABI 1.66 snapshots.  Producer: engine copies, frames whose readback
     * was skipped because a consumer samples the snapshot, software frames
     * uploaded into it, and ones it had to be invalidated for.  Consumer:
@@ -1376,6 +1387,25 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.tex_blocks_peak)
+         mesa_logw("wildcat: texture memory: peak %.2f MiB held (%llu "
+                   "blocks of 2 KiB)\n",
+                   wildcat_drops.tex_blocks_peak * 2048.0 / 1048576.0,
+                   (unsigned long long)wildcat_drops.tex_blocks_peak);
+      if (wildcat_drops.tex_class_uploads)
+         mesa_logw("wildcat: %u texture uploads in a native texel format "
+                   "(RGB5_A1 %u, RGBA4 %u, LA8 %u, RGB8 %u, A8 %u, L8 %u, "
+                   "I8 %u): %.2f MiB sent instead of %.2f MiB as RGBA8\n",
+                   wildcat_drops.tex_class_uploads,
+                   wildcat_drops.tex_class_format_uploads[1],
+                   wildcat_drops.tex_class_format_uploads[2],
+                   wildcat_drops.tex_class_format_uploads[3],
+                   wildcat_drops.tex_class_format_uploads[4],
+                   wildcat_drops.tex_class_format_uploads[5],
+                   wildcat_drops.tex_class_format_uploads[6],
+                   wildcat_drops.tex_class_format_uploads[7],
+                   wildcat_drops.tex_class_bytes / 1048576.0,
+                   wildcat_drops.tex_class_rgba8_bytes / 1048576.0);
       if (wildcat_drops.tex_row_updates)
          mesa_logw("wildcat: %u texture updates sent only their written rows "
                    "(%.1f MiB), %u of them as a rectangle straight from the "
@@ -5346,7 +5376,7 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
       wildcat_cs_tex_free(&wvr->cs, allocation_target, e->address[i],
                           e->width, e->height,
                           allocation_target == WC3C_TEX_TARGET_3D ?
-                             e->depth : 1);
+                             e->depth : 1, e->format);
    /* Levels 1..N are separate allocations, so they leak unless freed here --
     * and an eviction that leaks is worse than one that fails, because the pool
     * shrinks silently until nothing can be made resident at all. */
@@ -5355,7 +5385,8 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
          wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D,
                              e->level_address[i],
                              wildcat_mip_extent(e->width, i),
-                             wildcat_mip_extent(e->height, i), 1u);
+                             wildcat_mip_extent(e->height, i), 1u,
+                             e->format);
    pipe_resource_reference(&e->res, NULL);
    memset(e, 0, sizeof(*e));
 }
@@ -5535,14 +5566,14 @@ wildcat_vbuf_snapshot_lookup(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_vbuf_tex_fill(struct wildcat_vbuf_render *wvr, uint32_t allocation_target,
                       uint32_t address, unsigned w, unsigned h, unsigned depth,
-                      const uint8_t *bytes, uint32_t texcopy_src,
-                      unsigned copy_w, unsigned copy_h)
+                      uint32_t format, const uint8_t *bytes,
+                      uint32_t texcopy_src, unsigned copy_w, unsigned copy_h)
 {
    if (texcopy_src)
       return wildcat_cs_texcopy(&wvr->cs, texcopy_src, address, w, h,
                                 copy_w, copy_h) == 0;
    return wildcat_cs_tex_upload(&wvr->cs, allocation_target, address, w, h,
-                                depth, bytes) == 0;
+                                depth, format, bytes) == 0;
 }
 
 static struct wildcat_tex_entry *
@@ -5551,7 +5582,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                         unsigned generation, uint32_t target,
                         unsigned pot_w, unsigned pot_h, unsigned pot_d,
                         unsigned map_count, unsigned mirror_axes,
-                        enum wildcat_tex_mode mode,
+                        enum wildcat_tex_mode mode, uint32_t format,
                         const void *rgba,
                         uint32_t texcopy_src, unsigned copy_w, unsigned copy_h,
                         unsigned levels, const size_t *level_offset,
@@ -5564,8 +5595,9 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
       WC3C_TEX_TARGET_3D : WC3C_TEX_TARGET_2D;
    const unsigned allocation_depth = allocation_target == WC3C_TEX_TARGET_3D ?
       pot_d : 1;
-   const size_t map_bytes =
-      (size_t)pot_w * pot_h * allocation_depth * 4u;
+   /* ABI 1.92: `rgba` holds texels of `format`, already packed. */
+   const size_t map_bytes = (size_t)pot_w * pot_h * allocation_depth *
+                            wildcat_cs_tex_format_bytes(format);
    const uint8_t *bytes = rgba;
    uint32_t address[6] = {0};
    unsigned allocated = 0;
@@ -5579,7 +5611,8 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
     * on a dead one's number.
     */
    if (e && (e->width != pot_w || e->height != pot_h ||
-             e->depth != pot_d || e->map_count != map_count)) {
+             e->depth != pot_d || e->map_count != map_count ||
+             e->format != format)) {
       wildcat_vbuf_tex_drop(wvr, e);
       e = NULL;
    }
@@ -5598,7 +5631,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
       for (unsigned i = 0; i < e->map_count; i++) {
          if (!wildcat_vbuf_tex_fill(wvr, allocation_target, e->address[i],
                                     e->width, e->height, allocation_depth,
-                                    bytes + (size_t)i * map_bytes,
+                                    format, bytes + (size_t)i * map_bytes,
                                     texcopy_src, copy_w, copy_h)) {
             const int saved_errno = errno;
 
@@ -5606,9 +5639,10 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
             errno = saved_errno;
             return NULL;
          }
-         wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width,
-                               e->height, e->address[i],
-                               bytes + (size_t)i * map_bytes);
+         if (format == DRM_WILDCAT_TEX_FORMAT_RGBA8)
+            wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, e->width,
+                                  e->height, e->address[i],
+                                  bytes + (size_t)i * map_bytes);
       }
       /*
        * A resident chain has to be rewritten level for level, not just at level
@@ -5621,7 +5655,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
                                    e->level_address[i],
                                    wildcat_mip_extent(e->width, i),
                                    wildcat_mip_extent(e->height, i), 1u,
-                                   bytes + level_offset[i])) {
+                                   format, bytes + level_offset[i])) {
             wildcat_vbuf_tex_drop(wvr, e);
             return NULL;
          }
@@ -5657,7 +5691,8 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
     * evicting until every map fits, or until there is nothing left to evict. */
    while (allocated < map_count) {
       if (!wildcat_cs_tex_alloc(&wvr->cs, allocation_target, pot_w, pot_h,
-                                allocation_depth, 0u, &address[allocated])) {
+                                allocation_depth, 0u, format,
+                                &address[allocated])) {
          allocated++;
          continue;
       }
@@ -5667,11 +5702,11 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
 
    for (unsigned i = 0; i < map_count; i++) {
       if (!wildcat_vbuf_tex_fill(wvr, allocation_target, address[i],
-                                 pot_w, pot_h, allocation_depth,
+                                 pot_w, pot_h, allocation_depth, format,
                                  bytes + (size_t)i * map_bytes,
                                  texcopy_src, copy_w, copy_h))
          goto fail;
-      if (!texcopy_src)
+      if (!texcopy_src && format == DRM_WILDCAT_TEX_FORMAT_RGBA8)
          wildcat_vbuf_tex_dump(wildcat_drops.tex_uploads, pot_w, pot_h,
                                address[i], bytes + (size_t)i * map_bytes);
    }
@@ -5698,14 +5733,15 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
        * address the pool hands out, so it cannot double as "nothing here". */
       bool allocated_level =
          wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D, lw, lh, 1u,
-                              i, &level_addr) == 0;
+                              i, format, &level_addr) == 0;
 
       if (!allocated_level ||
           wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
-                                lw, lh, 1u, bytes + level_offset[i])) {
+                                lw, lh, 1u, format,
+                                bytes + level_offset[i])) {
          if (allocated_level)
             wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
-                                lw, lh, 1u);
+                                lw, lh, 1u, format);
          levels = i;
          break;
       }
@@ -5730,6 +5766,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    e->last_layer = view->u.tex.last_layer;
    e->mirror_axes = mirror_axes;
    e->mode = mode;
+   e->format = format;
    e->swizzle[0] = view->swizzle_r;
    e->swizzle[1] = view->swizzle_g;
    e->swizzle[2] = view->swizzle_b;
@@ -5750,7 +5787,7 @@ fail:
       while (allocated)
          wildcat_cs_tex_free(&wvr->cs, allocation_target,
                              address[--allocated], pot_w, pot_h,
-                             allocation_depth);
+                             allocation_depth, format);
       errno = saved_errno;
    }
    return NULL;
@@ -5812,6 +5849,293 @@ wildcat_vbuf_swizzle_keeps_texels(enum pipe_format format,
    return swizzle[0] == PIPE_SWIZZLE_X && swizzle[1] == PIPE_SWIZZLE_Y &&
           swizzle[2] == PIPE_SWIZZLE_Z && swizzle[3] == PIPE_SWIZZLE_1 &&
           util_format_has_alpha1(format);
+}
+
+/*
+ * ABI 1.92: WILDCAT_TEXEL_FORMATS, a mask of the DRM_WILDCAT_TEX_FORMAT_*
+ * values a texture may be stored in besides RGBA8 (bit n allows format n).
+ * The default allows all seven; 0 is the RGBA8-only reference arm.
+ */
+static unsigned
+wildcat_texel_formats_mask(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = (int)debug_get_num_option("WILDCAT_TEXEL_FORMATS", 0xfe) &
+               0xfe;
+   return (unsigned)cached;
+}
+
+/*
+ * What one RGBA component of a view IS: one of the resource's channels
+ * (PIPE_SWIZZLE_X..W, after the format's own swizzle) or a constant
+ * (PIPE_SWIZZLE_0/1).  `bits` is the channel's width, 0 for a constant;
+ * false when the component is anything this path does not store as unorm.
+ */
+static bool
+wildcat_vbuf_texel_component(const struct util_format_description *desc,
+                             unsigned view_swizzle, unsigned *what,
+                             unsigned *bits)
+{
+   unsigned s = view_swizzle;
+
+   if (s <= PIPE_SWIZZLE_W)
+      s = desc->swizzle[s];
+   *what = s;
+   *bits = 0;
+   if (s == PIPE_SWIZZLE_0 || s == PIPE_SWIZZLE_1)
+      return true;
+   if (s > PIPE_SWIZZLE_W)
+      return false;
+   if (desc->channel[s].type != UTIL_FORMAT_TYPE_UNSIGNED ||
+       !desc->channel[s].normalized || desc->channel[s].pure_integer)
+      return false;
+   *bits = desc->channel[s].size;
+   return true;
+}
+
+/*
+ * ABI 1.92: the narrowest native texel format a view's texels can be stored in
+ * WITHOUT changing one sampled value, or RGBA8.
+ *
+ * The texels reach the upload decoded to RGBA8 and through the view's swizzle,
+ * so what decides is what each of the four components is: one of the
+ * resource's channels, or a constant.  tests/wc3dtex `formats` measured how
+ * every class comes back as RGBA (2026-10-20): L8 as (L, L, L, 255), A8 as
+ * (0, 0, 0, A), LA8 as (L, L, L, A), I8 as (I, I, I, I), RGB8 as
+ * (R, G, B, 255); RGBA4 by nibble replication (x * 17) and RGB5_A1 by bit
+ * replication ((x << 3) | (x >> 2)), which is exactly how Mesa's own 8-bit
+ * unpack widens a 4- or 5-bit channel (EXTEND_NORMALIZED_INT).  So a class is
+ * chosen only when its expansion gives back the very RGBA8 this path would
+ * have uploaded: the 8-bit classes for 8-bit channels and constants, the 4-
+ * and 5-bit classes only for channels that were that wide to begin with.
+ *
+ * A bitmap mask is rewritten texel by texel and an engine-filled or
+ * snapshot texture is RGBA8 by construction; both stay RGBA8, as does a
+ * compressed or sRGB view, whose RGBA8 is a decode rather than a copy.
+ */
+static uint32_t
+wildcat_vbuf_texel_format(const struct wildcat_vbuf_render *wvr,
+                          const struct pipe_sampler_view *view,
+                          enum wildcat_tex_mode mode)
+{
+   const struct util_format_description *desc =
+      util_format_description(view->format);
+   const unsigned view_swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   const unsigned allowed = wildcat_texel_formats_mask();
+   unsigned what[4], bits[4];
+   bool rgb_same, rgb_zero, rgb_bits8 = true, all_bits4 = true;
+   bool rgb_bits5 = true;
+
+   if (!wvr->cs.texel_formats_supported || !allowed ||
+       mode != WILDCAT_TEX_MODE_RGBA || !desc ||
+       desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->colorspace != UTIL_FORMAT_COLORSPACE_RGB)
+      return DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   for (unsigned i = 0; i < 4; i++) {
+      if (!wildcat_vbuf_texel_component(desc, view_swizzle[i], &what[i],
+                                        &bits[i]))
+         return DRM_WILDCAT_TEX_FORMAT_RGBA8;
+      if (bits[i] && bits[i] != 4)
+         all_bits4 = false;
+      if (i < 3 && bits[i] && bits[i] != 8)
+         rgb_bits8 = false;
+      if (i < 3 && bits[i] && bits[i] != 5)
+         rgb_bits5 = false;
+   }
+   rgb_same = what[0] == what[1] && what[1] == what[2];
+   rgb_zero = rgb_same && what[0] == PIPE_SWIZZLE_0;
+#define WC_ALLOWED(f) (allowed & (1u << DRM_WILDCAT_TEX_FORMAT_##f))
+   if (rgb_zero && (bits[3] == 8 || !bits[3]) && WC_ALLOWED(A8))
+      return DRM_WILDCAT_TEX_FORMAT_A8;
+   if (rgb_same && rgb_bits8) {
+      if (what[3] == PIPE_SWIZZLE_1 && WC_ALLOWED(L8))
+         return DRM_WILDCAT_TEX_FORMAT_L8;
+      if (what[3] == what[0] && WC_ALLOWED(I8))
+         return DRM_WILDCAT_TEX_FORMAT_I8;
+      if ((bits[3] == 8 || !bits[3]) && WC_ALLOWED(LA8))
+         return DRM_WILDCAT_TEX_FORMAT_LA8;
+   }
+   if (all_bits4 && WC_ALLOWED(RGBA4))
+      return DRM_WILDCAT_TEX_FORMAT_RGBA4;
+   if (rgb_bits5 && (bits[3] == 1 || !bits[3]) && WC_ALLOWED(RGB5_A1) &&
+       (bits[0] || bits[1] || bits[2]))
+      return DRM_WILDCAT_TEX_FORMAT_RGB5_A1;
+   if (rgb_bits8 && what[3] == PIPE_SWIZZLE_1 && WC_ALLOWED(RGB8))
+      return DRM_WILDCAT_TEX_FORMAT_RGB8;
+#undef WC_ALLOWED
+   return DRM_WILDCAT_TEX_FORMAT_RGBA8;
+}
+
+/*
+ * Pack `texels` RGBA8 texels from `src` into native format `format` at `dst`
+ * (the host layouts of struct drm_wildcat_texture: the 16-bit classes are
+ * little-endian words with R in the low bits).  `dst` may be `src`: each output
+ * texel is no wider than its input and lands at or before it, so the walk
+ * forward never overwrites a texel it has yet to read.  Returns the bytes
+ * written.
+ */
+static size_t
+wildcat_vbuf_pack_texels(uint8_t *dst, const uint8_t *src, size_t texels,
+                         uint32_t format)
+{
+   const uint8_t *s = src;
+   uint8_t *d = dst;
+   uint8_t *const p = dst;
+
+   if (format == DRM_WILDCAT_TEX_FORMAT_RGBA8) {
+      memmove(dst, src, texels * 4u);
+      return texels * 4u;
+   }
+
+   switch (format) {
+   case DRM_WILDCAT_TEX_FORMAT_RGB8:
+      for (size_t i = 0; i < texels; i++, s += 4, d += 3) {
+         const uint8_t r = s[0], g = s[1], b = s[2];
+
+         d[0] = r;
+         d[1] = g;
+         d[2] = b;
+      }
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_LA8:
+      for (size_t i = 0; i < texels; i++, s += 4, d += 2) {
+         const uint8_t l = s[0], a = s[3];
+
+         d[0] = l;
+         d[1] = a;
+      }
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_A8:
+      for (size_t i = 0; i < texels; i++, s += 4)
+         *d++ = s[3];
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_L8:
+   case DRM_WILDCAT_TEX_FORMAT_I8:
+      for (size_t i = 0; i < texels; i++, s += 4)
+         *d++ = s[0];
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_RGBA4:
+      for (size_t i = 0; i < texels; i++, s += 4, d += 2) {
+         const unsigned v = (s[0] >> 4) | (s[1] >> 4) << 4 |
+                            (s[2] >> 4) << 8 | (s[3] >> 4) << 12;
+
+         d[0] = (uint8_t)v;
+         d[1] = (uint8_t)(v >> 8);
+      }
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_RGB5_A1:
+      for (size_t i = 0; i < texels; i++, s += 4, d += 2) {
+         const unsigned v = (s[0] >> 3) | (s[1] >> 3) << 5 |
+                            (s[2] >> 3) << 10 | (s[3] >> 7) << 15;
+
+         d[0] = (uint8_t)v;
+         d[1] = (uint8_t)(v >> 8);
+      }
+      break;
+   default:
+      return 0;
+   }
+   return (size_t)(d - p);
+}
+
+/*
+ * The byte gather for storing an 8-bit unorm ARRAY resource in `format`: for
+ * each byte of a stored texel, the source byte it is, or WC_GATHER_ZERO /
+ * WC_GATHER_ONE for a constant.  An array format keeps channel i at byte i on
+ * either endian (u_format_parse.py copies the little-endian channel list for
+ * is_array formats), so the view's components, followed through the format's
+ * own swizzle, name source bytes directly.  The state tracker's views carry
+ * the base format's swizzle -- L8 as XXX1, A8 as 000W, LA8 as XXXW, RGBX as
+ * XYZ1 -- so the gather, not the swizzle, is what has to be the identity for
+ * the resource's bytes to BE the upload's.  false for any other resource.
+ */
+#define WC_GATHER_ZERO 0xfeu
+#define WC_GATHER_ONE  0xffu
+
+static bool
+wildcat_vbuf_texel_gather(const struct pipe_sampler_view *view,
+                          uint32_t format, uint8_t gather[4],
+                          unsigned *src_bytes, bool *identity)
+{
+   const struct util_format_description *desc =
+      util_format_description(view->format);
+   const unsigned view_swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   /* Which RGBA component each stored byte of the format holds. */
+   static const uint8_t stored[8][4] = {
+      [DRM_WILDCAT_TEX_FORMAT_RGBA8] = { 0, 1, 2, 3 },
+      [DRM_WILDCAT_TEX_FORMAT_RGB8] = { 0, 1, 2 },
+      [DRM_WILDCAT_TEX_FORMAT_LA8] = { 0, 3 },
+      [DRM_WILDCAT_TEX_FORMAT_A8] = { 3 },
+      [DRM_WILDCAT_TEX_FORMAT_L8] = { 0 },
+      [DRM_WILDCAT_TEX_FORMAT_I8] = { 0 },
+   };
+   const unsigned n = wildcat_cs_tex_format_bytes(format);
+
+   if (!desc || !desc->is_array || desc->layout != UTIL_FORMAT_LAYOUT_PLAIN ||
+       desc->block.width != 1 || desc->block.height != 1 ||
+       desc->block.bits != 8u * desc->nr_channels || !n ||
+       format == DRM_WILDCAT_TEX_FORMAT_RGBA4 ||
+       format == DRM_WILDCAT_TEX_FORMAT_RGB5_A1)
+      return false;
+   *identity = n == desc->nr_channels;
+   for (unsigned j = 0; j < n; j++) {
+      unsigned what, bits;
+
+      if (!wildcat_vbuf_texel_component(desc, view_swizzle[stored[format][j]],
+                                        &what, &bits))
+         return false;
+      if (what == PIPE_SWIZZLE_0)
+         gather[j] = WC_GATHER_ZERO;
+      else if (what == PIPE_SWIZZLE_1)
+         gather[j] = WC_GATHER_ONE;
+      else if (bits == 8)
+         gather[j] = (uint8_t)what;
+      else
+         return false;
+      *identity = *identity && gather[j] == j;
+   }
+   *src_bytes = desc->nr_channels;
+   return true;
+}
+
+/* Mirror and edge-pad a plane whose logical image (`width` x `height`, at
+ * `normal_x`/`normal_y` texels in when an axis is mirrored) is already in
+ * place, `bpt` bytes a texel -- the same reflect-then-replicate the RGBA8
+ * path does inline. */
+static void
+wildcat_vbuf_mirror_pad_plane(uint8_t *dst, unsigned bpt, unsigned width,
+                              unsigned height, unsigned pot_w, unsigned pot_h,
+                              bool mirror_s, bool mirror_t)
+{
+   const size_t stride = (size_t)pot_w * bpt;
+   const unsigned normal_x = mirror_s ? width : 0;
+   const unsigned normal_y = mirror_t ? height : 0;
+   const unsigned logical_w = width + normal_x;
+   const unsigned logical_h = height + normal_y;
+
+   for (unsigned y = 0; y < height; y++) {
+      uint8_t *row = dst + (size_t)(normal_y + y) * stride;
+
+      if (mirror_s)
+         for (unsigned x = 0; x < width; x++)
+            memcpy(&row[x * bpt], &row[(normal_x + width - 1u - x) * bpt],
+                   bpt);
+      for (unsigned x = logical_w; x < pot_w; x++)
+         memcpy(&row[x * bpt], &row[(logical_w - 1u) * bpt], bpt);
+   }
+   if (mirror_t)
+      for (unsigned y = 0; y < height; y++)
+         memcpy(dst + (size_t)y * stride,
+                dst + (size_t)(normal_y + height - 1u - y) * stride, stride);
+   for (unsigned y = logical_h; y < pot_h; y++)
+      memcpy(dst + (size_t)y * stride,
+             dst + (size_t)(logical_h - 1u) * stride, stride);
 }
 
 /* Decode one source slice through the sampler view, optionally reverse its
@@ -6006,6 +6330,79 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
                 dst[normal_y * dst_stride + normal_x * 4u + 1u],
                 dst[normal_y * dst_stride + normal_x * 4u + 2u],
                 dst[normal_y * dst_stride + normal_x * 4u + 3u]);
+   return true;
+}
+
+/*
+ * ABI 1.92: wildcat_vbuf_unpack_plane, but writing native format `format`
+ * (wildcat_vbuf_texel_format's choice for this view) at `dst`, pot_w * pot_h
+ * texels of its own width.  RGBA8 is wildcat_vbuf_unpack_plane unchanged.
+ *
+ * An 8-bit array resource is gathered byte by byte straight into the format
+ * (wildcat_vbuf_texel_gather) -- a plain row copy when its bytes already are
+ * the format's, as an L8, A8, I8 or L8A8 texture's are -- because Mesa's
+ * generic 8unorm unpack plus the view's swizzle cost 80-100 ns a texel there
+ * (glwctexfmt bench, 2026-10-20).  Anything else goes the RGBA8 way and is
+ * packed after.
+ */
+static bool
+wildcat_vbuf_unpack_plane_format(const struct pipe_sampler_view *view,
+                                 const uint8_t *src, unsigned src_stride,
+                                 unsigned width, unsigned height,
+                                 unsigned pot_w, unsigned pot_h,
+                                 bool mirror_s, bool mirror_t, bool flip_y,
+                                 enum wildcat_tex_mode mode, uint32_t format,
+                                 uint8_t *dst)
+{
+   const unsigned bpt = wildcat_cs_tex_format_bytes(format);
+   const size_t dst_stride = (size_t)pot_w * bpt;
+   const unsigned normal_x = mirror_s ? width : 0;
+   const unsigned normal_y = mirror_t ? height : 0;
+   uint8_t gather[4];
+   unsigned src_bytes;
+   bool identity;
+
+   if (format == DRM_WILDCAT_TEX_FORMAT_RGBA8)
+      return wildcat_vbuf_unpack_plane(view, src, src_stride, width, height,
+                                       pot_w, pot_h, mirror_s, mirror_t,
+                                       flip_y, mode, dst);
+   if (!bpt || mode != WILDCAT_TEX_MODE_RGBA)
+      return false;
+   if (wildcat_vbuf_texel_gather(view, format, gather, &src_bytes,
+                                 &identity)) {
+      for (unsigned y = 0; y < height; y++) {
+         const uint8_t *s =
+            src + (size_t)(flip_y ? height - 1u - y : y) * src_stride;
+         uint8_t *d = dst + (size_t)(normal_y + y) * dst_stride +
+                      (size_t)normal_x * bpt;
+
+         if (identity) {
+            memcpy(d, s, (size_t)width * bpt);
+            continue;
+         }
+         for (unsigned x = 0; x < width; x++, s += src_bytes)
+            for (unsigned j = 0; j < bpt; j++)
+               *d++ = gather[j] == WC_GATHER_ZERO ? 0u :
+                      gather[j] == WC_GATHER_ONE ? 255u : s[gather[j]];
+      }
+   } else {
+      /* The RGBA8 decode into a scratch plane, then the pack. */
+      uint8_t *rgba = malloc((size_t)pot_w * pot_h * 4u);
+
+      if (!rgba)
+         return false;
+      if (!wildcat_vbuf_unpack_plane(view, src, src_stride, width, height,
+                                     pot_w, pot_h, mirror_s, mirror_t,
+                                     flip_y, mode, rgba)) {
+         free(rgba);
+         return false;
+      }
+      wildcat_vbuf_pack_texels(dst, rgba, (size_t)pot_w * pot_h, format);
+      free(rgba);
+      return true;
+   }
+   wildcat_vbuf_mirror_pad_plane(dst, bpt, width, height, pot_w, pot_h,
+                                 mirror_s, mirror_t);
    return true;
 }
 
@@ -7813,14 +8210,40 @@ wildcat_vbuf_tex_note_write(struct wildcat_vbuf_render *wvr,
 }
 
 /*
+ * Are the resource's own bytes exactly the upload's in `format`?  Then a
+ * rectangle can go to the kernel straight out of the resource.  RGBA8 needs a
+ * texel-preserving swizzle (wildcat_vbuf_swizzle_keeps_texels); a narrower
+ * class (ABI 1.92) needs an identity byte gather (wildcat_vbuf_texel_gather),
+ * which A8, L8, I8 and L8A8 resources stored as A8, L8, I8 and LA8 have.
+ */
+static bool
+wildcat_vbuf_resource_is_upload(const struct pipe_sampler_view *view,
+                                uint32_t format)
+{
+   const unsigned swizzle[4] = {
+      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
+   };
+   uint8_t gather[4];
+   unsigned src_bytes;
+   bool identity;
+
+   if (format == DRM_WILDCAT_TEX_FORMAT_RGBA8)
+      return view->format == PIPE_FORMAT_R8G8B8A8_UNORM &&
+             wildcat_vbuf_swizzle_keeps_texels(view->format, swizzle);
+   return wildcat_vbuf_texel_gather(view, format, gather, &src_bytes,
+                                    &identity) && identity;
+}
+
+/*
  * ABI 1.70: load only the RECTANGLE written since the upload -- the columns
  * too, not every whole row they touch.  B.QS's shell layers are 2048 texels
  * wide, so a full-width band re-sent 8 KiB for every row a small damage
  * rectangle touched: 136 updates moved 68.7 MiB in a ten-popup run.
  *
  * And when the resource's bytes already ARE the upload's -- R8G8B8A8 with a
- * texel-preserving swizzle -- they go to the kernel straight out of the
- * resource, rows `stride` apart: no staging buffer, no copy into it, and no
+ * texel-preserving swizzle, or a plain one-byte or L8A8 array in its own native
+ * class (wildcat_vbuf_resource_is_upload) -- they go to the kernel straight out
+ * of the resource, rows `stride` apart: no staging buffer, no copy into it, and no
  * transfer map, whose flush check scans softpipe's whole sampler cache.  That
  * is safe exactly when softpipe is not rendering into the resource, which is
  * what the transfer map's flush exists for, so a bound render target keeps
@@ -7839,28 +8262,26 @@ wildcat_vbuf_tex_update_rect(struct wildcat_vbuf_render *wvr,
    const unsigned x0 = e->dirty_x0, y0 = e->dirty_y0;
    const unsigned cols = e->dirty_x1 - e->dirty_x0;
    const unsigned rows = e->dirty_y1 - e->dirty_y0;
-   const unsigned swizzle[4] = {
-      view->swizzle_r, view->swizzle_g, view->swizzle_b, view->swizzle_a,
-   };
+   const unsigned texel_bytes = wildcat_cs_tex_format_bytes(e->format);
    bool rendered = fb->zsbuf.texture == res;
    bool ok;
 
    for (unsigned i = 0; i < fb->nr_cbufs; i++)
       rendered |= fb->cbufs[i].texture == res;
-   if (view->format == PIPE_FORMAT_R8G8B8A8_UNORM && !spr->dt &&
-       spr->data && !rendered &&
-       wildcat_vbuf_swizzle_keeps_texels(view->format, swizzle)) {
+   if (wildcat_vbuf_resource_is_upload(view, e->format) && !spr->dt &&
+       spr->data && !rendered) {
       const uint8_t *src = (const uint8_t *)spr->data +
-                           (size_t)y0 * spr->stride[0] + (size_t)x0 * 4u;
+                           (size_t)y0 * spr->stride[0] +
+                           (size_t)x0 * texel_bytes;
 
       ok = !wildcat_cs_tex_upload_rect(&wvr->cs, e->address[0], e->width,
                                        e->height, x0, y0, cols, rows,
-                                       spr->stride[0], src);
+                                       spr->stride[0], e->format, src);
       if (ok)
          wildcat_drops.tex_rect_direct++;
    } else {
       struct pipe_transfer *xfer = NULL;
-      uint8_t *rgba = malloc((size_t)cols * rows * 4u);
+      uint8_t *rgba = malloc((size_t)cols * rows * texel_bytes);
       const uint8_t *src;
 
       if (!rgba)
@@ -7871,13 +8292,13 @@ wildcat_vbuf_tex_update_rect(struct wildcat_vbuf_render *wvr,
          free(rgba);
          return false;
       }
-      ok = wildcat_vbuf_unpack_plane(view, src, xfer->stride, cols, rows,
-                                     cols, rows, false, false, false, mode,
-                                     rgba);
+      ok = wildcat_vbuf_unpack_plane_format(view, src, xfer->stride, cols,
+                                            rows, cols, rows, false, false,
+                                            false, mode, e->format, rgba);
       pipe_texture_unmap(&sp->pipe, xfer);
       ok = ok && !wildcat_cs_tex_upload_rect(&wvr->cs, e->address[0],
                                              e->width, e->height, x0, y0,
-                                             cols, rows, 0, rgba);
+                                             cols, rows, 0, e->format, rgba);
       free(rgba);
    }
    if (!ok)
@@ -7885,7 +8306,7 @@ wildcat_vbuf_tex_update_rect(struct wildcat_vbuf_render *wvr,
    e->generation = generation;
    e->dirty_generation = 0;
    wildcat_drops.tex_row_updates++;
-   wildcat_drops.tex_row_bytes += (uint64_t)cols * rows * 4u;
+   wildcat_drops.tex_row_bytes += (uint64_t)cols * rows * texel_bytes;
    return true;
 }
 
@@ -7922,7 +8343,8 @@ wildcat_vbuf_tex_update_rows(struct wildcat_vbuf_render *wvr,
    if (wvr->cs.tex_rect_supported &&
        e->dirty_x1 > e->dirty_x0 && e->dirty_x1 <= e->width)
       return wildcat_vbuf_tex_update_rect(wvr, e, view, generation, mode);
-   rgba = malloc((size_t)e->width * rows * 4u);
+   rgba = malloc((size_t)e->width * rows *
+                 wildcat_cs_tex_format_bytes(e->format));
    if (!rgba)
       return false;
    src = pipe_texture_map(&sp->pipe, res, 0, 0, PIPE_MAP_READ, 0, y0,
@@ -7931,19 +8353,21 @@ wildcat_vbuf_tex_update_rows(struct wildcat_vbuf_render *wvr,
       free(rgba);
       return false;
    }
-   ok = wildcat_vbuf_unpack_plane(view, src, xfer->stride, e->width, rows,
-                                  e->width, rows, false, false, false, mode,
-                                  rgba);
+   ok = wildcat_vbuf_unpack_plane_format(view, src, xfer->stride, e->width,
+                                         rows, e->width, rows, false, false,
+                                         false, mode, e->format, rgba);
    pipe_texture_unmap(&sp->pipe, xfer);
    ok = ok && !wildcat_cs_tex_upload_rows(&wvr->cs, e->address[0], e->width,
-                                          e->height, y0, rows, rgba);
+                                          e->height, y0, rows, e->format,
+                                          rgba);
    free(rgba);
    if (!ok)
       return false;
    e->generation = generation;
    e->dirty_generation = 0;
    wildcat_drops.tex_row_updates++;
-   wildcat_drops.tex_row_bytes += (uint64_t)e->width * rows * 4u;
+   wildcat_drops.tex_row_bytes += (uint64_t)e->width * rows *
+                                  wildcat_cs_tex_format_bytes(e->format);
    return true;
 }
 
@@ -7979,6 +8403,8 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    bool converted = true, mirror_s, mirror_t, mirror_r;
    bool texcopy_fallback_flip_y = false;
    enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
+   uint32_t texel_format;
+   unsigned texel_bytes;
 
    if (sp->num_sampler_views[MESA_SHADER_FRAGMENT] > texture_unit)
       view = sp->sampler_views[MESA_SHADER_FRAGMENT][texture_unit];
@@ -8006,14 +8432,16 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
 
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: sync_texture hw=%u logical=%u views=%u view=%p "
-                "tex=%p enabled=%u target=%u format=%u level=%u layer=%u "
-                "mode=%u env=%u base=%u\n",
+                "tex=%p enabled=%u target=%u format=%u swizzle=%u%u%u%u "
+                "level=%u layer=%u mode=%u env=%u base=%u\n",
                 hw_unit, texture_unit,
                 sp->num_sampler_views[MESA_SHADER_FRAGMENT],
                 (void *)view,
                 (void *)(view ? view->texture : NULL),
                 wvr->cs.texture.enabled, view ? view->target : 0,
                 view ? view->format : 0,
+                view ? view->swizzle_r : 0, view ? view->swizzle_g : 0,
+                view ? view->swizzle_b : 0, view ? view->swizzle_a : 0,
                 view ? view->u.tex.first_level : 0,
                 view ? view->u.tex.first_layer : 0, mode, env_mode,
                 base_format);
@@ -8266,6 +8694,7 @@ unsupported:
                               entry->width, entry->height, entry->depth,
                               min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                               border_color, env_mode, base_format, env_color);
+      wildcat_cs_bind_texture_format(&wvr->cs, hw_unit, entry->format);
       if (allow_mipmap && entry->levels > 1u)
          wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                         entry->level_address, min_lod, max_lod);
@@ -8325,7 +8754,8 @@ unsupported:
       if (src) {
          struct wildcat_tex_entry *copied = wildcat_vbuf_tex_upload(
             wvr, view, generation, target, pot_w, pot_h, 1u, 1u,
-            mirror_axes, mode, NULL, src, width, height, 1u, NULL,
+            mirror_axes, mode, DRM_WILDCAT_TEX_FORMAT_RGBA8, NULL, src,
+            width, height, 1u, NULL,
             (view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)width) /
                (float)pot_w,
             -(view->target == PIPE_TEXTURE_RECT ? 1.0f : (float)height) /
@@ -8376,7 +8806,16 @@ unsupported:
       }
    }
 
-   plane_bytes = (size_t)pot_w * pot_h * 4u;
+   /*
+    * ABI 1.92: store it in the narrowest native format that samples the same
+    * (wildcat_vbuf_texel_format); every buffer size and offset below is in
+    * that format's texels.  A resource the engine may fill (engine_src)
+    * stays RGBA8: TEXCOPY writes RGBA8 and finds the same entry.
+    */
+   texel_format = engine_src ? DRM_WILDCAT_TEX_FORMAT_RGBA8 :
+                  wildcat_vbuf_texel_format(wvr, view, mode);
+   texel_bytes = wildcat_cs_tex_format_bytes(texel_format);
+   plane_bytes = (size_t)pot_w * pot_h * texel_bytes;
    map_bytes = plane_bytes * (target == WC3C_TEX_TARGET_3D ? pot_d : 1u);
    total_bytes = map_bytes * map_count;
 
@@ -8409,7 +8848,7 @@ unsupported:
    for (unsigned l = 1; l < levels; l++) {
       level_offset[l] = total_bytes;
       total_bytes += (size_t)wildcat_mip_extent(pot_w, l) *
-                     wildcat_mip_extent(pot_h, l) * 4u;
+                     wildcat_mip_extent(pot_h, l) * texel_bytes;
    }
 
    rgba = malloc(total_bytes);
@@ -8425,10 +8864,10 @@ unsupported:
          converted = false;
       } else {
          for (unsigned z = 0; z < depth && converted; z++)
-            converted = wildcat_vbuf_unpack_plane(
+            converted = wildcat_vbuf_unpack_plane_format(
                view, src + (size_t)z * xfer->layer_stride, xfer->stride,
                width, height, pot_w, pot_h, mirror_s, mirror_t, false,
-               mode,
+               mode, texel_format,
                rgba + (size_t)(normal_z + z) * plane_bytes);
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
@@ -8451,10 +8890,10 @@ unsupported:
             converted = false;
             break;
          }
-         converted = wildcat_vbuf_unpack_plane(
+         converted = wildcat_vbuf_unpack_plane_format(
             view, src, xfer->stride, width, height, pot_w, pot_h,
             mirror_s, mirror_t, texcopy_fallback_flip_y, mode,
-            rgba + (size_t)map * map_bytes);
+            texel_format, rgba + (size_t)map * map_bytes);
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
       }
@@ -8480,10 +8919,11 @@ unsupported:
             levels = l;
             break;
          }
-         if (!wildcat_vbuf_unpack_plane(view, src, xfer->stride, lw, lh,
-                                        lw, lh, mirror_s, mirror_t,
-                                        texcopy_fallback_flip_y, mode,
-                                        rgba + level_offset[l]))
+         if (!wildcat_vbuf_unpack_plane_format(view, src, xfer->stride, lw,
+                                               lh, lw, lh, mirror_s, mirror_t,
+                                               texcopy_fallback_flip_y, mode,
+                                               texel_format,
+                                               rgba + level_offset[l]))
             levels = l;
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
@@ -8510,13 +8950,20 @@ unsupported:
       t_bias = (float)height / (float)pot_h;
    }
 
+   if (converted && texel_format != DRM_WILDCAT_TEX_FORMAT_RGBA8) {
+      wildcat_drops.tex_class_uploads++;
+      wildcat_drops.tex_class_format_uploads[texel_format & 7u]++;
+      wildcat_drops.tex_class_rgba8_bytes += total_bytes / texel_bytes * 4u;
+      wildcat_drops.tex_class_bytes += total_bytes;
+   }
    wildcat_drops.tex_uploads++;
    wildcat_drops.tex_upload_bytes += total_bytes;
    int64_t upload_t0 = os_time_get_nano();
    entry = converted ? wildcat_vbuf_tex_upload(
       wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
-      mirror_axes, mode, rgba, 0u, 0u, 0u, levels, level_offset,
-      s_scale, t_scale, r_scale, s_bias, t_bias, r_bias) : NULL;
+      mirror_axes, mode, texel_format, rgba, 0u, 0u, 0u, levels,
+      level_offset, s_scale, t_scale, r_scale, s_bias, t_bias,
+      r_bias) : NULL;
    wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
    free(rgba);
 
@@ -8544,6 +8991,7 @@ unsupported:
                            entry->width, entry->height, entry->depth,
                            min_filter, mag_filter, wrap_s, wrap_t, wrap_r,
                            border_color, env_mode, base_format, env_color);
+   wildcat_cs_bind_texture_format(&wvr->cs, hw_unit, entry->format);
    if (allow_mipmap && entry->levels > 1u)
       wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                      entry->level_address, min_lod, max_lod);
@@ -17140,14 +17588,14 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
    transfer = NULL;
 
    if (wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1u,
-                            0u, &address))
+                            0u, DRM_WILDCAT_TEX_FORMAT_RGBA8, &address))
       goto out;
    allocated = true;
    if (wvr->cs.tex_rows_supported ?
        wildcat_cs_tex_upload_rows(&wvr->cs, address, pot_w, pot_h, 0u, h,
-                                  texels) :
+                                  DRM_WILDCAT_TEX_FORMAT_RGBA8, texels) :
        wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, address, pot_w,
-                             pot_h, 1u, texels))
+                             pot_h, 1u, DRM_WILDCAT_TEX_FORMAT_RGBA8, texels))
       goto out;
 
    /* Every piece of sticky stream state a draw inherits, set for a plain
@@ -17250,7 +17698,7 @@ out:
    wildcat_cs_disable_texture(&wvr->cs);
    if (allocated)
       wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D, address, pot_w,
-                          pot_h, 1u);
+                          pot_h, 1u, DRM_WILDCAT_TEX_FORMAT_RGBA8);
    free(texels);
    return ok;
 }
@@ -19159,7 +19607,8 @@ wildcat_vbuf_snapshot_upload(struct pipe_context *pipe,
    pipe->texture_unmap(pipe, transfer);
    ok = ok && !wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D,
                                      slot->address, slot->width,
-                                     slot->height, 1u, rgba);
+                                     slot->height, 1u,
+                                     DRM_WILDCAT_TEX_FORMAT_RGBA8, rgba);
    free(rgba);
    return ok;
 }
@@ -20015,6 +20464,8 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          wildcat_drops.swap_ns += os_time_get_nano() - t0;
          wildcat_drops.swap_count = wvr->cs.swap_count;
          wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
+         wildcat_drops.tex_blocks_peak = MAX2(wildcat_drops.tex_blocks_peak,
+                                              wvr->cs.tex_blocks_peak);
          wildcat_drops.draw_ns = wvr->cs.submit_ns;
          wildcat_drops.submit_count = wvr->cs.submit_count;
       } else if (wvr->cs.offscreen_target) {
@@ -20034,6 +20485,8 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
           * lives here, so mirror it rather than reach across at atexit time. */
          wildcat_drops.swap_count = wvr->cs.swap_count;
          wildcat_drops.swap_submit_ns = wvr->cs.swap_submit_ns;
+         wildcat_drops.tex_blocks_peak = MAX2(wildcat_drops.tex_blocks_peak,
+                                              wvr->cs.tex_blocks_peak);
          wildcat_drops.state_full = wvr->cs.begin_full;
          wildcat_drops.state_partial = wvr->cs.begin_partial;
          wildcat_drops.state_skipped = wvr->cs.begin_skipped;
