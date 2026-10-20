@@ -384,6 +384,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON) != 0;
    cs->two_unit_texgen_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN) != 0;
+   cs->texel_formats_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXEL_FORMATS) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -566,17 +568,67 @@ wildcat_cs_tex_uploadable(const struct wildcat_cs *cs, uint32_t target,
    return (uint64_t)width * height * depth * 4u <= cs->max_texture_bytes;
 }
 
+uint32_t
+wildcat_cs_tex_format_bytes(uint32_t format)
+{
+   switch (format) {
+   case DRM_WILDCAT_TEX_FORMAT_RGBA8:
+      return 4;
+   case DRM_WILDCAT_TEX_FORMAT_RGB8:
+      return 3;
+   case DRM_WILDCAT_TEX_FORMAT_RGB5_A1:
+   case DRM_WILDCAT_TEX_FORMAT_RGBA4:
+   case DRM_WILDCAT_TEX_FORMAT_LA8:
+      return 2;
+   case DRM_WILDCAT_TEX_FORMAT_A8:
+   case DRM_WILDCAT_TEX_FORMAT_L8:
+   case DRM_WILDCAT_TEX_FORMAT_I8:
+      return 1;
+   default:
+      return 0;
+   }
+}
+
+/*
+ * The blocks a map takes, the kernel's wc3d_tex_format_blocks: 16x32 (8x8x8)
+ * texel tiles for a four-byte texture-memory texel -- RGBA8 and RGB8 -- and
+ * 32x32 (16x8x8) for the two-byte classes, __CGCreateTextureMap@0012d1f4.
+ * Only the client's own accounting uses it: ALLOC returns the real count.
+ */
+static uint64_t
+wildcat_cs_tex_blocks(uint32_t format, uint32_t target, uint32_t width,
+                      uint32_t height, uint32_t depth)
+{
+   const bool four = format == DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+                     format == DRM_WILDCAT_TEX_FORMAT_RGB8;
+
+   if (target == WC3C_TEX_TARGET_3D)
+      return (uint64_t)DIV_ROUND_UP(width, four ? 8u : 16u) *
+             DIV_ROUND_UP(height, 8u) * DIV_ROUND_UP(depth, 8u);
+   return (uint64_t)DIV_ROUND_UP(width, four ? 16u : 32u) *
+          DIV_ROUND_UP(height, 32u);
+}
+
+/* Anything but RGBA8 is ABI 1.92. */
+static bool
+wildcat_cs_tex_format_ok(const struct wildcat_cs *cs, uint32_t format)
+{
+   return format == DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+          (cs->texel_formats_supported &&
+           wildcat_cs_tex_format_bytes(format));
+}
+
 int
 wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
                      uint32_t height, uint32_t depth, uint32_t level,
-                     uint32_t *out_address)
+                     uint32_t format, uint32_t *out_address)
 {
    struct drm_wildcat_texture req;
 
    /* An allocation can hand back storage a pending draw is still sampling. */
    if (wildcat_cs_flush(cs))
       return -1;
-   if (!cs->texture_supported ||
+   if (!cs->texture_supported || !wildcat_cs_tex_format_ok(cs, format) ||
        !wildcat_cs_tex_uploadable(cs, target, width, height, depth)) {
       errno = EINVAL;
       return -1;
@@ -585,7 +637,7 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
    memset(&req, 0, sizeof(req));
    req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_ALLOC;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.format = format;
    req.width = width;
    req.height = height;
    req.target = target == WC3C_TEX_TARGET_3D ?
@@ -597,6 +649,8 @@ wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target, uint32_t width,
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
       return -1;
    *out_address = req.address;
+   cs->tex_blocks_live += req.blocks;
+   cs->tex_blocks_peak = MAX2(cs->tex_blocks_peak, cs->tex_blocks_live);
    return 0;
 }
 
@@ -705,7 +759,8 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
       ok = true;
    } else if (create && free_slot && pot_w <= max_w &&
               !wildcat_cs_tex_alloc(cs, WC3C_TEX_TARGET_2D, pot_w, pot_h, 1,
-                                    0, &address)) {
+                                    0, DRM_WILDCAT_TEX_FORMAT_RGBA8,
+                                    &address)) {
       s->tex_req_size = wildcat_cs_tex_req_size(cs);
       if (!wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_ATTACH,
                                   gem_handle, address, NULL)) {
@@ -720,7 +775,8 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
       } else {
          mesa_logw("wildcat: SNAPSHOT/ATTACH gem %u failed: %s\n",
                    gem_handle, strerror(errno));
-         wildcat_cs_tex_free(cs, WC3C_TEX_TARGET_2D, address, pot_w, pot_h, 1);
+         wildcat_cs_tex_free(cs, WC3C_TEX_TARGET_2D, address, pot_w, pot_h, 1,
+                             DRM_WILDCAT_TEX_FORMAT_RGBA8);
       }
    }
    simple_mtx_unlock(&s->mutex);
@@ -843,12 +899,13 @@ wildcat_cs_tex_req_size(const struct wildcat_cs *cs)
 int
 wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
                            uint32_t width, uint32_t height, uint32_t y,
-                           uint32_t rows, const void *rgba8)
+                           uint32_t rows, uint32_t format, const void *texels)
 {
+   const uint32_t bytes = wildcat_cs_tex_format_bytes(format);
    struct drm_wildcat_texture req;
 
-   if (!cs->tex_rows_supported || !rgba8 || !rows || y >= height ||
-       rows > height - y) {
+   if (!cs->tex_rows_supported || !texels || !rows || y >= height ||
+       rows > height - y || !wildcat_cs_tex_format_ok(cs, format)) {
       errno = EINVAL;
       return -1;
    }
@@ -858,12 +915,12 @@ wildcat_cs_tex_upload_rows(struct wildcat_cs *cs, uint32_t address,
    memset(&req, 0, sizeof(req));
    req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.format = format;
    req.width = width;
    req.height = height;
    req.address = address;
-   req.data = (uintptr_t)rgba8;
-   req.data_size = (uint64_t)width * rows * 4u;
+   req.data = (uintptr_t)texels;
+   req.data_size = (uint64_t)width * rows * bytes;
    req.target = DRM_WILDCAT_TEX_TARGET_2D;
    req.depth = 1;
    req.y = y;
@@ -875,13 +932,19 @@ int
 wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
                            uint32_t width, uint32_t height, uint32_t x,
                            uint32_t y, uint32_t cols, uint32_t rows,
-                           uint32_t stride, const void *rgba8)
+                           uint32_t stride, uint32_t format,
+                           const void *texels)
 {
+   const uint32_t bytes = wildcat_cs_tex_format_bytes(format);
    struct drm_wildcat_texture req;
 
-   if (!cs->tex_rect_supported || !rgba8 || !rows || !cols ||
+   /* The kernel wants a four-byte texel's stride word-aligned, as it always
+    * has; a narrower format's rows may start anywhere. */
+   if (!cs->tex_rect_supported || !texels || !rows || !cols ||
        y >= height || rows > height - y || x >= width || cols > width - x ||
-       (stride && (stride & 3u || stride < cols * 4u))) {
+       !wildcat_cs_tex_format_ok(cs, format) ||
+       (stride && ((bytes == 4u && (stride & 3u)) ||
+                   stride < cols * bytes))) {
       errno = EINVAL;
       return -1;
    }
@@ -890,13 +953,13 @@ wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
    memset(&req, 0, sizeof(req));
    req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.format = format;
    req.width = width;
    req.height = height;
    req.address = address;
-   req.data = (uintptr_t)rgba8;
-   req.data_size = stride ? (uint64_t)stride * (rows - 1u) + cols * 4u :
-                            (uint64_t)cols * rows * 4u;
+   req.data = (uintptr_t)texels;
+   req.data_size = stride ? (uint64_t)stride * (rows - 1u) + cols * bytes :
+                            (uint64_t)cols * rows * bytes;
    req.target = DRM_WILDCAT_TEX_TARGET_2D;
    req.depth = 1;
    req.x = x;
@@ -910,11 +973,11 @@ wildcat_cs_tex_upload_rect(struct wildcat_cs *cs, uint32_t address,
 int
 wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
                       uint32_t width, uint32_t height, uint32_t depth,
-                      const void *rgba8)
+                      uint32_t format, const void *texels)
 {
    struct drm_wildcat_texture req;
 
-   if (!rgba8) {
+   if (!texels || !wildcat_cs_tex_format_ok(cs, format)) {
       errno = EINVAL;
       return -1;
    }
@@ -925,12 +988,13 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
    memset(&req, 0, sizeof(req));
    req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_UPLOAD;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.format = format;
    req.width = width;
    req.height = height;
    req.address = address;
-   req.data = (uintptr_t)rgba8;
-   req.data_size = (uint64_t)width * height * depth * 4u;
+   req.data = (uintptr_t)texels;
+   req.data_size = (uint64_t)width * height * depth *
+                   wildcat_cs_tex_format_bytes(format);
    req.target = target == WC3C_TEX_TARGET_3D ?
       DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
    req.depth = depth;
@@ -945,7 +1009,8 @@ wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target, uint32_t address,
  */
 void
 wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
-                    uint32_t width, uint32_t height, uint32_t depth)
+                    uint32_t width, uint32_t height, uint32_t depth,
+                    uint32_t format)
 {
    struct drm_wildcat_texture req;
 
@@ -955,16 +1020,21 @@ wildcat_cs_tex_free(struct wildcat_cs *cs, uint32_t target, uint32_t address,
    memset(&req, 0, sizeof(req));
    req.size = wildcat_cs_tex_req_size(cs);
    req.op = DRM_WILDCAT_TEX_FREE;
-   req.format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   req.format = format;
    req.width = width;
    req.height = height;
    req.address = address;
    req.target = target == WC3C_TEX_TARGET_3D ?
       DRM_WILDCAT_TEX_TARGET_3D : DRM_WILDCAT_TEX_TARGET_2D;
    req.depth = depth;
-   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req))
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req)) {
       mesa_logw("wildcat: TEX_FREE %#x %ux%ux%u failed: %s\n", address,
                 width, height, depth, strerror(errno));
+      return;
+   }
+   cs->tex_blocks_live -= MIN2(cs->tex_blocks_live,
+                               wildcat_cs_tex_blocks(format, target, width,
+                                                     height, depth));
 }
 
 void
@@ -1003,6 +1073,8 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
    tex->min_lod = 0.0f;
    tex->max_lod = 0.0f;
    memset(tex->level_address, 0, sizeof(tex->level_address));
+   /* RGBA8 unless wildcat_cs_bind_texture_format says otherwise. */
+   tex->memory_format = WC3C_TEX_MEMORY_RGBA8;
    /*
     * Gallium has no fixed-function texture environment: the GL state tracker
     * compiles glTexEnv into the fragment shader, so there is nothing to read
@@ -1027,6 +1099,40 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
  * `nBaseLevel` (__CGValidateTexture) because its configuration word carries the
  * true level-0 extents, while ours carries the view's first level's.
  */
+/*
+ * ABI 1.92.  The textureMemoryFormat term of the configuration word follows the
+ * map's storage class, DRI __CGTextureInternalFormatTable@0022cac0: RGBA8 and
+ * RGB8 store 0, the luminance/alpha classes 0x30000000, intensity 0x40000000,
+ * the 4-bit class 0x20000000 and the 5-bit class 0x10000000.  The kernel
+ * checks it against the allocation.
+ */
+void
+wildcat_cs_bind_texture_format(struct wildcat_cs *cs, uint32_t unit,
+                               uint32_t format)
+{
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+
+   switch (format) {
+   case DRM_WILDCAT_TEX_FORMAT_RGB5_A1:
+      tex->memory_format = WC3C_TEX_MEMORY_RGB5_A1;
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_RGBA4:
+      tex->memory_format = WC3C_TEX_MEMORY_RGBA4;
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_LA8:
+   case DRM_WILDCAT_TEX_FORMAT_A8:
+   case DRM_WILDCAT_TEX_FORMAT_L8:
+      tex->memory_format = WC3C_TEX_MEMORY_LA8;
+      break;
+   case DRM_WILDCAT_TEX_FORMAT_I8:
+      tex->memory_format = WC3C_TEX_MEMORY_I8;
+      break;
+   default:
+      tex->memory_format = WC3C_TEX_MEMORY_RGBA8;
+      break;
+   }
+}
+
 void
 wildcat_cs_bind_texture_levels(struct wildcat_cs *cs, uint32_t unit,
                                uint32_t levels,
