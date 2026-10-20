@@ -368,6 +368,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_MSAA) != 0;
    cs->texgen_clip_supported = cs->texgen_supported &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_CLIP) != 0;
+   cs->lit_ngon_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_LIT_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2450,22 +2452,33 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     */
    if (cs->lighting.enabled) {
       struct wc3c_cull_state ec = cs->cull;
+      uint32_t exec, floats, iva;
 
       ec.enabled |= cs->lighting.two_sided;
+      /* texgen beside lighting sets mask bit 0x80 too: the complex
+       * routine, one light or many */
+      exec = wildcat_cs_complex_form(cs) || cs->texgen.enabled ?
+             ((cs->cull.enabled || cs->lighting.two_sided) ? 0x22u : 0x20u) :
+             wc3c_lit_exec_function(&ec, cs->texture.enabled ||
+                                         cs->fog_active);
+      /* ABI 1.84: a lit filled quad list or strip -- the same routine and
+       * normal-carrying layout under the class's own begin header. */
+      if (cs->prim_class) {
+         if (!cs->lit_ngon_supported ||
+             !wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs),
+                                        cs->rgba_vertices, &floats, &iva))
+            return -1;
+         if (cs->prim_class == WC3C_CMD_PRIM_QUADS)
+            wc3c_emit_quads_iva(&cs->stream, vertices, n_vertices, floats,
+                                iva, exec);
+         else
+            wc3c_emit_quad_strip_iva(&cs->stream, vertices, n_vertices,
+                                     floats, iva, exec);
+         return cs->stream.failed ? -1 : 0;
+      }
       wc3c_emit_triangles_layout_normal(&cs->stream, vertices, n_vertices,
                                         wildcat_cs_texcoords(cs),
-                                        cs->rgba_vertices,
-                                        /* texgen beside lighting sets
-                                         * mask bit 0x80 too: the complex
-                                         * routine, one light or many */
-                                        wildcat_cs_complex_form(cs) ||
-                                        cs->texgen.enabled ?
-                                        ((cs->cull.enabled ||
-                                          cs->lighting.two_sided) ?
-                                         0x22u : 0x20u) :
-                                        wc3c_lit_exec_function(
-                                           &ec, cs->texture.enabled ||
-                                                cs->fog_active));
+                                        cs->rgba_vertices, exec);
       return cs->stream.failed ? -1 : 0;
    }
 
