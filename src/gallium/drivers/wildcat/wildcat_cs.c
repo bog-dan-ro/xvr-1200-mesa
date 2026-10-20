@@ -372,6 +372,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_LIT_NGON) != 0;
    cs->texgen_ngon_supported = cs->texgen_supported &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_NGON) != 0;
+   cs->target_ngon_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TARGET_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
