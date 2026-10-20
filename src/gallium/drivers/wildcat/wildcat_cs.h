@@ -264,6 +264,9 @@ struct wildcat_cs {
    /* ABI 1.88: user clip planes beside filled quads and quad strips
     * (DRM_WILDCAT_FEATURE2_CLIP_NGON). */
    bool clip_ngon_supported;
+   /* ABI 1.89: differing polygon modes on quads, quad strips and polygons
+    * (DRM_WILDCAT_FEATURE2_NGON_FACES). */
+   bool ngon_faces_supported;
    struct {
       bool enabled;
       bool matrix_live;
