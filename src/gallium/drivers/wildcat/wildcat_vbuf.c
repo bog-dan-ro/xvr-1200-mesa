@@ -14518,8 +14518,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * strips and polygons must not draw their diagonals: they need the
     * vendor's native begin words / GL_POLYGON routine 0x25, which are not in
     * this ABI, so they keep the draw module's unfilled stage.  Two-sided
-    * modes beside a 3D/cube target or two units are refused further down
-    * once the texture state is known (wildcat_cs_begin).
+    * modes beside a 3D/cube target or two units go there too, decided once
+    * the texture state is known.
     */
    poly_hw = (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
               rast->fill_back != PIPE_POLYGON_MODE_FILL) &&
@@ -14627,6 +14627,21 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    textured = wildcat_cs_textured(&wvr->cs);
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
+   /*
+    * Differing polygon modes beside a 3D/cube target or two units would run
+    * the complex class's culled routine 0x22, which draws them
+    * nondeterministically (glwcpoly twosided3d / twosided2u: the same draw
+    * right in one run and taking the previous faces' modes in the next).
+    * wildcat_cs_begin refuses the pair, and a refusal there drops the draw,
+    * so it must not get that far: the draw module's unfilled stage serves it.
+    */
+   if (poly_hw && rast->fill_front != rast->fill_back &&
+       (units == 2u ||
+        (textured && wvr->cs.texture.target != WC3C_TEX_TARGET_2D))) {
+      wildcat_hwtl_fallback(wvr, "differing polygon modes beside a 3D/cube "
+                            "target or two units");
+      return false;
+   }
    /* ABI 1.51: the n-gon contract is untextured (the wc3dngon-measured
     * class); with a texture bound the draw keeps the unfilled stage. */
    if (ngon_hw && textured) {
