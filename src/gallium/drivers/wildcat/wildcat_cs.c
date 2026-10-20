@@ -374,6 +374,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXGEN_NGON) != 0;
    cs->target_ngon_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_TARGET_NGON) != 0;
+   cs->msaa_ngon_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_MSAA_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2528,14 +2530,17 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
     * A texgen quad (ABI 1.85) is the texgen branch's, below.
     */
    if (cs->prim_class && !cs->texgen.enabled) {
+      const bool msaa_on = cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE);
       uint32_t floats, iva, exec;
 
+      /* ABI 1.87: under multisampling the msaa routine begin chose. */
       if (cs->clip.enabled || cs->texgen.enabled ||
-          (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+          (msaa_on && !cs->msaa_ngon_supported) ||
           !wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
                               &floats, &iva))
          return -1;
-      exec = wc3c_target_exec_function(&cs->cull,
+      exec = msaa_on ? cs->stream_execute_function :
+             wc3c_target_exec_function(&cs->cull,
                                        cs->texture.enabled || cs->fog_active,
                                        cs->texture.target);
       if (cs->prim_class == WC3C_CMD_PRIM_QUADS)
@@ -2566,7 +2571,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
        * and layout under the class's own begin header. */
       if (cs->prim_class) {
          if (!cs->texgen_ngon_supported || cs->clip.enabled ||
-             (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+             (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE) &&
+              !cs->msaa_ngon_supported) ||
              !wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices, &floats, &iva))
             return -1;

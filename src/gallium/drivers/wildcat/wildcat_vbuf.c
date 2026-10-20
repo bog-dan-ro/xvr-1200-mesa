@@ -15986,7 +15986,10 @@ probed:
        * section 9.9.6).
        */
       if (wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
-          !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
+          !clip_hw &&
+          /* ABI 1.87: beside multisampling, the msaa routine */
+          (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
+          !poly_hw && !hw_flat &&
           units <= 1u &&
           (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
           draw_one->count >= 4u) {
@@ -16165,7 +16168,9 @@ probed:
        ((!texgen_codes && !linear_texgen) ||
         wvr->cs.texgen_ngon_supported) &&
        wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
-       !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
+       !clip_hw &&
+       (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
+       !poly_hw && !hw_flat &&
        !flat_replicate && !rast->flatshade &&
        units <= 1u &&
        (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
