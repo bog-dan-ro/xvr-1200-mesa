@@ -14558,13 +14558,17 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * vendor's begin headers (and routine 0x25 for the polygon), so their
     * edges come out without diagonals -- the reason they used to need the
     * draw module's unfilled stage.  Held to the wc3dngon-measured contract:
-    * same-face LINE or POINT, untextured (checked below once the texture is
-    * synced), unlit, unfogged, smooth, and the whole primitive in ONE
-    * packet (a batch split would need the vendor's edge flags).
+    * a LINE or POINT face (ABI 1.89: the faces may differ), untextured
+    * (checked below once the texture is synced), unlit, unfogged, smooth,
+    * and the whole primitive in ONE packet (a batch split would need the
+    * vendor's edge flags).
     */
    ngon_hw = (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
               rast->fill_back != PIPE_POLYGON_MODE_FILL) &&
-             rast->fill_front == rast->fill_back &&
+             /* ABI 1.89: differing faces (both raster blocks; the
+              * polygon's 0x25 whenever either face is not FILL) */
+             (rast->fill_front == rast->fill_back ||
+              wvr->cs.ngon_faces_supported) &&
              wvr->cs.ngon_supported && wildcat_ngon_enabled() &&
              wvr->cs.polygon_mode_supported && wildcat_polygon_mode_enabled() &&
              !rast->clip_plane_enable && !wvr->cs.msaa_active &&
@@ -14575,7 +14579,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
              /* ABI 1.78 smooths a POINT face on the cull-class routine;
               * GL_POLYGON's routine 0x25 is a different image */
              !(rast->point_smooth &&
-               rast->fill_front == PIPE_POLYGON_MODE_POINT &&
+               (rast->fill_front == PIPE_POLYGON_MODE_POINT ||
+                rast->fill_back == PIPE_POLYGON_MODE_POINT) &&
                (!wvr->cs.smooth_point_face_supported ||
                 info->mode == MESA_PRIM_POLYGON)) &&
              (info->mode == MESA_PRIM_QUADS ?
