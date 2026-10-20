@@ -1252,6 +1252,9 @@ static struct {
    unsigned hwtl_tex_matrix;
    /* Draw-module batches whose state wildcat_cs_begin refused: not drawn. */
    unsigned begin_refused;
+   /* Hardware-T&L payloads the stream layer could not emit after packing:
+    * the rest of that draw is not drawn. */
+   unsigned hwtl_commit_failed;
 } wildcat_drops;
 
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
@@ -1490,6 +1493,10 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.begin_refused)
       mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
                 "refused their state\n", wildcat_drops.begin_refused);
+   if (wildcat_drops.hwtl_commit_failed)
+      mesa_logw("wildcat: %u hardware T&L payloads NOT DRAWN: the stream "
+                "layer could not emit them\n",
+                wildcat_drops.hwtl_commit_failed);
    if (wildcat_drops.hwtl_texgen_linear || wildcat_drops.hwtl_tex_matrix)
       mesa_logw("wildcat: hardware T&L: %u draws with object-linear texgen "
                 "planes and %u with a live texture matrix on the engine\n",
@@ -16065,8 +16072,10 @@ probed:
          }
          wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
       }
-      if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv))
+      if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
+         wildcat_drops.hwtl_commit_failed++;
          return true;
+      }
       wildcat_drops.draws_submitted++;
       wildcat_drops.hwtl_triangles += ntris;
       if (wvr->cs.batching)
@@ -16118,6 +16127,7 @@ probed:
          wildcat_cs_set_prim_class(&wvr->cs, nat_class);
          if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
             wildcat_cs_set_prim_class(&wvr->cs, 0);
+            wildcat_drops.hwtl_commit_failed++;
             return true;
          }
          wildcat_cs_set_prim_class(&wvr->cs, 0);
@@ -16140,16 +16150,20 @@ probed:
    /*
     * ABI 1.84: a LIT filled quad list or quad strip in draw order under its
     * own begin header -- the triangles' lit routine, four vertices a quad
-    * instead of six.  The loop below packs "units" of consecutive vertices
+    * instead of six; ABI 1.85: a texgen one, on the complex routine.  The loop below packs "units" of consecutive vertices
     * instead of triangles: four for a quad, two for a strip step, in packets
     * of at most 508 / 510 vertices (a strip's next packet restarts on the
     * last two).  Smooth shading only: the flat helpers work per triangle, and
     * which corner the engine takes for a flat quad is not measured.
     */
-   if (!pack_fast && lit && wvr->cs.lit_ngon_supported &&
+   if (!pack_fast && (lit || texgen_codes || linear_texgen) &&
+       (!lit || wvr->cs.lit_ngon_supported) &&
+       /* ABI 1.85: texgen (shape-read or linear) quads */
+       ((!texgen_codes && !linear_texgen) ||
+        wvr->cs.texgen_ngon_supported) &&
        wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
        !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
-       !flat_replicate && !rast->flatshade && !texgen_codes &&
+       !flat_replicate && !rast->flatshade &&
        units <= 1u &&
        (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
        draw_one->count >= 4u &&
@@ -16451,6 +16465,7 @@ probed:
          wildcat_cs_set_prim_class(&wvr->cs, gen_class);
          if (wildcat_cs_commit_triangle_payload(&wvr->cs, nverts)) {
             wildcat_cs_set_prim_class(&wvr->cs, 0);
+            wildcat_drops.hwtl_commit_failed++;
             return true;
          }
          wildcat_cs_set_prim_class(&wvr->cs, 0);
@@ -16460,8 +16475,10 @@ probed:
          gen_first += gen_class == WC3C_CMD_PRIM_QUADS ? nverts : nverts - 2u;
          continue;
       }
-      if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk * 3u))
+      if (wildcat_cs_commit_triangle_payload(&wvr->cs, chunk * 3u)) {
+         wildcat_drops.hwtl_commit_failed++;
          return true;
+      }
       wildcat_drops.draws_submitted++;
       wildcat_drops.hwtl_triangles += chunk;
       emitted += chunk;
