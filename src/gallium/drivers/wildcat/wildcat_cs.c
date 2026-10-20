@@ -376,6 +376,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TARGET_NGON) != 0;
    cs->msaa_ngon_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_MSAA_NGON) != 0;
+   cs->clip_ngon_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_CLIP_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2533,13 +2535,16 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       const bool msaa_on = cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE);
       uint32_t floats, iva, exec;
 
-      /* ABI 1.87: under multisampling the msaa routine begin chose. */
-      if (cs->clip.enabled || cs->texgen.enabled ||
+      /* ABI 1.87: under multisampling the msaa routine begin chose;
+       * ABI 1.88: clipped, routine 0x24. */
+      if ((cs->clip.enabled && !cs->clip_ngon_supported) ||
+          cs->texgen.enabled ||
           (msaa_on && !cs->msaa_ngon_supported) ||
           !wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
                               &floats, &iva))
          return -1;
-      exec = msaa_on ? cs->stream_execute_function :
+      exec = cs->clip.enabled ? WC3C_EXEC_FUNCTION_CLIP :
+             msaa_on ? cs->stream_execute_function :
              wc3c_target_exec_function(&cs->cull,
                                        cs->texture.enabled || cs->fog_active,
                                        cs->texture.target);
@@ -2570,7 +2575,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       /* ABI 1.85: a texgen filled quad list or strip -- the same routine
        * and layout under the class's own begin header. */
       if (cs->prim_class) {
-         if (!cs->texgen_ngon_supported || cs->clip.enabled ||
+         if (!cs->texgen_ngon_supported ||
+             (cs->clip.enabled && !cs->clip_ngon_supported) ||
              (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE) &&
               !cs->msaa_ngon_supported) ||
              !wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs),

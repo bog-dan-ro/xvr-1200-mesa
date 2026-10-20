@@ -15986,7 +15986,8 @@ probed:
        * section 9.9.6).
        */
       if (wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
-          !clip_hw &&
+          /* ABI 1.88: beside user clip planes, routine 0x24 */
+          (!clip_hw || wvr->cs.clip_ngon_supported) &&
           /* ABI 1.87: beside multisampling, the msaa routine */
           (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
           !poly_hw && !hw_flat &&
@@ -16168,7 +16169,7 @@ probed:
        ((!texgen_codes && !linear_texgen) ||
         wvr->cs.texgen_ngon_supported) &&
        wildcat_native_quads_enabled() && wvr->cs.ngon_supported &&
-       !clip_hw &&
+       (!clip_hw || wvr->cs.clip_ngon_supported) &&
        (!wvr->cs.msaa_active || wvr->cs.msaa_ngon_supported) &&
        !poly_hw && !hw_flat &&
        !flat_replicate && !rast->flatshade &&
