@@ -382,6 +382,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_NGON_FACES) != 0;
    cs->two_unit_ngon_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON) != 0;
+   cs->two_unit_texgen_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_TEXGEN) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1479,10 +1481,17 @@ wildcat_cs_set_modelview(struct wildcat_cs *cs, const float *m)
 }
 
 void
+wildcat_cs_set_texgen_unit(struct wildcat_cs *cs, unsigned unit)
+{
+   cs->texgen.unit = unit;
+}
+
+void
 wildcat_cs_set_texgen(struct wildcat_cs *cs, uint32_t codes,
                       const float *normal_matrix, const float *modelview)
 {
    cs->texgen.matrix_live = false;
+   cs->texgen.unit = 0;
    if (!codes || !normal_matrix || !modelview || !cs->texgen_supported) {
       cs->texgen.enabled = false;
       cs->texgen.codes = 0;
@@ -1519,6 +1528,7 @@ wildcat_cs_set_texgen_linear(struct wildcat_cs *cs, uint32_t codes,
       return;
    }
    cs->texgen.enabled = true;
+   cs->texgen.unit = 0;
    cs->texgen.codes = codes;
    cs->texgen.matrix_live = matrix != NULL;
    memcpy(cs->texgen.normal_matrix, id3, sizeof(cs->texgen.normal_matrix));
@@ -1756,7 +1766,16 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
            * refuses the pair. */
           (cs->lighting.enabled && cs->lighting_supported &&
            (!cs->lighting.texgen || !cs->lit_texgen_supported)) ||
-          cs->texture1.enabled || !cs->texture.enabled ||
+          /* ABI 1.91: beside a second 2D unit -- unlit, unfogged, no
+           * clipping or multisampling, no live matrix */
+          (cs->texture1.enabled &&
+           (!cs->two_unit_texgen_supported || cs->lighting.enabled ||
+            fragment->fog || cs->clip.enabled || cs->texgen.matrix_live ||
+            (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)) ||
+            cs->texture.target != WC3C_TEX_TARGET_2D ||
+            cs->texture1.target != WC3C_TEX_TARGET_2D)) ||
+          (!cs->texture1.enabled && cs->texgen.unit != 0) ||
+          !cs->texture.enabled ||
           (cs->texture.target != WC3C_TEX_TARGET_2D &&
            cs->texture.target != WC3C_TEX_TARGET_CUBE) ||
           cs->cull.polygon_front != WC3C_POLYGON_FILL ||
@@ -1853,13 +1872,21 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
     * texture emitter reads the codes from the texture state. */
    if (cs->texgen.enabled)
       cs->normals = true;
-   cs->texture.texgen_codes = cs->texgen.enabled ? cs->texgen.codes : 0;
+   /* ABI 1.91: the codes and planes belong to the generating unit; the
+    * other unit's block says 0xa8. */
+   cs->texture.texgen_codes = cs->texgen.enabled && cs->texgen.unit == 0 ?
+                              cs->texgen.codes : 0;
+   cs->texture1.texgen_codes = cs->texgen.enabled && cs->texgen.unit == 1 ?
+                               cs->texgen.codes : 0;
    /* ABI 1.80: the planes and the live matrix ride the same block. */
    cs->texture.texture_matrix_live =
       cs->texgen.enabled && cs->texgen.matrix_live;
    if (cs->texgen.enabled) {
-      memcpy(cs->texture.texgen_planes, cs->texgen.planes,
-             sizeof(cs->texture.texgen_planes));
+      struct wc3c_texture_state *gen =
+         cs->texgen.unit ? &cs->texture1 : &cs->texture;
+
+      memcpy(gen->texgen_planes, cs->texgen.planes,
+             sizeof(gen->texgen_planes));
       memcpy(cs->texture.texture_matrix, cs->texgen.matrix,
              sizeof(cs->texture.texture_matrix));
    }
@@ -2302,7 +2329,7 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
     * cost is not the packed one; ask the emitter's own helper rather than
     * restating it here. */
    if (wildcat_cs_units(cs) == 2u)
-      return wc3c_triangles_attr_words(n_vertices, cs->rgba_vertices);
+      return wc3c_attr_words(n_vertices, cs->rgba_vertices, cs->normals);
 
    if (cs->packed) {
       if (!wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
@@ -2376,7 +2403,8 @@ wildcat_cs_primitive_payload(struct wildcat_cs *cs, uint32_t n_vertices)
       uint32_t floats, iva;
 
       if (!wc3c_vertex_layout(4u, cs->rgba_vertices, &floats, &iva) ||
-          (size_t)n_vertices * floats > ARRAY_SIZE(cs->attr_scratch))
+          (size_t)n_vertices * (floats + (cs->normals ? 3u : 0u)) >
+             ARRAY_SIZE(cs->attr_scratch))
          return NULL;
       return (uint32_t *)(void *)cs->attr_scratch;
    }
@@ -2413,6 +2441,12 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 
       if (!wc3c_vertex_layout(4u, cs->rgba_vertices, &floats, &iva))
          return -1;
+      /* ABI 1.91: a texgen draw carries the normal after the colour. */
+      if (cs->normals) {
+         if (!cs->texgen.enabled || !cs->two_unit_texgen_supported)
+            return -1;
+         floats += 3u;
+      }
       /* ABI 1.90: a filled quad list or strip, under its own header;
        * held to filled faces without clipping or multisampling. */
       if (cs->prim_class &&
@@ -2451,7 +2485,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
          for (uint32_t i = 0, n = n_vertices * floats; i < n; i++)
             wildcat_store_le32(&w[i], w[i]);
       }
-      wc3c_emit_attr_class(&cs->stream, vertices, n_vertices,
+      wc3c_emit_attr_class_n(&cs->stream, vertices, n_vertices,
                            cs->rgba_vertices,
                            cs->clip.enabled ?
                            WC3C_EXEC_FUNCTION_CLIP :
@@ -2466,7 +2500,8 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
                            WC3C_CMD_PRIM_QUADS_ATTR :
                            cs->prim_class == WC3C_CMD_PRIM_QUAD_STRIP ?
                            WC3C_CMD_PRIM_QUAD_STRIP_ATTR :
-                           WC3C_CMD_PRIM_TRIANGLES_ATTR);
+                           WC3C_CMD_PRIM_TRIANGLES_ATTR,
+                           cs->normals);
       return cs->stream.failed ? -1 : 0;
    }
 
