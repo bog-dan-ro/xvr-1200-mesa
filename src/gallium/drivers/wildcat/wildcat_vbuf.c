@@ -3005,6 +3005,10 @@ wildcat_vbuf_hw_stride(const struct wildcat_vbuf_render *wvr, bool rgba)
 {
    uint32_t stride, iva;
 
+   /* ABI 1.91: the per-attribute payload with texgen's normal after the
+    * colour, [s0 t0 s1 t1 | rgb(a) | n | xyz]. */
+   if (wvr->cs.normals && wildcat_cs_units(&wvr->cs) == 2u)
+      return 4u + (rgba ? 4u : 3u) + 3u + 3u;
    return (wvr->cs.normals ?
            wc3c_vertex_layout_normal(wildcat_vbuf_texcoord_count(wvr), rgba,
                                      &stride, &iva) :
@@ -14465,6 +14469,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    uint32_t texgen_codes = 0;
    /* ABI 1.80: 1 = object-linear planes, 2 = a live texture matrix. */
    unsigned linear_texgen = 0;
+   /* ABI 1.91: the unit whose coordinate the engine generates (1 only beside
+    * a second unit). */
+   unsigned texgen_unit = 0;
    float linear_planes[4][4], linear_matrix[16];
    /* ABI 1.77: the lighting was read in eye space for texgen beside it;
     * texgen_state_ok: the per-draw state lets the texgen path run. */
@@ -14991,12 +14998,22 @@ probed:
     * before the lighting is read because ABI 1.77 reads a lit draw's lights
     * in eye space when texgen will run beside them.
     */
+   /* ABI 1.91: beside a second unit, either unit may be the generated one. */
+   if (units == 2u && sem && sem->texgen_codes &&
+       (int)wvr->coord_index[1] == sem->texgen_out)
+      texgen_unit = 1;
    texgen_state_ok = sem && sem->texgen_codes &&
        wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
        wildcat_texgen_enabled() &&
-       textured && units == 1 &&
-       (int)wvr->coord_index[0] == sem->texgen_out &&
-       tex_slot[0] >= 0 &&
+       textured &&
+       (units == 1 ||
+        /* ABI 1.91: two 2D units -- unlit, unfogged, no clipping or
+         * multisampling */
+        (units == 2 && wvr->cs.two_unit_texgen_supported && !lit &&
+         !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+         wvr->cs.texture.target == WC3C_TEX_TARGET_2D)) &&
+       (int)wvr->coord_index[texgen_unit] == sem->texgen_out &&
+       tex_slot[texgen_unit] >= 0 &&
        (wvr->cs.texture.target == WC3C_TEX_TARGET_2D ||
         wvr->cs.texture.target == WC3C_TEX_TARGET_CUBE) &&
        /* A cube lookup consumes r: it must be generated, not the dummy. */
@@ -15004,9 +15021,12 @@ probed:
         ((sem->texgen_codes >> 16) & 0xffu) != 0xa8u) &&
        /* The engine generates RAW GL coordinates: any sampler-side coord
         * rescale (NPOT, subimage) would be skipped, so require identity. */
-       wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
-       wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f &&
-       wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
+       wvr->tex_s_scale[texgen_unit] == 1.0f &&
+       wvr->tex_s_bias[texgen_unit] == 0.0f &&
+       wvr->tex_t_scale[texgen_unit] == 1.0f &&
+       wvr->tex_t_bias[texgen_unit] == 0.0f &&
+       wvr->tex_r_scale[texgen_unit] == 1.0f &&
+       wvr->tex_r_bias[texgen_unit] == 0.0f &&
        /* ABI 1.81: fog beside unlit texgen */
        (!wvr->fog_ok || (wvr->cs.texgen_fog_supported && !lit)) &&
        /* ABI 1.82: multisampling beside unlit texgen */
@@ -15157,7 +15177,7 @@ probed:
       texgen_codes = wvr->hwtl_fill->texgen_codes;
       /* The generated output is the engine's; take its slot out of the
        * affine machinery (the pack loop then writes the dummy STR words). */
-      tex_slot[0] = -1;
+      tex_slot[texgen_unit] = -1;
       lit_attr = sem->in_normal >= 0;
       if (sem->cur_normal >= 0 &&
           (unsigned)sem->cur_normal * 16u + 12u <= cb->size) {
@@ -15357,7 +15377,20 @@ probed:
     * only on an ABI 1.81 kernel, multisampled only on 1.82, clipped only on
     * 1.83.  Anything mixed keeps the packer's map.
     */
-   if (!texgen_codes && !lit && textured && units == 1 && tex_slot[0] >= 0 &&
+   /* ABI 1.91: beside a second 2D unit, the unit whose map reads the
+    * position (planes only -- a two-unit matrix stays on the packer). */
+   if (!texgen_codes && !lit && textured && units == 2u &&
+       wvr->cs.two_unit_texgen_supported && !wvr->fog_ok && !clip_hw &&
+       !wvr->cs.msaa_active && tex_slot[0] >= 0 && tex_slot[1] >= 0 &&
+       tex[1].present && tex[1].linear && tex[1].src == pos.src &&
+       tex[0].src != pos.src)
+      texgen_unit = 1;
+   if (!texgen_codes && !lit && textured &&
+       (units == 1 ||
+        (units == 2u && wvr->cs.two_unit_texgen_supported &&
+         !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+         tex[texgen_unit].src == pos.src)) &&
+       tex_slot[texgen_unit] >= 0 &&
        !wvr->cs.projective && wvr->cs.linear_texgen_supported &&
        wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
        /* ABI 1.81: fog beside unlit texgen */
@@ -15368,13 +15401,14 @@ probed:
        (!clip_hw || (wvr->cs.texgen_clip_supported && !lit)) &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL &&
        rast->fill_back == PIPE_POLYGON_MODE_FILL &&
-       tex[0].present && tex[0].linear &&
-       tex[0].a[3][0] == 0.0f && tex[0].a[3][1] == 0.0f &&
-       tex[0].a[3][2] == 0.0f) {
-      const struct wc_hwtl_slot *t = &tex[0];
-      const float (*a2)[4] = tex_a2 ? tex_a2[0] : NULL;
-      const float s_scale = wvr->tex_s_scale[0], s_bias = wvr->tex_s_bias[0];
-      const float t_scale = wvr->tex_t_scale[0], t_bias = wvr->tex_t_bias[0];
+       tex[texgen_unit].present && tex[texgen_unit].linear &&
+       tex[texgen_unit].a[3][0] == 0.0f && tex[texgen_unit].a[3][1] == 0.0f &&
+       tex[texgen_unit].a[3][2] == 0.0f) {
+      const unsigned u = texgen_unit;
+      const struct wc_hwtl_slot *t = &tex[u];
+      const float (*a2)[4] = tex_a2 ? tex_a2[u] : NULL;
+      const float s_scale = wvr->tex_s_scale[u], s_bias = wvr->tex_s_bias[u];
+      const float t_scale = wvr->tex_t_scale[u], t_bias = wvr->tex_t_bias[u];
 
       if (t->src == pos.src && wildcat_texgen_linear_enabled() &&
           /* the second input (the texcoord's r and q) may only feed R and
@@ -15385,7 +15419,7 @@ probed:
             a2[1][2] == 0.0f && a2[1][3] == 0.0f &&
             a2[3][0] == 0.0f && a2[3][1] == 0.0f && a2[3][2] == 0.0f &&
             (a2[3][3] == 0.0f ||
-             util_format_get_nr_components(tex_attr2[0].format) < 4))) &&
+             util_format_get_nr_components(tex_attr2[u].format) < 4))) &&
           t->a[3][3] + (t->two ? a2[3][3] : 0.0f) + t->bias[3] == 1.0f) {
          float planes[4][4];
 
@@ -15401,9 +15435,9 @@ probed:
          memcpy(linear_planes, planes, sizeof(linear_planes));
          linear_texgen = 1;
          /* Generated: the pack loop writes the dummy STR words. */
-         tex_slot[0] = -1;
+         tex_slot[u] = -1;
          wildcat_drops.hwtl_texgen_linear++;
-      } else if (t->src != pos.src && !t->two &&
+      } else if (units == 1 && t->src != pos.src && !t->two &&
                  wildcat_tex_matrix_enabled() &&
                  !wc_hwtl_is_identity(t) &&
                  t->a[3][3] + t->bias[3] == 1.0f &&
@@ -15823,6 +15857,9 @@ probed:
                                lit_normal_mode != WC_LIT_N_RAW ? id3 :
                                wvr->hwtl_fill->texgen_it,
                                wvr->hwtl_fill->texgen_mv);
+      /* ABI 1.91: the generating unit (after the setters reset it). */
+      if (texgen_codes || linear_texgen)
+         wildcat_cs_set_texgen_unit(&wvr->cs, texgen_unit);
    }
    /* ABI 1.51: the native n-gon class for this draw (0 for everything
     * else, so no stale class survives into a later triangle draw). */
