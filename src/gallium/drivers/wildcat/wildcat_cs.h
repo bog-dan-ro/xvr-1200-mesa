@@ -261,6 +261,9 @@ struct wildcat_cs {
    /* ABI 1.87: 4x multisampling beside filled quads and quad strips
     * (DRM_WILDCAT_FEATURE2_MSAA_NGON). */
    bool msaa_ngon_supported;
+   /* ABI 1.88: user clip planes beside filled quads and quad strips
+    * (DRM_WILDCAT_FEATURE2_CLIP_NGON). */
+   bool clip_ngon_supported;
    struct {
       bool enabled;
       bool matrix_live;
