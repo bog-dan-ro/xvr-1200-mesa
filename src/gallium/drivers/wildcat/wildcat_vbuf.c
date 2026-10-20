@@ -14966,7 +14966,9 @@ probed:
        wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
        wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f &&
        wvr->tex_r_scale[0] == 1.0f && wvr->tex_r_bias[0] == 0.0f &&
-       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+       /* ABI 1.81: fog beside unlit texgen */
+       (!wvr->fog_ok || (wvr->cs.texgen_fog_supported && !lit)) &&
+       !clip_hw && !wvr->cs.msaa_active &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL &&
        rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        (sem->in_normal >= 0 || sem->cur_normal >= 0);
@@ -15307,13 +15309,16 @@ probed:
     *    feeds r is only taken while the map ignores r.
     *
     * Both ride the texgen class (complex routine, normal-carrying layout with
-    * the normal unread), one 2D unit, unlit, unfogged, FILL, no clip or
-    * multisampling, q constant 1.  Anything mixed keeps the packer's map.
+    * the normal unread), one 2D unit, unlit, FILL, no clip or multisampling,
+    * q constant 1 -- fogged only on an ABI 1.81 kernel.  Anything mixed keeps
+    * the packer's map.
     */
    if (!texgen_codes && !lit && textured && units == 1 && tex_slot[0] >= 0 &&
        !wvr->cs.projective && wvr->cs.linear_texgen_supported &&
        wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
-       !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
+       /* ABI 1.81: fog beside unlit texgen */
+       (!wvr->fog_ok || (wvr->cs.texgen_fog_supported && !lit)) &&
+       !clip_hw && !wvr->cs.msaa_active &&
        rast->fill_front == PIPE_POLYGON_MODE_FILL &&
        rast->fill_back == PIPE_POLYGON_MODE_FILL &&
        tex[0].present && tex[0].linear &&
@@ -17246,12 +17251,22 @@ wildcat_vbuf_fog_modelview(struct wildcat_vbuf_render *wvr,
       const float (*c)[4];
       unsigned cslots;
 
-      if (!wvr->cs.lit_fog_supported || !wildcat_lit_fog_enabled() ||
-          !wvr->cs.lighting_supported || !wildcat_lighting_enabled() ||
-          !draw->vs.vertex_shader || !cb->ptr || cb->size < 16u)
+      if (!draw->vs.vertex_shader || !cb->ptr || cb->size < 16u)
          return false;
       sem = wc_vs_semantics_find(wvr, draw->vs.vertex_shader->state.tokens);
-      if (!sem || !sem->lit)
+      if (!sem)
+         return false;
+      /*
+       * ABI 1.81: an UNLIT fogged program the reader refuses -- texgen's,
+       * whose coordinate code the token reader does not take -- has the
+       * same rows.  Every program here is ffvertex's (no programmable
+       * vertex API is exposed), whose fog distance is the GL modelview's
+       * eye z, so they are the fog matrix whatever else it computes.
+       */
+      if (sem->lit ?
+          (!wvr->cs.lit_fog_supported || !wildcat_lit_fog_enabled() ||
+           !wvr->cs.lighting_supported || !wildcat_lighting_enabled()) :
+          !wvr->cs.texgen_fog_supported)
          return false;
       c = (const float (*)[4])cb->ptr;
       cslots = cb->size / 16u;
