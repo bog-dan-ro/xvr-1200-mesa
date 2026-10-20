@@ -380,6 +380,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_CLIP_NGON) != 0;
    cs->ngon_faces_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_NGON_FACES) != 0;
+   cs->two_unit_ngon_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2411,6 +2413,12 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 
       if (!wc3c_vertex_layout(4u, cs->rgba_vertices, &floats, &iva))
          return -1;
+      /* ABI 1.90: a filled quad list or strip, under its own header;
+       * held to filled faces without clipping or multisampling. */
+      if (cs->prim_class &&
+          (!cs->two_unit_ngon_supported || cs->clip.enabled ||
+           (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))))
+         return -1;
       /*
        * THE STAGED PAYLOAD IS BYTE-SWAPPED; UNDO THAT BEFORE THE EMITTER READS
        * IT AS FLOATS.
@@ -2443,17 +2451,22 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
          for (uint32_t i = 0, n = n_vertices * floats; i < n; i++)
             wildcat_store_le32(&w[i], w[i]);
       }
-      wc3c_emit_triangles_attr_exec(&cs->stream, vertices, n_vertices,
-                                    cs->rgba_vertices,
-                                    cs->clip.enabled ?
-                                    WC3C_EXEC_FUNCTION_CLIP :
-                                    cs->msaa_active &&
-                                    (cs->msctrl & WC3C_MSAA_ENABLE) ?
-                                    cs->stream_execute_function :
-                                    (cs->cull.enabled &&
-                                     cs->two_unit_cull_supported ?
-                                     WC3C_EXEC_FUNCTION_CULL_STR :
-                                     WC3C_EXEC_FUNCTION_STR));
+      wc3c_emit_attr_class(&cs->stream, vertices, n_vertices,
+                           cs->rgba_vertices,
+                           cs->clip.enabled ?
+                           WC3C_EXEC_FUNCTION_CLIP :
+                           cs->msaa_active &&
+                           (cs->msctrl & WC3C_MSAA_ENABLE) ?
+                           cs->stream_execute_function :
+                           (cs->cull.enabled &&
+                            cs->two_unit_cull_supported ?
+                            WC3C_EXEC_FUNCTION_CULL_STR :
+                            WC3C_EXEC_FUNCTION_STR),
+                           cs->prim_class == WC3C_CMD_PRIM_QUADS ?
+                           WC3C_CMD_PRIM_QUADS_ATTR :
+                           cs->prim_class == WC3C_CMD_PRIM_QUAD_STRIP ?
+                           WC3C_CMD_PRIM_QUAD_STRIP_ATTR :
+                           WC3C_CMD_PRIM_TRIANGLES_ATTR);
       return cs->stream.failed ? -1 : 0;
    }
 

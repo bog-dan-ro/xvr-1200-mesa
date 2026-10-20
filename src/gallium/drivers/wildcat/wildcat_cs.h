@@ -267,6 +267,10 @@ struct wildcat_cs {
    /* ABI 1.89: differing polygon modes on quads, quad strips and polygons
     * (DRM_WILDCAT_FEATURE2_NGON_FACES). */
    bool ngon_faces_supported;
+   /* ABI 1.90: two texture units on filled quads and quad strips, the
+    * per-attribute stream under the class's header
+    * (DRM_WILDCAT_FEATURE2_TWO_UNIT_NGON). */
+   bool two_unit_ngon_supported;
    struct {
       bool enabled;
       bool matrix_live;
