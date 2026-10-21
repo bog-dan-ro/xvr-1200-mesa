@@ -21282,6 +21282,103 @@ wildcat_translate_packed_zs_blit(struct pipe_context *pipe,
    return translated;
 }
 
+/*
+ * An unscaled colour copy between two ordinary resources -- what
+ * glCopyTexSubImage hands over from the window -- by format translation on
+ * the CPU instead of softpipe's blitter, which runs a texturing shader through
+ * the TGSI interpreter for every pixel: 102 ms for a 256x256 copy on this CPU
+ * (probe/glwccopytex).  The source is already current in memory
+ * (wildcat_sync_blit_source); the destination's write map records the rows it
+ * touched, so a resident texture re-uploads only them at its next bind.
+ * WILDCAT_COPY_TRANSLATE=0 keeps the blitter, for A/B.
+ */
+static bool
+wildcat_translate_color_blit(struct pipe_context *pipe,
+                             struct wildcat_vbuf_render *wvr,
+                             const struct pipe_blit_info *info)
+{
+   static int enabled = -1;
+   struct pipe_transfer *src_transfer = NULL, *dst_transfer = NULL;
+   const struct pipe_box *src_box = &info->src.box;
+   const struct pipe_box *dst_box = &info->dst.box;
+   struct pipe_box src_map_box = *src_box;
+   const enum pipe_format src_format = info->src.format;
+   const enum pipe_format dst_format = info->dst.format;
+   const unsigned width = abs(src_box->width);
+   const unsigned height = abs(src_box->height);
+   const bool flip_x = src_box->width < 0;
+   const bool flip_y = src_box->height < 0;
+   void *src, *dst;
+   bool translated = true;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WILDCAT_COPY_TRANSLATE", true);
+   if (!enabled || !info->src.resource || !info->dst.resource ||
+       info->src.resource == info->dst.resource ||
+       (info->mask & PIPE_MASK_ZS) ||
+       (info->mask & util_format_get_mask(dst_format)) !=
+          util_format_get_mask(dst_format) ||
+       info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
+       info->num_window_rectangles || info->sample0_only || info->dst_sample ||
+       info->src.resource->nr_samples > 1 ||
+       info->dst.resource->nr_samples > 1 ||
+       util_format_get_blocksize(src_format) !=
+          util_format_get_blocksize(info->src.resource->format) ||
+       util_format_get_blocksize(dst_format) !=
+          util_format_get_blocksize(info->dst.resource->format) ||
+       util_format_is_compressed(src_format) ||
+       util_format_is_compressed(dst_format) ||
+       util_format_is_depth_or_stencil(src_format) ||
+       util_format_is_depth_or_stencil(dst_format) ||
+       util_format_is_pure_integer(src_format) !=
+          util_format_is_pure_integer(dst_format) ||
+       util_format_is_srgb(src_format) || util_format_is_srgb(dst_format) ||
+       !width || !height || src_box->depth != 1 || dst_box->depth != 1 ||
+       dst_box->width != (int)width || dst_box->height != (int)height)
+      return false;
+
+   if (info->render_condition_enable &&
+       !softpipe_check_render_cond(wvr->softpipe))
+      return true;
+
+   if (flip_x) {
+      src_map_box.x += src_map_box.width;
+      src_map_box.width = width;
+   }
+   if (flip_y) {
+      src_map_box.y += src_map_box.height;
+      src_map_box.height = height;
+   }
+   src = pipe->texture_map(pipe, info->src.resource, info->src.level,
+                           PIPE_MAP_READ, &src_map_box, &src_transfer);
+   if (!src)
+      return false;
+   dst = pipe->texture_map(pipe, info->dst.resource, info->dst.level,
+                           PIPE_MAP_WRITE, dst_box, &dst_transfer);
+   if (!dst) {
+      pipe->texture_unmap(pipe, src_transfer);
+      return false;
+   }
+   for (unsigned y = 0; translated && y < height; y++) {
+      const unsigned src_y = flip_y ? height - 1u - y : y;
+
+      if (!flip_x) {
+         translated = util_format_translate(
+            dst_format, dst, dst_transfer->stride, 0, y,
+            src_format, src, src_transfer->stride, 0, src_y, width, 1);
+         continue;
+      }
+      for (unsigned x = 0; translated && x < width; x++)
+         translated = util_format_translate(
+            dst_format, dst, dst_transfer->stride, x, y,
+            src_format, src, src_transfer->stride, width - 1u - x, src_y,
+            1, 1);
+   }
+   pipe->texture_unmap(pipe, dst_transfer);
+   pipe->texture_unmap(pipe, src_transfer);
+   return translated;
+}
+
 static bool
 wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
                             const struct pipe_blit_info *info)
@@ -21479,6 +21576,12 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
       wildcat_vbuf_invalidate_native_depth(wvr, info->dst.resource);
       wildcat_vbuf_invalidate_native_stencil(wvr, info->dst.resource);
+      return;
+   }
+   /* The write map keeps any resident view and notes its rows, so only the
+    * hardware colour copy of the destination needs dropping. */
+   if (wildcat_translate_color_blit(pipe, wvr, info)) {
+      wildcat_vbuf_invalidate_native_color(wvr, info->dst.resource);
       return;
    }
 
