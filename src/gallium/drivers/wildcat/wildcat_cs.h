@@ -284,6 +284,9 @@ struct wildcat_cs {
    bool two_unit_mipmap_supported;
    /* ABI 1.95: a mip chain on a 3D texture (DRM_WILDCAT_FEATURE2_MIPMAP_3D). */
    bool mipmap_3d_supported;
+   /* ABI 1.96: the LOD bias in the target-mode word
+    * (DRM_WILDCAT_FEATURE2_LOD_BIAS). */
+   bool lod_bias_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -759,6 +762,8 @@ void wildcat_cs_bind_texture_levels(struct wildcat_cs *cs, uint32_t unit,
                                     uint32_t levels,
                                     const uint32_t *level_address,
                                     float min_lod, float max_lod);
+void wildcat_cs_bind_texture_lod_bias(struct wildcat_cs *cs, uint32_t unit,
+                                      float bias);
 
 /* Turn one unit off for subsequent draws (keeps every allocation).  Turning
  * unit 0 off turns unit 1 off with it: unit 1 alone is not a state this driver
