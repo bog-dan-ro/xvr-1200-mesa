@@ -474,6 +474,20 @@ struct wildcat_texenv_program {
    /* ABI 1.93: env_mode WC3C_TEXENV_COMBINE's combiner state
     * (wildcat_vbuf_texenv_combine_program). */
    struct wc3c_tex_combine combine;
+   /* The constant st/mesa folded a glTexCoord set outside glBegin into, else
+    * -1; see wildcat_vbuf_texenv_coord_ok. */
+   int coord_const_slot;
+};
+
+/* What the two-unit readers hand the sync beyond the two modes: each unit's
+ * base format and GL_TEXTURE_ENV_COLOR slot, and unit 1's combiner when it
+ * is WC3C_TEXENV_COMBINE (wildcat_vbuf_two_unit_env_program). */
+struct wildcat_two_unit_env {
+   uint32_t base_format[2];
+   int env_color_slot[2];
+   /* The constant st/mesa folded a constant glColor into, else -1. */
+   int primary_color_slot;
+   struct wc3c_tex_combine combine1;
 };
 
 /*
@@ -504,6 +518,9 @@ struct wc_fs_memo {
          uint32_t env_mode[2];	/* WC3C_TEXENV_* per hardware unit */
          int rgb_slot;	/* >= 0: the REPLACE form's folded rgb */
          int alpha_slot;	/* >= 0: the REPLACE form's folded alpha */
+         /* ABI 1.93: both units' base formats, environment colour slots
+          * and unit 1's combiner (wildcat_vbuf_two_unit_env_program). */
+         struct wildcat_two_unit_env env;
       } two_unit;
       struct wildcat_fog_program fog;
    } u;
@@ -1180,8 +1197,10 @@ static struct {
    /* ABI 1.92: uploads made in a native class narrower than RGBA8 (by
     * DRM_WILDCAT_TEX_FORMAT_*), the bytes they sent, and what the same texels
     * would have been as RGBA8. */
-   /* ABI 1.93: programs read as GL_COMBINE (per shader variant). */
+   /* ABI 1.93: programs read as GL_COMBINE, and two-sampler programs read
+    * the same way (per shader variant). */
    unsigned texenv_combine_reads;
+   unsigned texenv_two_unit_reads;
    unsigned tex_class_uploads;
    unsigned tex_class_format_uploads[8];
    uint64_t tex_class_bytes;
@@ -1392,9 +1411,12 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
-      if (wildcat_drops.texenv_combine_reads)
-         mesa_logw("wildcat: %u fragment programs read as GL_COMBINE\n",
-                   wildcat_drops.texenv_combine_reads);
+      if (wildcat_drops.texenv_combine_reads ||
+          wildcat_drops.texenv_two_unit_reads)
+         mesa_logw("wildcat: %u fragment programs read as GL_COMBINE, %u "
+                   "two-unit programs read by what they compute\n",
+                   wildcat_drops.texenv_combine_reads,
+                   wildcat_drops.texenv_two_unit_reads);
       if (wildcat_drops.tex_blocks_peak)
          mesa_logw("wildcat: texture memory: peak %.2f MiB held (%llu "
                    "blocks of 2 KiB)\n",
@@ -7982,18 +8004,113 @@ struct wc_fs_eval_program {
    int color_input;		/* IN index of COLOR[0], -1 none */
    unsigned color_output;	/* OUT index of COLOR[0] */
    uint32_t const_read;		/* CONST[0] slots read */
+   /* The IN each sampler's coordinate comes from -- directly, or through one
+    * MOV into the temporary the sample reads -- else -1; or the CONST[0] slot
+    * a coordinate st/mesa folded comes from, else -1 (wc_fs_eval_coord). */
+   int coord_input[2];
+   int coord_const[2];
 };
 
-/* The program's inputs for one evaluation. */
+/* The program's inputs for one evaluation; texel[s] is what sampler s
+ * returns. */
 struct wc_fs_eval_in {
-   float texel[4];
+   float texel[2][4];
    float color[4];
    float konst[WC_FS_EVAL_CONSTS][4];
 };
 
+/*
+ * Where a sample instruction's coordinate comes from: an IN (*input) or, for
+ * a 2D sample, a constant st/mesa folded a glTexCoord set outside glBegin
+ * into (*konst).  The evaluator never looks at a coordinate -- the texel is an
+ * input of its own -- so the coordinate the hardware is given, the vertex
+ * texcoord feeding that IN, must be exactly what the program samples at:
+ * every component the sample uses (x, y, and w for a projective one; z too in
+ * 3D and on a cube) must be that component of one IN or CONST, read directly
+ * or through the latest MOV into the temporary.  That is every form st/mesa
+ * writes -- IN.xyxw moved for a 2D TXP, IN itself for 3D, IN.xyzz for a cube,
+ * IN for its own blits -- and a swizzled or computed coordinate fails closed.
+ * Other targets (1D, rectangles, arrays, shadow) are left to the shape
+ * readers.
+ */
+static bool
+wc_fs_eval_coord(const struct wc_fs_eval_program *p,
+                 const struct wc_fs_eval_inst *in,
+                 const struct tgsi_full_instruction *fi,
+                 int *input, int *konst)
+{
+   const struct wc_fs_eval_src *c = &in->src[0];
+   const struct wc_fs_eval_inst *mov = NULL;
+   unsigned used, file;
+   int index;
+
+   *input = *konst = -1;
+   if (in->nsrc != 2 || in->src[1].file != TGSI_FILE_SAMPLER ||
+       in->src[1].index >= 2u || in->saturate || !fi->Instruction.Texture ||
+       fi->Texture.NumOffsets || c->negate || c->absolute)
+      return false;
+   switch (fi->Texture.Texture) {
+   case TGSI_TEXTURE_2D:
+      used = TGSI_WRITEMASK_XY;
+      break;
+   case TGSI_TEXTURE_3D:
+      used = TGSI_WRITEMASK_XYZ;
+      break;
+   case TGSI_TEXTURE_CUBE:
+      if (in->opcode == TGSI_OPCODE_TXP)
+         return false;
+      used = TGSI_WRITEMASK_XYZ;
+      break;
+   default:
+      return false;
+   }
+   if (in->opcode == TGSI_OPCODE_TXP)
+      used |= TGSI_WRITEMASK_W;
+   if (c->file == TGSI_FILE_TEMPORARY) {
+      /* The instruction itself is p->inst[p->ninst - 1]. */
+      for (unsigned j = p->ninst - 1; j-- > 0;)
+         if (p->inst[j].dst_file == TGSI_FILE_TEMPORARY &&
+             p->inst[j].dst_index == c->index) {
+            mov = &p->inst[j];
+            break;
+         }
+      if (!mov || mov->opcode != TGSI_OPCODE_MOV || mov->saturate ||
+          mov->src[0].negate || mov->src[0].absolute)
+         return false;
+      file = mov->src[0].file;
+      index = (int)mov->src[0].index;
+   } else {
+      file = c->file;
+      index = (int)c->index;
+   }
+   for (unsigned k = 0; k < 4; k++) {
+      unsigned from = c->swizzle[k];
+
+      if (!(used & (1u << k)))
+         continue;
+      if (mov) {
+         if (!(mov->write_mask & (1u << from)))
+            return false;
+         from = mov->src[0].swizzle[from];
+      }
+      if (from != k)
+         return false;
+   }
+   if (file == TGSI_FILE_INPUT)
+      *input = index;
+   else if (file == TGSI_FILE_CONSTANT &&
+            fi->Texture.Texture == TGSI_TEXTURE_2D)
+      *konst = index;
+   else
+      return false;
+   return true;
+}
+
+/* `samplers` is the exact samplers_declared mask the program must have; it
+ * may sample each of them at most once. */
 static bool
 wc_fs_eval_decode(const struct sp_fragment_shader_variant *fs,
-                  unsigned texture_unit, struct wc_fs_eval_program *p)
+                  unsigned samplers, struct wc_fs_eval_program *p)
 {
    const struct tgsi_shader_info *info = &fs->info;
    struct tgsi_parse_context parse;
@@ -8002,15 +8119,19 @@ wc_fs_eval_decode(const struct sp_fragment_shader_variant *fs,
 
    memset(p, 0, sizeof(*p));
    p->color_input = -1;
+   p->coord_input[0] = p->coord_input[1] = -1;
+   p->coord_const[0] = p->coord_const[1] = -1;
    if (info->processor != MESA_SHADER_FRAGMENT || info->num_outputs != 1 ||
        info->output_semantic_name[0] != TGSI_SEMANTIC_COLOR ||
-       info->samplers_declared != (1u << texture_unit) ||
+       !samplers || (samplers & ~3u) ||
+       info->samplers_declared != samplers ||
        info->uses_kill || info->writes_z ||
        (info->const_buffers_declared & ~1u) ||
-       /* None: the sampler is declared and bound, but no source names the
-        * texture -- a combiner of the primary colour and the constant. */
+       /* Fewer is fine: a declared and bound sampler no source names -- a
+        * combiner of the primary colour and the constant. */
        info->opcode_count[TGSI_OPCODE_TEX] +
-          info->opcode_count[TGSI_OPCODE_TXP] > 1 ||
+          info->opcode_count[TGSI_OPCODE_TXP] >
+          (unsigned)util_bitcount(samplers) ||
        info->num_instructions > WC_FS_EVAL_INSTS)
       return false;
    for (unsigned i = 0; i < info->num_inputs; i++) {
@@ -8116,6 +8237,17 @@ wc_fs_eval_decode(const struct sp_fragment_shader_variant *fs,
                      e->file != TGSI_FILE_SAMPLER &&
                      e->file != TGSI_FILE_SAMPLER_VIEW)
                ok = false;
+         }
+         if (in->opcode == TGSI_OPCODE_TEX || in->opcode == TGSI_OPCODE_TXP) {
+            const unsigned s = in->src[1].index & 1u;
+            int input = -1, konst = -1;
+
+            /* Each sampler is sampled at most once. */
+            if (p->coord_input[s] >= 0 || p->coord_const[s] >= 0 ||
+                !wc_fs_eval_coord(p, in, fi, &input, &konst))
+               ok = false;
+            p->coord_input[s] = input;
+            p->coord_const[s] = konst;
          }
       }
    }
@@ -8230,7 +8362,9 @@ wc_fs_eval_run(const struct wc_fs_eval_program *p,
          case TGSI_OPCODE_MAX: r[k] = MAX2(a[k], b[k]); break;
          case TGSI_OPCODE_MIN: r[k] = MIN2(a[k], b[k]); break;
          case TGSI_OPCODE_TEX:
-         case TGSI_OPCODE_TXP: r[k] = in->texel[k]; break;
+         case TGSI_OPCODE_TXP:
+            r[k] = in->texel[ins->src[1].index & 1u][k];
+            break;
          default: r[k] = 0.0f; break;
          }
          if (ins->saturate)
@@ -8268,13 +8402,24 @@ wc_fs_eval_vectors(struct wc_fs_eval_in v[WC_FS_EVAL_VECTORS],
    }
 }
 
+/*
+ * What a stage's sources hold on one input vector: GL_PREVIOUS, the primary
+ * colour, the stage's GL_CONSTANT and its own texture.  On unit 0 the first two
+ * are the same colour; on unit 1 GL_PREVIOUS is unit 0's result.
+ */
+struct wc_combine_vals {
+   float prev[4], primary[4], konst[4], tex[4];
+};
+
 /* One argument of a combiner function, as GL defines it. */
 static void
-wc_combine_arg(unsigned source, unsigned operand, const float tex[4],
-               const float col[4], const float k[4], float out[4])
+wc_combine_arg(unsigned source, unsigned operand,
+               const struct wc_combine_vals *in, float out[4])
 {
-   const float *s = source == WC3C_COMBINE_SRC_TEXTURE0 ? tex :
-                    source == WC3C_COMBINE_SRC_CONSTANT ? k : col;
+   const float *s = source >= WC3C_COMBINE_SRC_TEXTURE0 ? in->tex :
+                    source == WC3C_COMBINE_SRC_CONSTANT ? in->konst :
+                    source == WC3C_COMBINE_SRC_PRIMARY ? in->primary :
+                    in->prev;
 
    for (unsigned c = 0; c < 4; c++) {
       switch (operand) {
@@ -8326,8 +8471,7 @@ wc_combine_nargs(unsigned func)
  */
 static bool
 wc_combine_search(bool alpha, unsigned nsources, const unsigned *sources,
-                  const float tex[][4], const float col[][4],
-                  const float k[][4], const float want[][4],
+                  const struct wc_combine_vals *vals, const float want[][4],
                   struct wc3c_tex_combine *out)
 {
    static const unsigned scales[3] = { 1u, 2u, 4u };
@@ -8377,7 +8521,7 @@ wc_combine_search(bool alpha, unsigned nsources, const unsigned *sources,
                float a[3][4];
 
                for (unsigned i = 0; i < nargs; i++)
-                  wc_combine_arg(src[i], op[i], tex[v], col[v], k[v], a[i]);
+                  wc_combine_arg(src[i], op[i], &vals[v], a[i]);
                /* GL_DOT3_RGBA writes alpha too: its RGB search checks all
                 * four channels. */
                for (unsigned c = c0;
@@ -8431,6 +8575,7 @@ wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
    struct wc_fs_eval_in v[WC_FS_EVAL_VECTORS];
    float tex[WC_FS_EVAL_VECTORS][4], col[WC_FS_EVAL_VECTORS][4];
    float k[WC_FS_EVAL_VECTORS][4], want[WC_FS_EVAL_VECTORS][4];
+   struct wc_combine_vals vals[WC_FS_EVAL_VECTORS];
    int slots[2] = { -1, -1 };
    unsigned nslots = 0;
    bool ok = false;
@@ -8440,7 +8585,11 @@ wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
    p = calloc(1, sizeof(*p));
    if (!p)
       return false;
-   if (!wc_fs_eval_decode(fs, texture_unit, p))
+   /* The sync gives the unit the vertex texcoord of its own index. */
+   if (!wc_fs_eval_decode(fs, 1u << texture_unit, p) ||
+       (p->coord_input[texture_unit & 1u] >= 0 &&
+        fs->info.input_semantic_index[p->coord_input[texture_unit & 1u]] !=
+           texture_unit))
       goto out;
    for (unsigned s = 0; s < WC_FS_EVAL_CONSTS; s++)
       if (p->const_read & (1u << s)) {
@@ -8449,6 +8598,12 @@ wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
          slots[nslots++] = (int)s;
       }
    wc_fs_eval_vectors(v, tex, col, k);
+   for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+      memcpy(vals[i].prev, col[i], sizeof(col[i]));
+      memcpy(vals[i].primary, col[i], sizeof(col[i]));
+      memcpy(vals[i].konst, k[i], sizeof(k[i]));
+      memcpy(vals[i].tex, tex[i], sizeof(tex[i]));
+   }
    /* Assignment a: slot[a] is the environment colour, the other (if any) the
     * folded primary colour.  With no colour input and one slot, that slot may
     * be either. */
@@ -8481,7 +8636,7 @@ wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
          if (primary_in_const && !lone_primary)
             continue;
          for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
-            memcpy(v[i].texel, tex[i], sizeof(tex[i]));
+            memcpy(v[i].texel[texture_unit & 1u], tex[i], sizeof(tex[i]));
             memcpy(v[i].color, col[i], sizeof(col[i]));
             if (lone_primary)
                memcpy(v[i].konst[slots[0]], col[i], sizeof(col[i]));
@@ -8492,17 +8647,18 @@ wildcat_vbuf_texenv_combine_program(const struct sp_fragment_shader_variant *fs,
             wc_fs_eval_run(p, &v[i], want[i]);
          }
          if (!wc_combine_search(false, (k_slot >= 0 && !lone_primary) ? 3u :
-                                2u, sources, tex, col, k, want, &c))
+                                2u, sources, vals, want, &c))
             continue;
          if (c.rgb_func != WC3C_COMBINE_DOT3_RGBA &&
              !wc_combine_search(true, (k_slot >= 0 && !lone_primary) ? 3u :
-                                2u, sources, tex, col, k, want, &c))
+                                2u, sources, vals, want, &c))
             continue;
          out->env_mode = WC3C_TEXENV_COMBINE;
          out->base_format = WC3C_TEX_BASE_RGBA;
          out->env_color_slot = lone_primary ? -1 : k_slot;
          out->primary_color_slot = lone_primary ? slots[0] : c_slot;
          out->combine = c;
+         out->coord_const_slot = p->coord_const[texture_unit & 1u];
          ok = true;
       }
    }
@@ -8535,6 +8691,8 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
       return false;
    if (!hit) {
       m->ok = wildcat_vbuf_texenv_program(fs, texture_unit, &m->u.texenv);
+      /* The shape readers take an IN coordinate only. */
+      m->u.texenv.coord_const_slot = -1;
       /* A kernel before ABI 1.68 refuses the GL_ADD triples outright, and one
        * before 1.71 the GL_DECAL RGBA triple. */
       if (m->ok && m->u.texenv.env_mode == WC3C_TEXENV_ADD &&
@@ -8557,12 +8715,222 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
    return m->ok;
 }
 
+/*
+ * GL 1.3 table 3.21 for one unit of a fixed environment: `mode` a WC3C_TEXENV_
+ * fixed mode, `base` WC3C_TEX_BASE_ALPHA, _RGB, _RGBA or _INTENSITY.  These
+ * are the vendor matrix's own classes (section 11.10.2): LUMINANCE draws the
+ * RGB equations and LUMINANCE_ALPHA the RGBA ones, the texel being expanded to
+ * RGBA already.  `p` is the previous colour, `t` the texel, `k` the unit's
+ * GL_TEXTURE_ENV_COLOR.
+ */
+static void
+wc_texenv_eval(uint32_t mode, uint32_t base, const float p[4],
+               const float t[4], const float k[4], float o[4])
+{
+   const bool rgb = base != WC3C_TEX_BASE_ALPHA;
+   const bool a = base != WC3C_TEX_BASE_RGB;
+   const bool i = base == WC3C_TEX_BASE_INTENSITY;
+
+   for (unsigned c = 0; c < 3; c++) {
+      switch (mode) {
+      case WC3C_TEXENV_REPLACE: o[c] = rgb ? t[c] : p[c]; break;
+      case WC3C_TEXENV_MODULATE: o[c] = rgb ? p[c] * t[c] : p[c]; break;
+      case WC3C_TEXENV_ADD:
+         o[c] = rgb ? CLAMP(p[c] + t[c], 0.0f, 1.0f) : p[c];
+         break;
+      case WC3C_TEXENV_BLEND:
+         o[c] = rgb ? p[c] * (1.0f - t[c]) + k[c] * t[c] : p[c];
+         break;
+      default:		/* GL_DECAL, over RGB or RGBA only */
+         o[c] = a ? p[c] * (1.0f - t[3]) + t[c] * t[3] : t[c];
+         break;
+      }
+   }
+   switch (mode) {
+   case WC3C_TEXENV_REPLACE: o[3] = a ? t[3] : p[3]; break;
+   case WC3C_TEXENV_ADD:
+      o[3] = i ? CLAMP(p[3] + t[3], 0.0f, 1.0f) : a ? p[3] * t[3] : p[3];
+      break;
+   case WC3C_TEXENV_BLEND:
+      o[3] = i ? p[3] * (1.0f - t[3]) + k[3] * t[3] : a ? p[3] * t[3] : p[3];
+      break;
+   case WC3C_TEXENV_DECAL: o[3] = p[3]; break;
+   default: o[3] = a ? p[3] * t[3] : p[3]; break;	/* GL_MODULATE */
+   }
+}
+
+/*
+ * ABI 1.93: a two-sampler program, read by what it computes.
+ *
+ * Unit 0 is searched over the vendor's fixed environments -- each (mode, base
+ * format class) pair its matrix has a distinct triple for -- and, for each,
+ * unit 1 over every GL_COMBINE configuration, with GL_PREVIOUS on unit 1 being
+ * unit 0's result on the same input vector.  Unit 1's fixed environments are
+ * among those configurations (the host oracle checks the fixed triples are
+ * COMBINE words), so a two-unit GL_BLEND, ADD, DECAL or REPLACE, a COMBINE on
+ * unit 1 beside a fixed unit 0 -- Quake II's overbright lightmap, a detail
+ * texture's ADD_SIGNED -- are all one search.  The constants the program reads
+ * are the two units' environment colours and, with no colour input, the
+ * primary colour st/mesa folded a constant glColor into; every assignment is
+ * tried.  A sampler the program never samples -- a unit 1 that replaces
+ * whatever unit 0 made -- takes the other unit's coordinate.
+ */
+static bool
+wildcat_vbuf_two_unit_env_program(const struct wildcat_cs *cs,
+                                  const struct sp_fragment_shader_variant *fs,
+                                  unsigned coord_input[2],
+                                  uint32_t env_mode[2],
+                                  struct wildcat_two_unit_env *out)
+{
+   static const struct {
+      uint32_t mode, base;
+   } unit0[] = {
+      { WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGBA },
+      { WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_RGB },
+      { WC3C_TEXENV_MODULATE, WC3C_TEX_BASE_ALPHA },
+      { WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_RGBA },
+      { WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_RGB },
+      { WC3C_TEXENV_REPLACE, WC3C_TEX_BASE_ALPHA },
+      { WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGBA },
+      { WC3C_TEXENV_ADD, WC3C_TEX_BASE_RGB },
+      { WC3C_TEXENV_ADD, WC3C_TEX_BASE_INTENSITY },
+      { WC3C_TEXENV_DECAL, WC3C_TEX_BASE_RGBA },
+      { WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGBA },
+      { WC3C_TEXENV_BLEND, WC3C_TEX_BASE_RGB },
+      { WC3C_TEXENV_BLEND, WC3C_TEX_BASE_INTENSITY },
+   };
+   struct wc_fs_eval_program *p;
+   struct wc_fs_eval_in v[WC_FS_EVAL_VECTORS];
+   float tex[WC_FS_EVAL_VECTORS][4], col[WC_FS_EVAL_VECTORS][4];
+   float k[WC_FS_EVAL_VECTORS][4], tex1[WC_FS_EVAL_VECTORS][4];
+   float k1[WC_FS_EVAL_VECTORS][4], want[WC_FS_EVAL_VECTORS][4];
+   struct wc_combine_vals vals[WC_FS_EVAL_VECTORS];
+   int slots[3] = { -1, -1, -1 };
+   unsigned nslots = 0, nassign = 1;
+   bool ok = false;
+
+   if (!fs || !fs->tokens || !cs->texenv_combine_supported)
+      return false;
+   p = calloc(1, sizeof(*p));
+   if (!p)
+      return false;
+   /* A folded coordinate would need its own draw-time check per unit. */
+   if (!wc_fs_eval_decode(fs, 3u, p) ||
+       p->coord_const[0] >= 0 || p->coord_const[1] >= 0 ||
+       (p->coord_input[0] < 0 && p->coord_input[1] < 0))
+      goto out;
+   for (unsigned u = 0; u < 2; u++)
+      if (p->coord_input[u] < 0)
+         p->coord_input[u] = p->coord_input[u ^ 1u];
+   for (unsigned s = 0; s < WC_FS_EVAL_CONSTS; s++)
+      if (p->const_read & (1u << s)) {
+         if (nslots == 3)
+            goto out;
+         slots[nslots++] = (int)s;
+         nassign *= 3u;
+      }
+   wc_fs_eval_vectors(v, tex, col, k);
+   /* A second texel and constant, unrelated to the first: rotate the
+    * channels of other vectors' values. */
+   for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+      const unsigned j = (i + 5u) % WC_FS_EVAL_VECTORS;
+
+      for (unsigned c = 0; c < 4; c++) {
+         tex1[i][c] = k[j][(c + 1u) & 3u];
+         k1[i][c] = tex[j][(c + 2u) & 3u];
+      }
+   }
+   /* Assignment a, base 3 per slot: the slot is unit 0's colour (0), unit
+    * 1's (1) or the folded primary colour (2), each role at most once. */
+   for (unsigned a = 0; a < nassign && !ok; a++) {
+      int role_slot[3] = { -1, -1, -1 };
+      const int *k_slot = role_slot;
+      bool clash = false;
+
+      for (unsigned s = 0, rest = a; s < nslots; s++, rest /= 3u) {
+         const unsigned role = rest % 3u;
+
+         clash |= role_slot[role] >= 0;
+         role_slot[role] = slots[s];
+      }
+      if (clash || (role_slot[2] >= 0 && p->color_input >= 0))
+         continue;
+      for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+         memcpy(v[i].texel[0], tex[i], sizeof(tex[i]));
+         memcpy(v[i].texel[1], tex1[i], sizeof(tex1[i]));
+         memcpy(v[i].color, col[i], sizeof(col[i]));
+         if (k_slot[0] >= 0)
+            memcpy(v[i].konst[k_slot[0]], k[i], sizeof(k[i]));
+         if (k_slot[1] >= 0)
+            memcpy(v[i].konst[k_slot[1]], k1[i], sizeof(k1[i]));
+         if (role_slot[2] >= 0)
+            memcpy(v[i].konst[role_slot[2]], col[i], sizeof(col[i]));
+         wc_fs_eval_run(p, &v[i], want[i]);
+      }
+      for (unsigned c0 = 0; c0 < ARRAY_SIZE(unit0) && !ok; c0++) {
+         const unsigned sources[4] = {
+            WC3C_COMBINE_SRC_TEXTURE1, WC3C_COMBINE_SRC_PREVIOUS,
+            WC3C_COMBINE_SRC_PRIMARY, WC3C_COMBINE_SRC_CONSTANT,
+         };
+         struct wc3c_tex_combine c = {
+            .rgb_source = { WC3C_COMBINE_SRC_TEXTURE1,
+                            WC3C_COMBINE_SRC_PREVIOUS,
+                            WC3C_COMBINE_SRC_CONSTANT },
+            .alpha_source = { WC3C_COMBINE_SRC_TEXTURE1,
+                              WC3C_COMBINE_SRC_PREVIOUS,
+                              WC3C_COMBINE_SRC_CONSTANT },
+            .rgb_operand = { WC3C_COMBINE_OP_COLOR, WC3C_COMBINE_OP_COLOR,
+                             WC3C_COMBINE_OP_ALPHA },
+            .alpha_operand = { WC3C_COMBINE_OP_ALPHA, WC3C_COMBINE_OP_ALPHA,
+                               WC3C_COMBINE_OP_ALPHA },
+            .rgb_scale = 1, .alpha_scale = 1,
+         };
+         const uint32_t mode = unit0[c0].mode;
+
+         if ((mode == WC3C_TEXENV_BLEND &&
+              (k_slot[0] < 0 || !cs->texenv_color_supported)) ||
+             (mode == WC3C_TEXENV_ADD && !cs->texenv_add_supported) ||
+             (mode == WC3C_TEXENV_DECAL && !cs->texenv_decal_supported))
+            continue;
+         for (unsigned i = 0; i < WC_FS_EVAL_VECTORS; i++) {
+            wc_texenv_eval(mode, unit0[c0].base, col[i], tex[i], k[i],
+                           vals[i].prev);
+            memcpy(vals[i].primary, col[i], sizeof(col[i]));
+            memcpy(vals[i].konst, k1[i], sizeof(k1[i]));
+            memcpy(vals[i].tex, tex1[i], sizeof(tex1[i]));
+         }
+         if (!wc_combine_search(false, k_slot[1] >= 0 ? 4u : 3u, sources,
+                                vals, want, &c))
+            continue;
+         if (c.rgb_func != WC3C_COMBINE_DOT3_RGBA &&
+             !wc_combine_search(true, k_slot[1] >= 0 ? 4u : 3u, sources,
+                                vals, want, &c))
+            continue;
+         env_mode[0] = mode;
+         env_mode[1] = WC3C_TEXENV_COMBINE;
+         out->base_format[0] = unit0[c0].base;
+         out->base_format[1] = WC3C_TEX_BASE_RGBA;
+         out->env_color_slot[0] = mode == WC3C_TEXENV_BLEND ? k_slot[0] : -1;
+         out->env_color_slot[1] = k_slot[1];
+         out->primary_color_slot = role_slot[2];
+         out->combine1 = c;
+         coord_input[0] = (unsigned)p->coord_input[0];
+         coord_input[1] = (unsigned)p->coord_input[1];
+         ok = true;
+      }
+   }
+out:
+   free(p);
+   return ok;
+}
+
 static bool
 wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
                                     const struct sp_fragment_shader_variant *fs,
                                     unsigned coord_input[2], bool base_rgb[2],
                                     uint32_t env_mode[2],
-                                    int *rgb_slot, int *alpha_slot)
+                                    int *rgb_slot, int *alpha_slot,
+                                    struct wildcat_two_unit_env *env)
 {
    bool hit;
    struct wc_fs_memo *m = wildcat_vbuf_fs_memo(wvr, fs, WC_FS_MEMO_TWO_UNIT,
@@ -8608,6 +8976,24 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
          m->u.two_unit.env_mode[1] = WC3C_TEXENV_ADD;
          m->ok = true;
       }
+      for (unsigned u = 0; m->ok && u < 2; u++) {
+         m->u.two_unit.env.base_format[u] = m->u.two_unit.base_rgb[u] ?
+            WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA;
+         m->u.two_unit.env.env_color_slot[u] = -1;
+      }
+      m->u.two_unit.env.primary_color_slot = -1;
+      /* ABI 1.93: no shape matched -- read it by what it computes. */
+      if (!m->ok && wildcat_texenv_combine_enabled() &&
+          wildcat_vbuf_two_unit_env_program(&wvr->cs, fs,
+                                            m->u.two_unit.coord_input,
+                                            m->u.two_unit.env_mode,
+                                            &m->u.two_unit.env)) {
+         m->u.two_unit.base_rgb[0] =
+            m->u.two_unit.env.base_format[0] == WC3C_TEX_BASE_RGB;
+         m->u.two_unit.base_rgb[1] = false;
+         m->ok = true;
+         wildcat_drops.texenv_two_unit_reads++;
+      }
    }
    if (m->ok) {
       coord_input[0] = m->u.two_unit.coord_input[0];
@@ -8618,6 +9004,8 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
       env_mode[1] = m->u.two_unit.env_mode[1];
       *rgb_slot = m->u.two_unit.rgb_slot;
       *alpha_slot = m->u.two_unit.alpha_slot;
+      if (env)
+         *env = m->u.two_unit.env;
    }
    return m->ok;
 }
@@ -9698,6 +10086,29 @@ wildcat_vbuf_dump_rejected_fs(const struct sp_fragment_shader_variant *fs,
  * GL_REPLACE RGB program instead, and the vendor's arm has words for nothing
  * else.  Over any other base format the program diverts.
  */
+/*
+ * A unit with no texcoord varying is sent s = t = 0 (q = 1) by both vertex
+ * paths, so a coordinate st/mesa folded into a constant is drawn natively only
+ * while that constant samples there too.  It is read per draw: the constant
+ * changes without the program changing.
+ */
+static bool
+wildcat_vbuf_texenv_coord_ok(const struct softpipe_context *sp,
+                             const struct wildcat_texenv_program *prog)
+{
+   const struct tgsi_exec_consts_info *ci =
+      &sp->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   const float *c;
+
+   if (prog->coord_const_slot < 0)
+      return true;
+   if (!ci->ptr ||
+       ci->size < (unsigned)(prog->coord_const_slot + 1) * 4 * sizeof(float))
+      return false;
+   c = (const float *)ci->ptr + prog->coord_const_slot * 4;
+   return c[0] == 0.0f && c[1] == 0.0f && c[3] != 0.0f;
+}
+
 static bool
 wildcat_vbuf_decal_view_ok(struct softpipe_context *sp, unsigned unit)
 {
@@ -9778,7 +10189,8 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
          if (wildcat_vbuf_texenv_program_memo(wvr, sp->fs_variant, mask == 2u,
                                               &gate_prog) &&
              (!gate_prog.base_format_from_view ||
-              wildcat_vbuf_decal_view_ok(sp, mask == 2u)))
+              wildcat_vbuf_decal_view_ok(sp, mask == 2u)) &&
+             wildcat_vbuf_texenv_coord_ok(sp, &gate_prog))
             return false;
       }
       if (wildcat_vbuf_fs_uses_fog(sp))
@@ -9794,7 +10206,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
        wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant, coord_input,
                                            base_format_rgb, env_mode,
                                            &two_unit_rgb_slot,
-                                           &two_unit_alpha_slot) &&
+                                           &two_unit_alpha_slot, NULL) &&
        wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot))
       return false;		/* a recognized two-unit form */
    /*
@@ -9819,6 +10231,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
    bool base_format_rgb[2] = { false, false };
    uint32_t unit_env_mode[2] = { WC3C_TEXENV_MODULATE, WC3C_TEXENV_MODULATE };
    int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
+   struct wildcat_two_unit_env two_unit_env;
 
    wvr->bitmap_mask = false;
    wvr->texture_units = 0;
@@ -9838,7 +10251,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                                                    base_format_rgb,
                                                    unit_env_mode,
                                                    &two_unit_rgb_slot,
-                                                   &two_unit_alpha_slot) &&
+                                                   &two_unit_alpha_slot,
+                                                   &two_unit_env) &&
                wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot);
    if (!sp->fs_variant || (mask != 1 && mask != 2 && !two_units)) {
       /*
@@ -9875,9 +10289,9 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
 
    if (two_units) {
       uint32_t unit_base_format[2] = {
-         base_format_rgb[0] ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA,
-         base_format_rgb[1] ? WC3C_TEX_BASE_RGB : WC3C_TEX_BASE_RGBA,
+         two_unit_env.base_format[0], two_unit_env.base_format[1],
       };
+      uint32_t unit_env_color[2] = { 0u, 0u };
 
       /*
        * Each unit's environment and base format are what the recognizer just
@@ -9900,12 +10314,29 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          wvr->texture_unit[u] = u;
          wvr->coord_index[u] = info->input_semantic_index[in];
       }
+      /* ABI 1.93: each unit's GL_TEXTURE_ENV_COLOR, and unit 1's combiner
+       * when the program was read by what it computes. */
+      for (unsigned u = 0; u < 2; u++)
+         if (two_unit_env.env_color_slot[u] >= 0 &&
+             !wildcat_vbuf_texenv_color(wvr, two_unit_env.env_color_slot[u],
+                                        &unit_env_color[u])) {
+            wildcat_drops.untextured_draws++;
+            wildcat_cs_disable_texture(&wvr->cs);
+            return;
+         }
+      if (unit_env_mode[1] == WC3C_TEXENV_COMBINE)
+         wildcat_cs_set_texenv_combine(&wvr->cs, 1, &two_unit_env.combine1);
+      /* The folded glColor, which wildcat_vbuf_flat_color supplies as the
+       * vertex colour. */
+      wvr->texenv_primary_slot = two_unit_env.primary_color_slot;
       if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
                                           unit_env_mode[0],
-                                          &unit_base_format[0], 0u, false) ||
+                                          &unit_base_format[0],
+                                          unit_env_color[0], false) ||
           !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
                                           unit_env_mode[1],
-                                          &unit_base_format[1], 0u, false)) {
+                                          &unit_base_format[1],
+                                          unit_env_color[1], false)) {
          /* One good unit is not this program: fall back to untextured rather
           * than paint half the equation. */
          wildcat_drops.untextured_draws++;
