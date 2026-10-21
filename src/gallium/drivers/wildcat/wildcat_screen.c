@@ -200,6 +200,9 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->essl_feature_level = 0;
    caps->compute = false;
    caps->npot_textures = false;
+   caps->generate_mipmap = drm_info && drm_info->abi_major == 1 &&
+                           drm_info->abi_minor >= 99 &&
+                           wildcat_native_mode() != WILDCAT_NATIVE_OFF;
 
    /*
     * The native fragment path does not consume Gallium's shader stencil

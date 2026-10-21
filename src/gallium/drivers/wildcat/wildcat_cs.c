@@ -400,6 +400,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET) != 0;
    cs->tex_readback_large_supported =
       info->abi_major == 1 && info->abi_minor >= 98;
+   cs->mipmap_generate_supported =
+      cs->texture_supported && info->abi_major == 1 && info->abi_minor >= 99;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -751,6 +753,28 @@ wildcat_cs_tex_readback(struct wildcat_cs *cs, uint32_t address,
                    wildcat_cs_tex_format_bytes(format);
    req.target = DRM_WILDCAT_TEX_TARGET_2D;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_generate_mipmap(struct wildcat_cs *cs, uint32_t width,
+                           uint32_t height, uint32_t levels,
+                           const uint32_t *address)
+{
+   struct drm_wildcat_mipmap req = {0};
+
+   if (!cs->mipmap_generate_supported || !address ||
+       levels < 2 || levels > DRM_WILDCAT_MIPMAP_MAX_LEVELS) {
+      errno = ENOTSUP;
+      return -1;
+   }
+   if (wildcat_cs_flush(cs))
+      return -1;
+   req.size = sizeof(req);
+   req.width = width;
+   req.height = height;
+   req.levels = levels;
+   memcpy(req.address, address, levels * sizeof(*address));
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_MIPMAP, &req) ? -1 : 0;
 }
 
 static int

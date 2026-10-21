@@ -292,6 +292,8 @@ struct wildcat_cs {
    bool texcopy_target_supported;
    /* ABI 1.98: TEX_READBACK can receive a full 2048x2048 RGBA8 map. */
    bool tex_readback_large_supported;
+   /* ABI 1.99: mirrored RGBA8 level-chain generation by opcode 0x57. */
+   bool mipmap_generate_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -688,6 +690,9 @@ int wildcat_cs_texcopy_target(struct wildcat_cs *cs, uint32_t dst_address,
 int wildcat_cs_tex_readback(struct wildcat_cs *cs, uint32_t address,
                             uint32_t width, uint32_t height, uint32_t format,
                             void *texels);
+int wildcat_cs_generate_mipmap(struct wildcat_cs *cs, uint32_t width,
+                               uint32_t height, uint32_t levels,
+                               const uint32_t *address);
 
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,
