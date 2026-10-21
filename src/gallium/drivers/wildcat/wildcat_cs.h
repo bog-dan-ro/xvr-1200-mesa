@@ -287,6 +287,11 @@ struct wildcat_cs {
    /* ABI 1.96: the LOD bias in the target-mode word
     * (DRM_WILDCAT_FEATURE2_LOD_BIAS). */
    bool lod_bias_supported;
+   /* ABI 1.97: TEXCOPY from the caller's own target
+    * (DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET). */
+   bool texcopy_target_supported;
+   /* ABI 1.98: TEX_READBACK can receive a full 2048x2048 RGBA8 map. */
+   bool tex_readback_large_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -668,6 +673,21 @@ int wildcat_cs_tex_alloc(struct wildcat_cs *cs, uint32_t target,
 int wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
                        uint32_t dst_address, uint32_t tex_w, uint32_t tex_h,
                        uint32_t width, uint32_t height);
+
+/*
+ * ABI 1.97: copy a rectangle of the caller's own current target into an RGBA8
+ * texture allocation.  src_y is the top-origin row of the rectangle's top;
+ * texture row dst_y + k takes source row src_y + height - 1 - k.
+ */
+int wildcat_cs_texcopy_target(struct wildcat_cs *cs, uint32_t dst_address,
+                              uint32_t tex_w, uint32_t tex_h, uint32_t src_x,
+                              uint32_t src_y, uint32_t dst_x, uint32_t dst_y,
+                              uint32_t width, uint32_t height);
+
+/* The whole 2D map at `address`, in `format` (the engine converts). */
+int wildcat_cs_tex_readback(struct wildcat_cs *cs, uint32_t address,
+                            uint32_t width, uint32_t height, uint32_t format,
+                            void *texels);
 
 int wildcat_cs_tex_upload(struct wildcat_cs *cs, uint32_t target,
                           uint32_t address, uint32_t width, uint32_t height,

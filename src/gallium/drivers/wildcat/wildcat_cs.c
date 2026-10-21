@@ -396,6 +396,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_MIPMAP_3D) != 0;
    cs->lod_bias_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_LOD_BIAS) != 0;
+   cs->texcopy_target_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TEXCOPY_TARGET) != 0;
+   cs->tex_readback_large_supported =
+      info->abi_major == 1 && info->abi_minor >= 98;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -684,6 +688,69 @@ wildcat_cs_texcopy(struct wildcat_cs *cs, uint32_t src_gem_handle,
    req.width = width;
    req.height = height;
    return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXCOPY, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_texcopy_target(struct wildcat_cs *cs, uint32_t dst_address,
+                          uint32_t tex_w, uint32_t tex_h, uint32_t src_x,
+                          uint32_t src_y, uint32_t dst_x, uint32_t dst_y,
+                          uint32_t width, uint32_t height)
+{
+   struct drm_wildcat_texcopy req = {0};
+
+   if (!cs->texcopy_target_supported) {
+      errno = ENOTSUP;
+      return -1;
+   }
+   /* The copy reads what every queued draw wrote. */
+   if (wildcat_cs_flush(cs))
+      return -1;
+   req.size = sizeof(req);
+   req.flags = DRM_WILDCAT_TEXCOPY_FROM_TARGET;
+   req.dst_address = dst_address;
+   req.tex_width = tex_w;
+   req.tex_height = tex_h;
+   req.src_x = src_x;
+   req.src_y = src_y;
+   req.dst_x = dst_x;
+   req.dst_y = dst_y;
+   req.width = width;
+   req.height = height;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXCOPY, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_tex_readback(struct wildcat_cs *cs, uint32_t address,
+                        uint32_t width, uint32_t height, uint32_t format,
+                        void *texels)
+{
+   struct drm_wildcat_texture req;
+
+   if (!texels || !wildcat_cs_tex_format_ok(cs, format)) {
+      errno = EINVAL;
+      return -1;
+   }
+   if (!cs->tex_readback_large_supported &&
+       (uint64_t)width * height * wildcat_cs_tex_format_bytes(format) >
+          (2u << 20) - 0x300u) {
+      errno = E2BIG;
+      return -1;
+   }
+   if (wildcat_cs_flush(cs))
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = wildcat_cs_tex_req_size(cs);
+   req.op = DRM_WILDCAT_TEX_READBACK;
+   req.format = format;
+   req.width = width;
+   req.height = height;
+   req.depth = 1;
+   req.address = address;
+   req.data = (uintptr_t)texels;
+   req.data_size = (uint64_t)width * height *
+                   wildcat_cs_tex_format_bytes(format);
+   req.target = DRM_WILDCAT_TEX_TARGET_2D;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TEXTURE, &req) ? -1 : 0;
 }
 
 static int
