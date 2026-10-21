@@ -282,6 +282,8 @@ struct wildcat_cs {
    /* ABI 1.94: a mip chain on each of two units
     * (DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP). */
    bool two_unit_mipmap_supported;
+   /* ABI 1.95: a mip chain on a 3D texture (DRM_WILDCAT_FEATURE2_MIPMAP_3D). */
+   bool mipmap_3d_supported;
    struct {
       bool enabled;
       bool matrix_live;
