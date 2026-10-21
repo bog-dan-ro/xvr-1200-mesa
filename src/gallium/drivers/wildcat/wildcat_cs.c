@@ -390,6 +390,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->texenv_combine_supported =
       (features & DRM_WILDCAT_FEATURE_TEXENV_COLOR) &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TEXENV_COMBINE) != 0;
+   cs->two_unit_mipmap_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =

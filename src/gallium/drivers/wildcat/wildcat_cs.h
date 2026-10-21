@@ -279,6 +279,9 @@ struct wildcat_cs {
    bool texel_formats_supported;
    /* ABI 1.93: GL_COMBINE stage words (DRM_WILDCAT_FEATURE2_TEXENV_COMBINE). */
    bool texenv_combine_supported;
+   /* ABI 1.94: a mip chain on each of two units
+    * (DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP). */
+   bool two_unit_mipmap_supported;
    struct {
       bool enabled;
       bool matrix_live;
