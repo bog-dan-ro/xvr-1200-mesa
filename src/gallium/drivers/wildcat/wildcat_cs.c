@@ -394,6 +394,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_TWO_UNIT_MIPMAP) != 0;
    cs->mipmap_3d_supported =
       (info->features2 & DRM_WILDCAT_FEATURE2_MIPMAP_3D) != 0;
+   cs->lod_bias_supported =
+      (info->features2 & DRM_WILDCAT_FEATURE2_LOD_BIAS) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -1081,6 +1083,8 @@ wildcat_cs_bind_texture(struct wildcat_cs *cs, uint32_t unit, uint32_t target,
    tex->min_lod = 0.0f;
    tex->max_lod = 0.0f;
    memset(tex->level_address, 0, sizeof(tex->level_address));
+   /* No bias unless wildcat_cs_bind_texture_lod_bias says otherwise. */
+   tex->lod_bias = 0.0f;
    /* RGBA8 unless wildcat_cs_bind_texture_format says otherwise. */
    tex->memory_format = WC3C_TEX_MEMORY_RGBA8;
    /*
@@ -1166,6 +1170,20 @@ wildcat_cs_bind_texture_levels(struct wildcat_cs *cs, uint32_t unit,
    tex->max_lod = max_lod;
    for (i = 1; i < WC3C_TEX_MAX_LEVELS; i++)
       tex->level_address[i] = i < levels ? level_address[i] : 0u;
+}
+
+/*
+ * ABI 1.96: GL_TEXTURE_LOD_BIAS_EXT for the unit just bound; against an older
+ * kernel the field must stay zero, and the caller diverts what a bias would
+ * change.
+ */
+void
+wildcat_cs_bind_texture_lod_bias(struct wildcat_cs *cs, uint32_t unit,
+                                 float bias)
+{
+   struct wc3c_texture_state *tex = unit ? &cs->texture1 : &cs->texture;
+
+   tex->lod_bias = cs->lod_bias_supported ? bias : 0.0f;
 }
 
 void

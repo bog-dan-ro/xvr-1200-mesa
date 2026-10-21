@@ -1175,6 +1175,12 @@ static struct {
    unsigned soft_two_unit_mipmap;
    /* The same for a 3D texture without ABI 1.95. */
    unsigned soft_3d_mipmap;
+   /* A cube under a mirrored wrap: the mirror is emulated by a reflected copy
+    * and a coordinate scale, which a cube's direction vector cannot take. */
+   unsigned soft_cube_mirror;
+   /* A LOD bias without ABI 1.96, on a sampler it would change: it selects
+    * the level, and the minification/magnification switch. */
+   unsigned soft_lod_bias;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_stencil_depth_equal;
@@ -1589,6 +1595,8 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_cube_mipmap ||
        wildcat_drops.soft_two_unit_mipmap ||
        wildcat_drops.soft_3d_mipmap ||
+       wildcat_drops.soft_cube_mirror ||
+       wildcat_drops.soft_lod_bias ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_stencil_depth_equal ||
        wildcat_drops.soft_hidden_unavailable ||
@@ -1597,7 +1605,7 @@ static void wildcat_report_drops(void)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
                 "texture-program=%u cube-mipmap=%u two-unit-mipmap=%u "
-                "3d-mipmap=%u "
+                "3d-mipmap=%u cube-mirror=%u lod-bias=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
                 "hidden-unavailable=%u "
                 "sw-owned-color=%u "
@@ -1611,6 +1619,8 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_cube_mipmap,
                 wildcat_drops.soft_two_unit_mipmap,
                 wildcat_drops.soft_3d_mipmap,
+                wildcat_drops.soft_cube_mirror,
+                wildcat_drops.soft_lod_bias,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_stencil_depth_equal,
@@ -8697,6 +8707,20 @@ out:
 }
 
 /*
+ * ABI 1.96: the LOD bias on the engine.  WILDCAT_LOD_BIAS=0 leaves it out, and
+ * draws a bias would change divert, for A/B.
+ */
+static bool
+wildcat_vbuf_lod_bias(const struct wildcat_vbuf_render *wvr)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_LOD_BIAS", true);
+   return cached && wvr->cs.lod_bias_supported;
+}
+
+/*
  * ABI 1.95: a mip chain on a 3D texture.  WILDCAT_MIPMAP_3D=0 keeps the base
  * level alone, and such draws divert, for A/B.
  */
@@ -9739,6 +9763,8 @@ unsupported:
       if (allow_mipmap && entry->levels > 1u)
          wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                         entry->level_address, min_lod, max_lod);
+      if (wildcat_vbuf_lod_bias(wvr) && samp)
+         wildcat_cs_bind_texture_lod_bias(&wvr->cs, hw_unit, samp->lod_bias);
       wvr->tex_s_scale[hw_unit] = entry->s_scale;
       wvr->tex_t_scale[hw_unit] = entry->t_scale;
       wvr->tex_r_scale[hw_unit] = entry->r_scale;
@@ -10065,6 +10091,8 @@ unsupported:
    if (allow_mipmap && entry->levels > 1u)
       wildcat_cs_bind_texture_levels(&wvr->cs, hw_unit, entry->levels,
                                      entry->level_address, min_lod, max_lod);
+   if (wildcat_vbuf_lod_bias(wvr) && samp)
+      wildcat_cs_bind_texture_lod_bias(&wvr->cs, hw_unit, samp->lod_bias);
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: mip bound: entry levels=%u min_filter=%u lod %.2f..%.2f "
                 "addr0=%08x addr1=%08x addr2=%08x\n",
@@ -19355,6 +19383,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * costs an unneeded divert, never a wrong pixel.
        */
       bool cube_mipmap = false, two_unit_mipmap = false, mipmap_3d = false;
+      bool cube_mirror = false, lod_bias = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
          const struct pipe_sampler_view *cv =
@@ -19366,6 +19395,17 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
              cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
             cube_mipmap = true;
+         /* The texture sync refuses a mirrored cube, and a refused unit is
+          * drawn untextured; the draw belongs on softpipe instead. */
+         if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
+             (wildcat_vbuf_wrap_mirrored(cs->wrap_s) ||
+              wildcat_vbuf_wrap_mirrored(cs->wrap_t)))
+            cube_mirror = true;
+         if (cv && cs && cs->lod_bias != 0.0f &&
+             (cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
+              cs->min_img_filter != cs->mag_img_filter) &&
+             !wildcat_vbuf_lod_bias(wvr))
+            lod_bias = true;
          /*
           * The same trap for two units without ABI 1.94: each binds level 0
           * alone, so a minified draw would sample it under a filter GL says
@@ -19444,7 +19484,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       other_divert = hidden_unavailable || logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || texture_program || cube_mipmap ||
-                     two_unit_mipmap || mipmap_3d ||
+                     two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
 
@@ -19514,6 +19554,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_two_unit_mipmap++;
          if (mipmap_3d)
             wildcat_drops.soft_3d_mipmap++;
+         if (cube_mirror)
+            wildcat_drops.soft_cube_mirror++;
+         if (lod_bias)
+            wildcat_drops.soft_lod_bias++;
          if (logicop)
             wildcat_drops.soft_logicop++;
          if (stencil)
