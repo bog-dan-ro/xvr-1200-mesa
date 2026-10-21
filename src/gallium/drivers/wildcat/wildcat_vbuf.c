@@ -433,6 +433,13 @@ struct wildcat_tex_entry {
    unsigned dirty_y0, dirty_y1;
    /* ABI 1.70: and columns [dirty_x0, dirty_x1) of those rows. */
    unsigned dirty_x0, dirty_x1;
+   /*
+    * ABI 1.97: the engine copied the framebuffer into [ew_x0, ew_x1) x
+    * [ew_y0, ew_y1) of level 0, so softpipe's copy of those texels is stale
+    * until wildcat_vbuf_tex_settle reads them back.
+    */
+   bool engine_written;
+   unsigned ew_x0, ew_y0, ew_x1, ew_y1;
 };
 
 /* ABI 1.31 fog: defined with its recognizer, below. */
@@ -1215,6 +1222,9 @@ static struct {
    unsigned texenv_two_unit_reads;
    /* ABI 1.94: two-unit texture syncs with a chain on either unit. */
    unsigned two_unit_mip_draws;
+   /* ABI 1.97: copies into a texture made by the engine, and readbacks of
+    * what they wrote before the CPU used it. */
+   unsigned engine_copies, engine_copy_settles, engine_copy_settle_failed;
    unsigned tex_class_uploads;
    unsigned tex_class_format_uploads[8];
    uint64_t tex_class_bytes;
@@ -1425,6 +1435,13 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.engine_copies || wildcat_drops.engine_copy_settles ||
+          wildcat_drops.engine_copy_settle_failed)
+         mesa_logw("wildcat: %u copies into a texture on the engine, %u "
+                   "read back for the CPU (%u failed)\n",
+                   wildcat_drops.engine_copies,
+                   wildcat_drops.engine_copy_settles,
+                   wildcat_drops.engine_copy_settle_failed);
       if (wildcat_drops.two_unit_mip_draws)
          mesa_logw("wildcat: %u two-unit texture binds with a mip chain\n",
                    wildcat_drops.two_unit_mip_draws);
@@ -5427,6 +5444,66 @@ wildcat_vbuf_tex_shared_current(const struct wildcat_vbuf_render *wvr,
           e->res == view->texture && e->generation == generation;
 }
 
+/*
+ * ABI 1.97: bring softpipe's copy of a texture the engine copied into back in
+ * line, before anything on the CPU reads or writes it or the allocation goes
+ * away.  The entry is RGBA8 holding the resource's own bytes
+ * (wildcat_engine_copy_blit requires it), so the readback's rows are the
+ * resource's rows.  Written through softpipe's own map, so the write is not
+ * noted as an update to upload: the hardware already holds it.
+ */
+static bool
+wildcat_vbuf_tex_settle(struct wildcat_vbuf_render *wvr,
+                        struct wildcat_tex_entry *e)
+{
+   struct pipe_context *pipe = &wvr->softpipe->pipe;
+   struct pipe_transfer *xfer = NULL;
+   const unsigned w = e->ew_x1 - e->ew_x0, h = e->ew_y1 - e->ew_y0;
+   struct pipe_box box;
+   uint8_t *texels, *dst;
+
+   if (!e->engine_written)
+      return true;
+   texels = malloc((size_t)e->width * e->height * 4u);
+   if (!texels ||
+       wildcat_cs_tex_readback(&wvr->cs, e->address[0], e->width, e->height,
+                               DRM_WILDCAT_TEX_FORMAT_RGBA8, texels)) {
+      wildcat_drops.engine_copy_settle_failed++;
+      free(texels);
+      return false;
+   }
+   u_box_2d(e->ew_x0, e->ew_y0, w, h, &box);
+   dst = wvr->fallback_texture_map(pipe, e->res, 0, PIPE_MAP_WRITE, &box,
+                                   &xfer);
+   if (!dst) {
+      wildcat_drops.engine_copy_settle_failed++;
+      free(texels);
+      return false;
+   }
+   for (unsigned y = 0; y < h; y++)
+      memcpy(dst + (size_t)y * xfer->stride,
+             texels + (((size_t)e->ew_y0 + y) * e->width + e->ew_x0) * 4u,
+             (size_t)w * 4u);
+   pipe->texture_unmap(pipe, xfer);
+   free(texels);
+   e->generation = softpipe_resource(e->res)->timestamp;
+   e->dirty_generation = 0;
+   e->engine_written = false;
+   wildcat_drops.engine_copy_settles++;
+   return true;
+}
+
+static bool
+wildcat_vbuf_tex_settle_resource(struct wildcat_vbuf_render *wvr,
+                                 const struct pipe_resource *res)
+{
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++)
+      if (wvr->tex_cache[i].res == res && wvr->tex_cache[i].engine_written)
+         if (!wildcat_vbuf_tex_settle(wvr, &wvr->tex_cache[i]))
+            return false;
+   return true;
+}
+
 static void
 wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
                       struct wildcat_tex_entry *e)
@@ -5434,6 +5511,9 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
    const uint32_t allocation_target = e->target == WC3C_TEX_TARGET_3D ?
       WC3C_TEX_TARGET_3D : WC3C_TEX_TARGET_2D;
 
+   /* The only copy of what the engine wrote is about to go. */
+   if (e->res)
+      wildcat_vbuf_tex_settle(wvr, e);
    for (unsigned i = 0; i < e->map_count; i++)
       wildcat_cs_tex_free(&wvr->cs, allocation_target, e->address[i],
                           e->width, e->height,
@@ -20548,6 +20628,9 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
     * the render target would fault.  Upgrading only the mappings that get
     * filled leaves every other transfer exactly as softpipe had it.
     */
+   /* ABI 1.97: texels the engine copied in are read back first. */
+   if (level == 0 && !wildcat_vbuf_tex_settle_resource(wvr, resource))
+      return NULL;
    requested_write = usage & PIPE_MAP_WRITE;
    if (requested_write)
       wildcat_vbuf_tex_note_write(wvr, resource, level, box);
@@ -21283,6 +21366,126 @@ wildcat_translate_packed_zs_blit(struct pipe_context *pipe,
 }
 
 /*
+ * ABI 1.97: glCopyTexSubImage from the bound native colour target on the
+ * engine (DRM_WILDCAT_TEXCOPY_FROM_TARGET, the vendor's ICDCopyTexels), into
+ * the destination's resident RGBA8 allocation -- no readback, no CPU copy, no
+ * upload.  softpipe's copy of those texels is then stale, so the entry records
+ * the rectangle and wildcat_vbuf_tex_settle reads it back before the CPU
+ * touches the resource; the resource's timestamp is bumped so softpipe's
+ * sampler caches let go of the old texels too.
+ *
+ * Taken only where the result is exactly the CPU copy's:
+ *   - the destination has ONE resident entry, current, unpadded, RGBA8,
+ *     level 0, holding the resource's own bytes (R8G8B8A8 through a
+ *     texel-preserving swizzle), so a readback is the resource's rows;
+ *   - the framebuffer stores alpha: GL copies 1.0 from one that has none, and
+ *     the engine copies the unused byte, measured as 0 (probe/glwccopytex);
+ *   - the copy is unscaled colour with nothing in the way, x unflipped, and
+ *     y flipped exactly as the engine flips it: texture row dst_y + k takes
+ *     source row src_y + h - 1 - k, which in resource rows is box.y + k
+ *     under last_flip_y and box.y + h - 1 - k without it (the push-back's
+ *     own mapping, wildcat_vbuf_box_target_top/_row).
+ * WILDCAT_ENGINE_COPYTEX=0 keeps the CPU copy, for A/B.
+ */
+static bool
+wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
+                         const struct pipe_blit_info *info)
+{
+   static int enabled = -1;
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_box *src_box = &info->src.box;
+   const struct pipe_box *dst_box = &info->dst.box;
+   struct pipe_resource *dst = info->dst.resource;
+   struct wildcat_tex_entry *e = NULL;
+   struct wildcat_vbuf_map map;
+   struct pipe_box box;
+   const unsigned w = abs(src_box->width), h = abs(src_box->height);
+   unsigned entries = 0, src_y;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("WILDCAT_ENGINE_COPYTEX", true);
+   if (!enabled || !wvr->cs.texcopy_target_supported || !dst ||
+       !info->src.resource || !fb->nr_cbufs ||
+       fb->cbufs[0].texture != info->src.resource ||
+       wvr->native_color != info->src.resource || fb->cbufs[0].level ||
+       !wvr->cs.dest_alpha_supported ||
+       !util_format_has_alpha(fb->cbufs[0].format) ||
+       fb->cbufs[0].first_layer || info->src.level || info->dst.level ||
+       dst->target != PIPE_TEXTURE_2D || dst->nr_samples > 1 ||
+       dst->format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       info->dst.format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       (info->mask & PIPE_MASK_RGBA) != PIPE_MASK_RGBA ||
+       (info->mask & PIPE_MASK_ZS) ||
+       info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
+       info->num_window_rectangles || info->sample0_only || info->dst_sample ||
+       info->render_condition_enable || wvr->cs.msaa_active ||
+       !w || !h || src_box->width < 0 || src_box->depth != 1 ||
+       dst_box->depth != 1 || dst_box->z || src_box->z ||
+       dst_box->width != (int)w || dst_box->height != (int)h ||
+       (src_box->height < 0) != wvr->last_flip_y)
+      return false;
+   if (wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect)
+      return false;
+   for (unsigned i = 0; i < wildcat_tex_slots(); i++)
+      if (wvr->tex_cache[i].res == dst) {
+         e = &wvr->tex_cache[i];
+         entries++;
+      }
+   if (entries != 1 || e->src_gem || e->map_count != 1 ||
+       e->target != WC3C_TEX_TARGET_2D ||
+       e->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+       e->mode != WILDCAT_TEX_MODE_RGBA || e->mirror_axes ||
+       e->first_level || e->view_format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       !wildcat_vbuf_swizzle_keeps_texels(e->view_format, e->swizzle) ||
+       e->width != dst->width0 || e->height != dst->height0 ||
+       e->generation != softpipe_resource(dst)->timestamp ||
+       (!wvr->cs.tex_readback_large_supported &&
+        (uint64_t)e->width * e->height * 4u > (2u << 20) - 0x300u))
+      return false;
+
+   box = *src_box;
+   if (box.height < 0) {
+      box.y += box.height;
+      box.height = -box.height;
+   }
+   if (box.x < 0 || box.y < 0 || box.x + w > fb->width ||
+       box.y + h > fb->height)
+      return false;
+   /* The framebuffer's top-origin row `top` is target row
+    * target_height - y_off - fb_height + top. */
+   src_y = map.target_height - map.y_off - fb->height +
+           wildcat_vbuf_box_target_top(wvr, &box);
+   if (wildcat_cs_texcopy_target(&wvr->cs, e->address[0], e->width,
+                                 e->height, (unsigned)box.x, src_y,
+                                 (unsigned)dst_box->x, (unsigned)dst_box->y,
+                                 w, h)) {
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: engine texture copy refused: %s\n",
+                   strerror(errno));
+      return false;
+   }
+   if (!e->engine_written) {
+      e->engine_written = true;
+      e->ew_x0 = dst_box->x;
+      e->ew_y0 = dst_box->y;
+      e->ew_x1 = dst_box->x + w;
+      e->ew_y1 = dst_box->y + h;
+   } else {
+      e->ew_x0 = MIN2(e->ew_x0, (unsigned)dst_box->x);
+      e->ew_y0 = MIN2(e->ew_y0, (unsigned)dst_box->y);
+      e->ew_x1 = MAX2(e->ew_x1, (unsigned)dst_box->x + w);
+      e->ew_y1 = MAX2(e->ew_y1, (unsigned)dst_box->y + h);
+   }
+   /* softpipe's sampler caches key on the timestamp; the entry follows it,
+    * since the hardware copy is the current one. */
+   softpipe_resource(dst)->timestamp++;
+   e->generation = softpipe_resource(dst)->timestamp;
+   e->dirty_generation = 0;
+   wildcat_drops.engine_copies++;
+   return true;
+}
+
+/*
  * An unscaled colour copy between two ordinary resources -- what
  * glCopyTexSubImage hands over from the window -- by format translation on
  * the CPU instead of softpipe's blitter, which runs a texturing shader through
@@ -21564,6 +21767,10 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          wildcat_vbuf_mark_software_stencil(wvr, info->dst.resource);
       return;
    }
+
+   /* ABI 1.97: framebuffer to resident texture on the engine. */
+   if (!dst_bound && wildcat_engine_copy_blit(wvr, info))
+      return;
 
    wildcat_sync_blit_source(pipe, wvr, info);
 
