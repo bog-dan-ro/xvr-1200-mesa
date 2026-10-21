@@ -21387,6 +21387,50 @@ wildcat_translate_packed_zs_blit(struct pipe_context *pipe,
  *     own mapping, wildcat_vbuf_box_target_top/_row).
  * WILDCAT_ENGINE_COPYTEX=0 keeps the CPU copy, for A/B.
  */
+/* A new CopyTexImage has no sampler view yet.  When the copy defines the
+ * entire level, reserve its native map now; the later identity view will find
+ * this entry by resource and can sample it without a CPU upload. */
+static struct wildcat_tex_entry *
+wildcat_engine_copy_new_entry(struct wildcat_vbuf_render *wvr,
+                              struct pipe_resource *dst)
+{
+   struct wildcat_tex_entry *e =
+      wildcat_vbuf_tex_find(wvr, NULL, 0, WILDCAT_TEX_MODE_RGBA, 0);
+   uint32_t address = 0;
+
+   if (!e) {
+      if (!wildcat_vbuf_tex_evict(wvr))
+         return NULL;
+      e = wildcat_vbuf_tex_find(wvr, NULL, 0, WILDCAT_TEX_MODE_RGBA, 0);
+      assert(e);
+   }
+   while (wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D,
+                               dst->width0, dst->height0, 1, 0,
+                               DRM_WILDCAT_TEX_FORMAT_RGBA8, &address)) {
+      if (errno != ENOSPC || !wildcat_vbuf_tex_evict(wvr))
+         return NULL;
+   }
+   pipe_resource_reference(&e->res, dst);
+   e->generation = softpipe_resource(dst)->timestamp;
+   e->address[0] = address;
+   e->target = WC3C_TEX_TARGET_2D;
+   e->map_count = e->levels = 1;
+   e->width = dst->width0;
+   e->height = dst->height0;
+   e->depth = 1;
+   e->view_target = PIPE_TEXTURE_2D;
+   e->view_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   e->swizzle[0] = PIPE_SWIZZLE_X;
+   e->swizzle[1] = PIPE_SWIZZLE_Y;
+   e->swizzle[2] = PIPE_SWIZZLE_Z;
+   e->swizzle[3] = PIPE_SWIZZLE_W;
+   e->mode = WILDCAT_TEX_MODE_RGBA;
+   e->format = DRM_WILDCAT_TEX_FORMAT_RGBA8;
+   e->s_scale = e->t_scale = e->r_scale = 1.0f;
+   e->last_use = ++wvr->tex_clock;
+   return e;
+}
+
 static bool
 wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
                          const struct pipe_blit_info *info)
@@ -21401,6 +21445,7 @@ wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
    struct pipe_box box;
    const unsigned w = abs(src_box->width), h = abs(src_box->height);
    unsigned entries = 0, src_y;
+   bool new_entry = false;
 
    if (enabled < 0)
       enabled = debug_get_bool_option("WILDCAT_ENGINE_COPYTEX", true);
@@ -21431,6 +21476,15 @@ wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
          e = &wvr->tex_cache[i];
          entries++;
       }
+   if (!entries && dst_box->x == 0 && dst_box->y == 0 &&
+       w == dst->width0 && h == dst->height0 && !dst->last_level &&
+       !(w & (w - 1u)) && !(h & (h - 1u)) && w <= 2048 && h <= 2048) {
+      e = wildcat_engine_copy_new_entry(wvr, dst);
+      if (!e)
+         return false;
+      entries = 1;
+      new_entry = true;
+   }
    if (entries != 1 || e->src_gem || e->map_count != 1 ||
        e->target != WC3C_TEX_TARGET_2D ||
        e->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
@@ -21440,8 +21494,11 @@ wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
        e->width != dst->width0 || e->height != dst->height0 ||
        e->generation != softpipe_resource(dst)->timestamp ||
        (!wvr->cs.tex_readback_large_supported &&
-        (uint64_t)e->width * e->height * 4u > (2u << 20) - 0x300u))
+        (uint64_t)e->width * e->height * 4u > (2u << 20) - 0x300u)) {
+      if (new_entry)
+         wildcat_vbuf_tex_drop(wvr, e);
       return false;
+   }
 
    box = *src_box;
    if (box.height < 0) {
@@ -21449,8 +21506,11 @@ wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
       box.height = -box.height;
    }
    if (box.x < 0 || box.y < 0 || box.x + w > fb->width ||
-       box.y + h > fb->height)
+       box.y + h > fb->height) {
+      if (new_entry)
+         wildcat_vbuf_tex_drop(wvr, e);
       return false;
+   }
    /* The framebuffer's top-origin row `top` is target row
     * target_height - y_off - fb_height + top. */
    src_y = map.target_height - map.y_off - fb->height +
@@ -21462,6 +21522,8 @@ wildcat_engine_copy_blit(struct wildcat_vbuf_render *wvr,
       if (wildcat_trace_enabled())
          mesa_logw("wildcat: engine texture copy refused: %s\n",
                    strerror(errno));
+      if (new_entry)
+         wildcat_vbuf_tex_drop(wvr, e);
       return false;
    }
    if (!e->engine_written) {
