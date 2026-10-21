@@ -1173,6 +1173,8 @@ static struct {
     * carry its own chain (a kernel before ABI 1.94, or
     * WILDCAT_TWO_UNIT_MIPMAP=0): level 0 alone would be silently wrong. */
    unsigned soft_two_unit_mipmap;
+   /* The same for a 3D texture without ABI 1.95. */
+   unsigned soft_3d_mipmap;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_stencil_depth_equal;
@@ -1586,6 +1588,7 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_cube_mipmap ||
        wildcat_drops.soft_two_unit_mipmap ||
+       wildcat_drops.soft_3d_mipmap ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_stencil_depth_equal ||
        wildcat_drops.soft_hidden_unavailable ||
@@ -1594,6 +1597,7 @@ static void wildcat_report_drops(void)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
                 "texture-program=%u cube-mipmap=%u two-unit-mipmap=%u "
+                "3d-mipmap=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
                 "hidden-unavailable=%u "
                 "sw-owned-color=%u "
@@ -1606,6 +1610,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_texture_program,
                 wildcat_drops.soft_cube_mipmap,
                 wildcat_drops.soft_two_unit_mipmap,
+                wildcat_drops.soft_3d_mipmap,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_stencil_depth_equal,
@@ -5285,8 +5290,9 @@ static unsigned
 wildcat_vbuf_mip_levels(const struct pipe_sampler_view *view,
                         const struct pipe_sampler_state *samp,
                         uint32_t target, unsigned width, unsigned height,
-                        unsigned pot_w, unsigned pot_h,
-                        enum wildcat_tex_mode mode)
+                        unsigned depth, unsigned pot_w, unsigned pot_h,
+                        unsigned pot_d, enum wildcat_tex_mode mode,
+                        bool chain_3d)
 {
    unsigned levels;
 
@@ -5294,7 +5300,12 @@ wildcat_vbuf_mip_levels(const struct pipe_sampler_view *view,
       return 1;
    if (!samp || samp->min_mip_filter == PIPE_TEX_MIPFILTER_NONE)
       return 1;
-   if (target != WC3C_TEX_TARGET_2D || mode != WILDCAT_TEX_MODE_RGBA)
+   if (mode != WILDCAT_TEX_MODE_RGBA)
+      return 1;
+   /* ABI 1.95: a 3D chain halves the depth too, so it must be unpadded. */
+   if (target == WC3C_TEX_TARGET_3D ?
+       !chain_3d || view->target != PIPE_TEXTURE_3D || pot_d != depth :
+       target != WC3C_TEX_TARGET_2D)
       return 1;
    if (view->target == PIPE_TEXTURE_RECT)
       return 1;
@@ -5423,10 +5434,12 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
     * shrinks silently until nothing can be made resident at all. */
    for (unsigned i = 1; i < e->levels; i++)
       if (e->level_address[i])
-         wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D,
+         wildcat_cs_tex_free(&wvr->cs, allocation_target,
                              e->level_address[i],
                              wildcat_mip_extent(e->width, i),
-                             wildcat_mip_extent(e->height, i), 1u,
+                             wildcat_mip_extent(e->height, i),
+                             allocation_target == WC3C_TEX_TARGET_3D ?
+                                wildcat_mip_extent(e->depth, i) : 1u,
                              e->format);
    pipe_resource_reference(&e->res, NULL);
    memset(e, 0, sizeof(*e));
@@ -5695,7 +5708,9 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
          if (wildcat_cs_tex_upload(&wvr->cs, allocation_target,
                                    e->level_address[i],
                                    wildcat_mip_extent(e->width, i),
-                                   wildcat_mip_extent(e->height, i), 1u,
+                                   wildcat_mip_extent(e->height, i),
+                                   allocation_target == WC3C_TEX_TARGET_3D ?
+                                      wildcat_mip_extent(e->depth, i) : 1u,
                                    format, bytes + level_offset[i])) {
             wildcat_vbuf_tex_drop(wvr, e);
             return NULL;
@@ -5768,21 +5783,24 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
    for (unsigned i = 1; i < levels; i++) {
       const unsigned lw = wildcat_mip_extent(pot_w, i);
       const unsigned lh = wildcat_mip_extent(pot_h, i);
+      /* ABI 1.95: a 3D level halves its depth as well. */
+      const unsigned ld = allocation_target == WC3C_TEX_TARGET_3D ?
+                          wildcat_mip_extent(pot_d, i) : 1u;
       uint32_t level_addr = 0;
 
       /* `allocated_level` rather than `level_addr != 0`: address 0 is a real
        * address the pool hands out, so it cannot double as "nothing here". */
       bool allocated_level =
-         wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D, lw, lh, 1u,
+         wildcat_cs_tex_alloc(&wvr->cs, allocation_target, lw, lh, ld,
                               i, format, &level_addr) == 0;
 
       if (!allocated_level ||
-          wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
-                                lw, lh, 1u, format,
+          wildcat_cs_tex_upload(&wvr->cs, allocation_target, level_addr,
+                                lw, lh, ld, format,
                                 bytes + level_offset[i])) {
          if (allocated_level)
-            wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D, level_addr,
-                                lw, lh, 1u, format);
+            wildcat_cs_tex_free(&wvr->cs, allocation_target, level_addr,
+                                lw, lh, ld, format);
          levels = i;
          break;
       }
@@ -8679,6 +8697,20 @@ out:
 }
 
 /*
+ * ABI 1.95: a mip chain on a 3D texture.  WILDCAT_MIPMAP_3D=0 keeps the base
+ * level alone, and such draws divert, for A/B.
+ */
+static bool
+wildcat_vbuf_mipmap_3d(const struct wildcat_vbuf_render *wvr)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_MIPMAP_3D", true);
+   return cached && wvr->cs.mipmap_3d_supported;
+}
+
+/*
  * ABI 1.94: a mip chain on each unit of a two-unit draw.
  * WILDCAT_TWO_UNIT_MIPMAP=0 binds level 0 alone there, as before, for A/B.
  */
@@ -9843,7 +9875,8 @@ unsupported:
     * the kernel refuses (Quake III's whole multitextured world).
     */
    levels = wildcat_vbuf_mip_levels(view, samp, target, width, height,
-                                    pot_w, pot_h, mode);
+                                    depth, pot_w, pot_h, pot_d, mode,
+                                    wildcat_vbuf_mipmap_3d(wvr));
    if (wildcat_trace_enabled())
       mesa_logw("wildcat: mip decision: levels=%u (mip_filter=%d img=%d "
                 "view levels %u..%u, %ux%u padded %ux%u, target=%u mode=%u)\n",
@@ -9857,7 +9890,9 @@ unsupported:
    for (unsigned l = 1; l < levels; l++) {
       level_offset[l] = total_bytes;
       total_bytes += (size_t)wildcat_mip_extent(pot_w, l) *
-                     wildcat_mip_extent(pot_h, l) * texel_bytes;
+                     wildcat_mip_extent(pot_h, l) *
+                     (target == WC3C_TEX_TARGET_3D ?
+                         wildcat_mip_extent(pot_d, l) : 1u) * texel_bytes;
    }
 
    rgba = malloc(total_bytes);
@@ -9890,6 +9925,32 @@ unsupported:
             memcpy(rgba + (size_t)z * plane_bytes,
                    rgba + (size_t)(logical_d - 1u) * plane_bytes,
                    plane_bytes);
+      }
+      /* ABI 1.95: levels 1..N of a 3D chain, plane by plane, truncating
+       * the chain where one cannot be read (see the 2D loop below).  A
+       * chain is unpadded, so no mirror or padding applies. */
+      for (unsigned l = 1; l < levels && converted; l++) {
+         const unsigned lw = wildcat_mip_extent(width, l);
+         const unsigned lh = wildcat_mip_extent(height, l);
+         const unsigned ld = wildcat_mip_extent(depth, l);
+         const size_t lplane = (size_t)lw * lh * texel_bytes;
+         bool level_ok = true;
+
+         src = pipe_texture_map_3d(&sp->pipe, res, level + l, PIPE_MAP_READ,
+                                   0, 0, 0, lw, lh, ld, &xfer);
+         if (!src) {
+            levels = l;
+            break;
+         }
+         for (unsigned z = 0; z < ld && level_ok; z++)
+            level_ok = wildcat_vbuf_unpack_plane_format(
+               view, src + (size_t)z * xfer->layer_stride, xfer->stride,
+               lw, lh, lw, lh, false, false, false, mode, texel_format,
+               rgba + level_offset[l] + (size_t)z * lplane);
+         pipe_texture_unmap(&sp->pipe, xfer);
+         xfer = NULL;
+         if (!level_ok)
+            levels = l;
       }
    } else if (rgba) {
       for (unsigned map = 0; map < map_count && converted; map++) {
@@ -19293,7 +19354,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * the fragment tokens: a bound-but-unsampled mipmapped cube merely
        * costs an unneeded divert, never a wrong pixel.
        */
-      bool cube_mipmap = false, two_unit_mipmap = false;
+      bool cube_mipmap = false, two_unit_mipmap = false, mipmap_3d = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
          const struct pipe_sampler_view *cv =
@@ -19316,6 +19377,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
              cv->u.tex.last_level > cv->u.tex.first_level &&
              !wildcat_vbuf_two_unit_mipmap(wvr))
             two_unit_mipmap = true;
+         /* And a 3D texture without ABI 1.95, bound at its base level. */
+         if (cv && cs && cv->target == PIPE_TEXTURE_3D &&
+             cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+             cv->u.tex.last_level > cv->u.tex.first_level &&
+             !wildcat_vbuf_mipmap_3d(wvr))
+            mipmap_3d = true;
       }
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
@@ -19377,7 +19444,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       other_divert = hidden_unavailable || logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || texture_program || cube_mipmap ||
-                     two_unit_mipmap ||
+                     two_unit_mipmap || mipmap_3d ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
 
@@ -19445,6 +19512,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_cube_mipmap++;
          if (two_unit_mipmap)
             wildcat_drops.soft_two_unit_mipmap++;
+         if (mipmap_3d)
+            wildcat_drops.soft_3d_mipmap++;
          if (logicop)
             wildcat_drops.soft_logicop++;
          if (stencil)
