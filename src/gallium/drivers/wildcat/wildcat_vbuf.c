@@ -1169,6 +1169,10 @@ static struct {
     * so the draw renders on softpipe instead of sampling level 0 under a
     * filter GL says must minify. */
    unsigned soft_cube_mipmap;
+   /* A two-sampler draw under a mipmapped min-filter where each unit cannot
+    * carry its own chain (a kernel before ABI 1.94, or
+    * WILDCAT_TWO_UNIT_MIPMAP=0): level 0 alone would be silently wrong. */
+   unsigned soft_two_unit_mipmap;
    unsigned soft_shader_depth;
    unsigned soft_samples_depth;
    unsigned soft_stencil_depth_equal;
@@ -1201,6 +1205,8 @@ static struct {
     * the same way (per shader variant). */
    unsigned texenv_combine_reads;
    unsigned texenv_two_unit_reads;
+   /* ABI 1.94: two-unit texture syncs with a chain on either unit. */
+   unsigned two_unit_mip_draws;
    unsigned tex_class_uploads;
    unsigned tex_class_format_uploads[8];
    uint64_t tex_class_bytes;
@@ -1411,6 +1417,9 @@ static void wildcat_report_drops(void)
                    wildcat_drops.tex_engine_copies,
                    wildcat_drops.tex_shared_reuses);
       }
+      if (wildcat_drops.two_unit_mip_draws)
+         mesa_logw("wildcat: %u two-unit texture binds with a mip chain\n",
+                   wildcat_drops.two_unit_mip_draws);
       if (wildcat_drops.texenv_combine_reads ||
           wildcat_drops.texenv_two_unit_reads)
          mesa_logw("wildcat: %u fragment programs read as GL_COMBINE, %u "
@@ -1576,6 +1585,7 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_cube_mipmap ||
+       wildcat_drops.soft_two_unit_mipmap ||
        wildcat_drops.soft_shader_depth || wildcat_drops.soft_samples_depth ||
        wildcat_drops.soft_stencil_depth_equal ||
        wildcat_drops.soft_hidden_unavailable ||
@@ -1583,7 +1593,7 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
-                "texture-program=%u cube-mipmap=%u "
+                "texture-program=%u cube-mipmap=%u two-unit-mipmap=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
                 "hidden-unavailable=%u "
                 "sw-owned-color=%u "
@@ -1595,6 +1605,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_blend_equation,
                 wildcat_drops.soft_texture_program,
                 wildcat_drops.soft_cube_mipmap,
+                wildcat_drops.soft_two_unit_mipmap,
                 wildcat_drops.soft_shader_depth,
                 wildcat_drops.soft_samples_depth,
                 wildcat_drops.soft_stencil_depth_equal,
@@ -8667,6 +8678,20 @@ out:
    return ok;
 }
 
+/*
+ * ABI 1.94: a mip chain on each unit of a two-unit draw.
+ * WILDCAT_TWO_UNIT_MIPMAP=0 binds level 0 alone there, as before, for A/B.
+ */
+static bool
+wildcat_vbuf_two_unit_mipmap(const struct wildcat_vbuf_render *wvr)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_TWO_UNIT_MIPMAP", true);
+   return cached && wvr->cs.two_unit_mipmap_supported;
+}
+
 static bool
 wildcat_texenv_combine_enabled(void)
 {
@@ -9141,11 +9166,10 @@ wildcat_vbuf_fog_program_memo(struct wildcat_vbuf_render *wvr,
  * single-unit path has always done.
  */
 /*
- * `allow_mipmap` is false on the two-unit path.  Unit 1 appends its own ten-word
- * sampler group after unit 0's addresses, so a chain and a second unit would
- * both move the block's tail, and no reference stream combines them -- the
- * kernel validator refuses the pair for exactly that reason, so building one
- * here would cost the whole submission rather than degrade.
+ * `allow_mipmap` is false on the two-unit path against a kernel before ABI
+ * 1.94, which takes one level per unit there.  Since 1.94 each unit carries its
+ * own chain, as the vendor's per-unit texture frames do
+ * (wildcat_vbuf_two_unit_mipmap).
  */
 /*
  * ABI 1.67: note which rows of level 0 a write map touches, so the next bind
@@ -9671,8 +9695,7 @@ unsupported:
        * proven silent trap where every fragment samples texel (0,0).
        */
       entry->last_use = ++wvr->tex_clock;
-      /* Two units bind level 0 only (the kernel refuses a chain beside a
-       * second unit), so the filter must not be promoted either. */
+      /* Without a chain the filter must not be promoted either. */
       if (allow_mipmap)
          min_filter = wildcat_vbuf_mip_filter(entry, samp, min_filter,
                                               &min_lod, &max_lod);
@@ -10332,17 +10355,21 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
       if (!wildcat_vbuf_sync_texture_unit(wvr, 0, wvr->texture_unit[0],
                                           unit_env_mode[0],
                                           &unit_base_format[0],
-                                          unit_env_color[0], false) ||
+                                          unit_env_color[0],
+                                          wildcat_vbuf_two_unit_mipmap(wvr)) ||
           !wildcat_vbuf_sync_texture_unit(wvr, 1, wvr->texture_unit[1],
                                           unit_env_mode[1],
                                           &unit_base_format[1],
-                                          unit_env_color[1], false)) {
+                                          unit_env_color[1],
+                                          wildcat_vbuf_two_unit_mipmap(wvr))) {
          /* One good unit is not this program: fall back to untextured rather
           * than paint half the equation. */
          wildcat_drops.untextured_draws++;
          wildcat_cs_disable_texture(&wvr->cs);
          return;
       }
+      if (wvr->cs.texture.levels > 1u || wvr->cs.texture1.levels > 1u)
+         wildcat_drops.two_unit_mip_draws++;
       wvr->texture_units = 2;
       /* The replace form's colour is the CONSTANT (C.rgb or white, C.w);
        * the pack loop and the vbuf flat colour both read these slots. */
@@ -19266,7 +19293,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * the fragment tokens: a bound-but-unsampled mipmapped cube merely
        * costs an unneeded divert, never a wrong pixel.
        */
-      bool cube_mipmap = false;
+      bool cube_mipmap = false, two_unit_mipmap = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
          const struct pipe_sampler_view *cv =
@@ -19278,6 +19305,17 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
              cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
             cube_mipmap = true;
+         /*
+          * The same trap for two units without ABI 1.94: each binds level 0
+          * alone, so a minified draw would sample it under a filter GL says
+          * must take a smaller level.
+          */
+         if (ci < 2 && cv && cs && sp->fs_variant &&
+             sp->fs_variant->info.samplers_declared == 3u &&
+             cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE &&
+             cv->u.tex.last_level > cv->u.tex.first_level &&
+             !wildcat_vbuf_two_unit_mipmap(wvr))
+            two_unit_mipmap = true;
       }
       fog = wildcat_vbuf_fs_uses_fog(sp);
       /*
@@ -19339,6 +19377,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       other_divert = hidden_unavailable || logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || texture_program || cube_mipmap ||
+                     two_unit_mipmap ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
 
@@ -19404,6 +19443,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_drops.soft_texture_program++;
          if (cube_mipmap)
             wildcat_drops.soft_cube_mipmap++;
+         if (two_unit_mipmap)
+            wildcat_drops.soft_two_unit_mipmap++;
          if (logicop)
             wildcat_drops.soft_logicop++;
          if (stencil)
