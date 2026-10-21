@@ -5597,6 +5597,115 @@ wildcat_vbuf_tex_invalidate_resource(struct wildcat_vbuf_render *wvr,
          wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
 }
 
+/* ABI 1.99: the vendor's 0x57 generates successive RGBA8 maps in texture
+ * memory.  Softpipe's resource remains the authority for diverts and GL
+ * readback, so copy each finished level back before reporting success.  A
+ * later native draw makes that resource resident in the usual texture cache.
+ * The extra transfers are deliberate until that cache can own a mip chain
+ * before a sampler view exists at this Gallium callback. */
+static bool
+wildcat_generate_mipmap(struct pipe_context *pipe,
+                        struct pipe_resource *resource,
+                        enum pipe_format format, unsigned base_level,
+                        unsigned last_level, unsigned first_layer,
+                        unsigned last_layer)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   uint32_t address[DRM_WILDCAT_MIPMAP_MAX_LEVELS] = {0};
+   unsigned allocated = 0, levels, width, height, w, h;
+   struct pipe_transfer *xfer = NULL;
+   struct pipe_box box;
+   uint8_t *texels = NULL, *ptr;
+   bool ok = false;
+
+   if (!wvr || !wvr->cs.mipmap_generate_supported ||
+       resource->target != PIPE_TEXTURE_2D ||
+       resource->format != PIPE_FORMAT_R8G8B8A8_UNORM ||
+       format != resource->format || first_layer || last_layer ||
+       last_level <= base_level || last_level > resource->last_level)
+      return false;
+   levels = last_level - base_level + 1;
+   width = u_minify(resource->width0, base_level);
+   height = u_minify(resource->height0, base_level);
+   if (levels > DRM_WILDCAT_MIPMAP_MAX_LEVELS ||
+       !width || !height || width > 2048 || height > 2048 ||
+       (width & (width - 1)) || (height & (height - 1)) ||
+       !wildcat_cs_tex_uploadable(&wvr->cs, WC3C_TEX_TARGET_2D,
+                                   width, height, 1))
+      return false;
+   w = width;
+   h = height;
+   for (unsigned i = 1; i < levels; i++) {
+      if (w == 1 && h == 1)
+         return false;
+      w = MAX2(1u, w >> 1);
+      h = MAX2(1u, h >> 1);
+   }
+   if (!wildcat_vbuf_tex_settle_resource(wvr, resource))
+      return false;
+   wildcat_vbuf_tex_invalidate_resource(wvr, resource);
+   texels = malloc((size_t)width * height * 4u);
+   if (!texels)
+      return false;
+   u_box_2d(0, 0, width, height, &box);
+   ptr = wvr->fallback_texture_map(pipe, resource, base_level,
+                                   PIPE_MAP_READ, &box, &xfer);
+   if (!ptr)
+      goto out;
+   for (unsigned y = 0; y < height; y++)
+      memcpy(texels + (size_t)y * width * 4u,
+             ptr + (size_t)y * xfer->stride, (size_t)width * 4u);
+   pipe->texture_unmap(pipe, xfer);
+   xfer = NULL;
+   w = width;
+   h = height;
+   for (unsigned i = 0; i < levels; i++) {
+      if (wildcat_cs_tex_alloc(&wvr->cs, WC3C_TEX_TARGET_2D,
+                               w, h, 1, i, DRM_WILDCAT_TEX_FORMAT_RGBA8,
+                               &address[i]))
+         goto out;
+      allocated++;
+      w = MAX2(1u, w >> 1);
+      h = MAX2(1u, h >> 1);
+   }
+   if (wildcat_cs_tex_upload(&wvr->cs, WC3C_TEX_TARGET_2D, address[0],
+                             width, height, 1,
+                             DRM_WILDCAT_TEX_FORMAT_RGBA8, texels) ||
+       wildcat_cs_generate_mipmap(&wvr->cs, width, height, levels, address))
+      goto out;
+   w = width;
+   h = height;
+   for (unsigned i = 1; i < levels; i++) {
+      w = MAX2(1u, w >> 1);
+      h = MAX2(1u, h >> 1);
+      if (wildcat_cs_tex_readback(&wvr->cs, address[i], w, h,
+                                  DRM_WILDCAT_TEX_FORMAT_RGBA8, texels))
+         goto out;
+      u_box_2d(0, 0, w, h, &box);
+      ptr = wvr->fallback_texture_map(pipe, resource, base_level + i,
+                                      PIPE_MAP_WRITE, &box, &xfer);
+      if (!ptr)
+         goto out;
+      for (unsigned y = 0; y < h; y++)
+         memcpy(ptr + (size_t)y * xfer->stride,
+                texels + (size_t)y * w * 4u, (size_t)w * 4u);
+      pipe->texture_unmap(pipe, xfer);
+      xfer = NULL;
+   }
+   ok = true;
+out:
+   if (xfer)
+      pipe->texture_unmap(pipe, xfer);
+   for (unsigned i = 0, w = width, h = height; i < allocated; i++) {
+      wildcat_cs_tex_free(&wvr->cs, WC3C_TEX_TARGET_2D, address[i], w, h,
+                          1, DRM_WILDCAT_TEX_FORMAT_RGBA8);
+      w = MAX2(1u, w >> 1);
+      h = MAX2(1u, h >> 1);
+   }
+   free(texels);
+   return ok;
+}
+
 /*
  * Make `res` resident at `pot_w`x`pot_h` and upload `rgba`.
  *
@@ -22412,6 +22521,7 @@ wildcat_vbuf_install(struct pipe_context *context)
 
    wvr->fallback_texture_map = context->texture_map;
    context->texture_map = wildcat_texture_map;
+   context->generate_mipmap = wildcat_generate_mipmap;
    wvr->fallback_blit = context->blit;
    context->blit = wildcat_blit;
    wvr->fallback_flush_resource = context->flush_resource;
