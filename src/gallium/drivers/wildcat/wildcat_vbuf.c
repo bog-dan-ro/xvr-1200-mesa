@@ -126,6 +126,9 @@ wildcat_vbuf_from_pipe(struct pipe_context *pipe);
 struct pipe_resource *
 wildcat_front_read_hint(struct pipe_context *pipe,
                         struct pipe_resource *resource);
+bool
+wildcat_copy_depth_pixels(struct pipe_context *pipe,
+                          const struct pipe_blit_info *info);
 
 static thread_local struct pipe_resource *wildcat_front_read_resource;
 
@@ -22008,6 +22011,18 @@ wildcat_native_depth_copy(struct wildcat_vbuf_render *wvr,
    wildcat_vbuf_mark_native_depth(wvr);
    wildcat_drops.hw_depth_copies++;
    return true;
+}
+
+/* st_CopyPixels calls this after checking GL fragment and pixel-transfer state.
+ * Gallium's generic blit admission rejects this depth format before the
+ * Wildcat pipe->blit hook can see it. */
+bool
+wildcat_copy_depth_pixels(struct pipe_context *pipe,
+                          const struct pipe_blit_info *info)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   return wvr && wildcat_native_depth_copy(wvr, info);
 }
 
 static void

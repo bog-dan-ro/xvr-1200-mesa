@@ -1697,6 +1697,68 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    return GL_FALSE;
 }
 
+/* Optional Wildcat path for a depth copy whose fragment operations reduce to
+ * an unconditional depth write.  Gallium's generic blit admission rejects the
+ * depth format before its driver hook; the exact resource and rectangle are
+ * passed to the backend only after all GL side effects are excluded. */
+extern bool wildcat_copy_depth_pixels(struct pipe_context *,
+                                     const struct pipe_blit_info *)
+   __attribute__((weak));
+
+static bool
+st_wildcat_copy_depth_pixels(struct gl_context *ctx,
+                             GLint srcx, GLint srcy,
+                             GLsizei width, GLsizei height,
+                             GLint dstx, GLint dsty, GLenum type)
+{
+   struct gl_renderbuffer *rb;
+   struct pipe_blit_info blit = {0};
+   struct st_context *st = st_context(ctx);
+   GLint src_pipe_y, dst_pipe_y;
+
+   if (!wildcat_copy_depth_pixels || type != GL_DEPTH ||
+       ctx->ReadBuffer != ctx->DrawBuffer ||
+       ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+       ctx->_ImageTransferState || ctx->Scissor.EnableFlags ||
+       !ctx->Depth.Test || ctx->Depth.Func != GL_ALWAYS ||
+       !ctx->Depth.Mask || ctx->Depth.BoundsTest ||
+       ctx->Stencil.Enabled || ctx->Color.ColorMask ||
+       ctx->Color.AlphaEnabled || ctx->FragmentProgram.Enabled ||
+       ctx->_Shader->CurrentProgram[MESA_SHADER_FRAGMENT] ||
+       _mesa_ati_fragment_shader_enabled(ctx) ||
+       ctx->Query.CurrentOcclusionObject || ctx->Query.CondRenderQuery ||
+       width <= 0 || height <= 0 || srcx < 0 || srcy < 0 ||
+       dstx < 0 || dsty < 0 ||
+       srcx + width > (GLint)ctx->ReadBuffer->Width ||
+       srcy + height > (GLint)ctx->ReadBuffer->Height ||
+       dstx + width > (GLint)ctx->DrawBuffer->Width ||
+       dsty + height > (GLint)ctx->DrawBuffer->Height)
+      return false;
+   rb = ctx->ReadBuffer->Attachment[BUFFER_DEPTH].Renderbuffer;
+   if (!rb || !rb->texture)
+      return false;
+   src_pipe_y = srcy;
+   dst_pipe_y = dsty;
+   if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+      src_pipe_y = rb->Height - srcy - height;
+      dst_pipe_y = rb->Height - dsty - height;
+   }
+   blit.src.resource = rb->texture;
+   blit.src.level = rb->surface.level;
+   blit.src.format = rb->texture->format;
+   blit.src.box.x = srcx;
+   blit.src.box.y = src_pipe_y;
+   blit.src.box.z = rb->surface.first_layer;
+   blit.src.box.width = width;
+   blit.src.box.height = height;
+   blit.src.box.depth = 1;
+   blit.dst = blit.src;
+   blit.dst.box.x = dstx;
+   blit.dst.box.y = dst_pipe_y;
+   blit.mask = PIPE_MASK_Z;
+   return wildcat_copy_depth_pixels(st->pipe, &blit);
+}
+
 void
 st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
               GLsizei width, GLsizei height,
@@ -1727,6 +1789,10 @@ st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
 
    ST_PIPELINE_META_STATE_MASK(mask);
    st_validate_state(st, mask);
+
+   if (st_wildcat_copy_depth_pixels(ctx, srcx, srcy, width, height,
+                                    dstx, dsty, type))
+      return;
 
    if (blit_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty, type))
       return;
