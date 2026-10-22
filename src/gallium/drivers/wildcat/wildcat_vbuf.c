@@ -1159,6 +1159,7 @@ static struct {
    unsigned drops_scissor;
    /* ABI 1.45: rectangles copied by the native engine copy. */
    unsigned hw_copies;
+   unsigned hw_depth_copies;
    unsigned hw_front_reads;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
@@ -1602,13 +1603,15 @@ static void wildcat_report_drops(void)
                 100.0 * wildcat_drops.bo_stalls / wildcat_drops.submit_count);
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
-             "format=%u OVERSIZE=%u; hw-copies=%u front-readbacks=%u\n",
+             "format=%u OVERSIZE=%u; hw-copies=%u hw-depth-copies=%u "
+             "front-readbacks=%u\n",
              wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
              wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
              wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
-             wildcat_drops.hw_copies, wildcat_drops.hw_front_reads);
+             wildcat_drops.hw_copies, wildcat_drops.hw_depth_copies,
+             wildcat_drops.hw_front_reads);
    if (wildcat_drops.begin_refused)
       mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
                 "refused their state\n", wildcat_drops.begin_refused);
@@ -21940,6 +21943,73 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/* The depth READBACK and ZS_WRITE ioctls have the same raw 24-bit word
+ * encoding.  Snapshot the whole source before writing: this also makes an
+ * overlapping copy safe without guessing a hardware walk direction.  Both
+ * commands are ordered engine operations; no softpipe depth pixels are used.
+ */
+static bool
+wildcat_native_depth_copy(struct wildcat_vbuf_render *wvr,
+                          const struct pipe_blit_info *info)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_box *src = &info->src.box, *dst = &info->dst.box;
+   struct wildcat_vbuf_map map;
+   uint32_t *words;
+   unsigned src_top, dst_top, width, height;
+   bool copied;
+
+   if (!wvr->cs.depth_readback_supported || !wvr->cs.zs_write_supported ||
+       wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr) ||
+       !fb->zsbuf.texture || info->src.resource != fb->zsbuf.texture ||
+       info->dst.resource != fb->zsbuf.texture ||
+       wvr->native_depth != fb->zsbuf.texture ||
+       wvr->software_depth == fb->zsbuf.texture ||
+       fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
+       info->src.level || info->dst.level ||
+       info->src.format != fb->zsbuf.format ||
+       info->dst.format != fb->zsbuf.format ||
+       info->mask != PIPE_MASK_Z ||
+       info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
+       info->render_condition_enable || info->window_rectangle_include ||
+       info->num_window_rectangles || info->sample0_only || info->dst_sample ||
+       src->depth != 1 || dst->depth != 1 || src->z || dst->z ||
+       src->x < 0 || src->y < 0 || dst->x < 0 || dst->y < 0 ||
+       src->width <= 0 || src->height <= 0 ||
+       src->width != dst->width || src->height != dst->height ||
+       wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect)
+      return false;
+   width = (unsigned)src->width;
+   height = (unsigned)src->height;
+   if (width > map.fb_width - (unsigned)src->x ||
+       height > map.fb_height - (unsigned)src->y ||
+       width > map.fb_width - (unsigned)dst->x ||
+       height > map.fb_height - (unsigned)dst->y ||
+       (unsigned)src->x >= map.fb_width ||
+       (unsigned)src->y >= map.fb_height ||
+       (unsigned)dst->x >= map.fb_width ||
+       (unsigned)dst->y >= map.fb_height ||
+       (uint64_t)width * height > SIZE_MAX / sizeof(*words))
+      return false;
+   words = malloc((size_t)width * height * sizeof(*words));
+   if (!words)
+      return false;
+   src_top = wildcat_vbuf_box_target_top(wvr, src);
+   dst_top = wildcat_vbuf_box_target_top(wvr, dst);
+   copied = !wildcat_cs_readback(&wvr->cs, DRM_WILDCAT_READBACK_DEPTH,
+                                 (unsigned)src->x, src_top, width, height,
+                                 words, width * sizeof(*words)) &&
+            !wildcat_cs_zs_write(&wvr->cs, (unsigned)dst->x, dst_top,
+                                 width, height, words,
+                                 width * sizeof(*words));
+   free(words);
+   if (!copied)
+      return false;
+   wildcat_vbuf_mark_native_depth(wvr);
+   wildcat_drops.hw_depth_copies++;
+   return true;
+}
+
 static void
 wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
 {
@@ -21968,6 +22038,9 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       }
    if (fb->zsbuf.texture == info->dst.resource)
       dst_bound = true;
+
+   if (dst_bound && wildcat_native_depth_copy(wvr, info))
+      return;
 
    /* A ZS blit samples softpipe's packed resource.  Refresh every plane the
     * hardware owns, independently: stencil-only ownership must not depend on
