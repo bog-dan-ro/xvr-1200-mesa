@@ -584,12 +584,16 @@ fallback:
    _mesa_readpixels(ctx, x, y, width, height, format, type, pack, pixels);
 }
 
+/* The optional driver hook avoids a dependency on Wildcat for Mesa builds
+ * that exclude it, and keeps the hint owned by the driver context. */
+extern struct pipe_resource *
+wildcat_front_read_hint(struct pipe_context *, struct pipe_resource *)
+   __attribute__((weak));
+
 /* A GL front read maps a separate window-system resource.  The Wildcat
  * backend needs the identity of that exact resource while a read is live;
  * guessing from its size would turn unrelated siblings into screen reads.
  * The hint is scoped to this call and consumed only by the Wildcat backend. */
-thread_local struct pipe_resource *st_wildcat_front_read_resource;
-
 void
 st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
               GLsizei width, GLsizei height,
@@ -597,19 +601,20 @@ st_ReadPixels(struct gl_context *ctx, GLint x, GLint y,
               const struct gl_pixelstore_attrib *pack,
               void *pixels)
 {
-   struct pipe_resource *previous = st_wildcat_front_read_resource;
+   struct pipe_resource *previous = NULL;
    struct gl_framebuffer *fb = ctx->ReadBuffer;
    struct gl_renderbuffer *rb = NULL;
 
-   st_wildcat_front_read_resource = NULL;
    if (fb && fb->Name == 0 && fb->Visual.doubleBufferMode &&
        (fb->ColorReadBuffer == GL_FRONT ||
         fb->ColorReadBuffer == GL_FRONT_LEFT) &&
        format != GL_DEPTH_COMPONENT && format != GL_STENCIL_INDEX &&
        format != GL_DEPTH_STENCIL)
       rb = _mesa_get_read_renderbuffer_for_format(ctx, format);
-   if (rb)
-      st_wildcat_front_read_resource = rb->texture;
+   if (wildcat_front_read_hint)
+      previous = wildcat_front_read_hint(st_context(ctx)->pipe,
+                                        rb ? rb->texture : NULL);
    st_ReadPixels_impl(ctx, x, y, width, height, format, type, pack, pixels);
-   st_wildcat_front_read_resource = previous;
+   if (wildcat_front_read_hint)
+      wildcat_front_read_hint(st_context(ctx)->pipe, previous);
 }
