@@ -367,6 +367,7 @@ struct wildcat_cs {
    bool begin_refused;
    bool lights32_supported;
    bool readback_supported;
+   bool front_readback_supported;
    /* ABI 1.45: DRM_IOCTL_WILDCAT_COPY, the native in-framebuffer copy. */
    bool copy_supported;
    bool copy_zoom_supported;	/* ABI 1.49: s12.19 zoom on the engine copy */
