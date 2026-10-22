@@ -1237,6 +1237,31 @@ setup_sampler_swizzle(struct pipe_sampler_view *sv, GLenum format, GLenum type)
    }
 }
 
+extern bool wildcat_draw_depth_pixels(struct pipe_context *,
+                                     struct pipe_resource *,
+                                     int, int, unsigned, unsigned)
+   __attribute__((weak));
+
+static bool
+st_wildcat_simple_depth_draw(const struct gl_context *ctx,
+                              GLenum format, GLenum type)
+{
+   return wildcat_draw_depth_pixels && format == GL_DEPTH_COMPONENT &&
+          type == GL_UNSIGNED_INT && ctx->DrawBuffer &&
+          ctx->DrawBuffer == ctx->WinSysDrawBuffer &&
+          ctx->DrawBuffer->Name == 0 &&
+          ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
+          !ctx->_ImageTransferState && !ctx->Scissor.EnableFlags &&
+          ctx->Depth.Test && ctx->Depth.Func == GL_ALWAYS &&
+          ctx->Depth.Mask && !ctx->Depth.BoundsTest &&
+          !ctx->Stencil.Enabled && !ctx->Color.ColorMask &&
+          !ctx->Color.AlphaEnabled && !ctx->FragmentProgram.Enabled &&
+          !ctx->_Shader->CurrentProgram[MESA_SHADER_FRAGMENT] &&
+          !_mesa_ati_fragment_shader_enabled(ctx) &&
+          !ctx->Query.CurrentOcclusionObject &&
+          !ctx->Query.CondRenderQuery;
+}
+
 void
 st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
               GLsizei width, GLsizei height,
@@ -1251,6 +1276,7 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
    struct gl_pixelstore_attrib clippedUnpack;
    struct st_fp_variant *fpv = NULL;
    struct pipe_resource *pt;
+   bool simple_native_depth;
 
    /* Mesa state should be up to date by now */
    assert(ctx->NewState == 0x0);
@@ -1285,6 +1311,8 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
                           unpack, pixels);
       return;
    }
+
+   simple_native_depth = st_wildcat_simple_depth_draw(ctx, format, type);
 
    st_make_passthrough_vertex_shader(st);
 
@@ -1331,6 +1359,13 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
          if (!pt) {
             _mesa_error(ctx, GL_OUT_OF_MEMORY, "glDrawPixels");
             return;
+         }
+
+         if (simple_native_depth &&
+             wildcat_draw_depth_pixels(st->pipe, pt, x + tile_x, y + tile_y,
+                                       tile_w, tile_h)) {
+            pipe_resource_reference(&pt, NULL);
+            continue;
          }
 
          /* create sampler view for the tile */
