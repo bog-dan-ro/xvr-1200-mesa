@@ -120,7 +120,26 @@
 #include "wildcat_screen.h"
 #include "wildcat_vbuf.h"
 
-extern thread_local struct pipe_resource *st_wildcat_front_read_resource;
+struct wildcat_vbuf_render;
+static struct wildcat_vbuf_render *
+wildcat_vbuf_from_pipe(struct pipe_context *pipe);
+struct pipe_resource *
+wildcat_front_read_hint(struct pipe_context *pipe,
+                        struct pipe_resource *resource);
+
+static thread_local struct pipe_resource *wildcat_front_read_resource;
+
+/* Called by st_ReadPixels only while that GL operation is active.  The
+ * identity prevents unrelated display siblings from reading the glass. */
+struct pipe_resource *
+wildcat_front_read_hint(struct pipe_context *pipe, struct pipe_resource *resource)
+{
+   struct pipe_resource *previous = wildcat_front_read_resource;
+
+   if (wildcat_vbuf_from_pipe(pipe))
+      wildcat_front_read_resource = resource;
+   return previous;
+}
 
 /* Per draw_elements() batch.  Chosen so one batch always fits a single
  * submission: 3060 indices is six full begin packets and about 18.4k words,
@@ -20362,7 +20381,7 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
       return false;
    if (!fb->nr_cbufs || !fb->cbufs[0].texture)
       return false;
-   if (resource == st_wildcat_front_read_resource &&
+   if (resource == wildcat_front_read_resource &&
        resource != fb->cbufs[0].texture &&
        wvr->cs.front_readback_supported && wvr->cs.double_buffered &&
        !wvr->cs.offscreen_target && !wvr->cs.hidden_draw &&
