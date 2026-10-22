@@ -129,6 +129,10 @@ wildcat_front_read_hint(struct pipe_context *pipe,
 bool
 wildcat_copy_depth_pixels(struct pipe_context *pipe,
                           const struct pipe_blit_info *info);
+bool
+wildcat_draw_depth_pixels(struct pipe_context *pipe,
+                          struct pipe_resource *pixels,
+                          int x, int y, unsigned width, unsigned height);
 
 static thread_local struct pipe_resource *wildcat_front_read_resource;
 
@@ -1163,6 +1167,7 @@ static struct {
    /* ABI 1.45: rectangles copied by the native engine copy. */
    unsigned hw_copies;
    unsigned hw_depth_copies;
+   unsigned hw_depth_drawpixels;
    unsigned hw_front_reads;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
@@ -1607,6 +1612,7 @@ static void wildcat_report_drops(void)
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
              "format=%u OVERSIZE=%u; hw-copies=%u hw-depth-copies=%u "
+             "hw-depth-drawpixels=%u "
              "front-readbacks=%u\n",
              wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
              wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
@@ -1614,6 +1620,7 @@ static void wildcat_report_drops(void)
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
              wildcat_drops.hw_copies, wildcat_drops.hw_depth_copies,
+             wildcat_drops.hw_depth_drawpixels,
              wildcat_drops.hw_front_reads);
    if (wildcat_drops.begin_refused)
       mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
@@ -22023,6 +22030,80 @@ wildcat_copy_depth_pixels(struct pipe_context *pipe,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
    return wvr && wildcat_native_depth_copy(wvr, info);
+}
+
+/* st_DrawPixels has already unpacked the GL input into a temporary depth
+ * texture.  Its row zero is the GL bottom row; ZS_WRITE takes top rows first.
+ * This first arm is limited to the fullscreen 1:1 target and a native-owned
+ * depth plane, so a partial write cannot overwrite unrelated software depth.
+ */
+bool
+wildcat_draw_depth_pixels(struct pipe_context *pipe,
+                          struct pipe_resource *pixels,
+                          int x, int y, unsigned width, unsigned height)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *fb;
+   struct wildcat_vbuf_map map;
+   struct pipe_transfer *transfer = NULL;
+   struct pipe_box box;
+   const uint8_t *ptr;
+   uint32_t *words;
+   bool written;
+   const struct util_format_description *desc =
+      pixels ? util_format_description(pixels->format) : NULL;
+
+   if (!wvr || !pixels || !width || !height || x < 0 || y < 0 ||
+       !wvr->cs.zs_write_supported || !wvr->cs.double_buffered ||
+       wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+       wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr) ||
+       pixels->width0 != width || pixels->height0 != height ||
+       !desc || !util_format_has_depth(desc))
+      return false;
+   fb = &wvr->softpipe->framebuffer;
+   if (!fb->zsbuf.texture || wvr->native_depth != fb->zsbuf.texture ||
+       wvr->software_depth == fb->zsbuf.texture ||
+       fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
+       wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
+       map.fb_width != map.target_width ||
+       map.fb_height != map.target_height || map.y_off ||
+       (unsigned)x >= map.fb_width || (unsigned)y >= map.fb_height ||
+       width > map.fb_width - (unsigned)x ||
+       height > map.fb_height - (unsigned)y ||
+       (uint64_t)width * height > SIZE_MAX / sizeof(*words))
+      return false;
+   words = malloc((size_t)width * height * sizeof(*words));
+   if (!words)
+      return false;
+   box.x = box.y = box.z = 0;
+   box.width = width;
+   box.height = height;
+   box.depth = 1;
+   ptr = pipe->texture_map(pipe, pixels, 0, PIPE_MAP_READ, &box, &transfer);
+   if (!ptr) {
+      free(words);
+      return false;
+   }
+   for (unsigned row = 0; row < height; row++) {
+      uint32_t *dst = words + (size_t)row * width;
+      const uint8_t *src = ptr + (size_t)(height - row - 1u) *
+                                 transfer->stride;
+
+      util_format_unpack_z_32unorm(pixels->format, dst, src, width);
+      for (unsigned col = 0; col < width; col++)
+         dst[col] &= 0xffffff00u;
+   }
+   pipe->texture_unmap(pipe, transfer);
+   written = !wildcat_cs_zs_write(&wvr->cs, (unsigned)x,
+                                   map.fb_height - (unsigned)y - height,
+                                   width, height, words,
+                                   width * sizeof(*words));
+   free(words);
+   if (!written)
+      return false;
+   wildcat_vbuf_mark_native_depth(wvr);
+   wildcat_drops.hw_depth_drawpixels++;
+   return true;
 }
 
 static void
