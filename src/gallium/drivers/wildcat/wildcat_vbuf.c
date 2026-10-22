@@ -22053,6 +22053,20 @@ wildcat_draw_depth_pixels(struct pipe_context *pipe,
    const struct util_format_description *desc =
       pixels ? util_format_description(pixels->format) : NULL;
 
+   if (getenv("WILDCAT_ZS_TRACE"))
+      mesa_logw("wildcat: depth draw gate wvr=%d size=%ux%u want=%ux%u "
+                "format=%u depthfmt=%d zs=%d double=%d offscreen=%d "
+                "hidden=%d msaa=%d\n",
+                wvr != NULL, pixels ? pixels->width0 : 0,
+                pixels ? pixels->height0 : 0, width, height,
+                pixels ? pixels->format : 0,
+                desc ? util_format_has_depth(desc) : 0,
+                wvr ? wvr->cs.zs_write_supported : 0,
+                wvr ? wvr->cs.double_buffered : 0,
+                wvr ? wvr->cs.offscreen_target : 0,
+                wvr ? wvr->cs.hidden_draw : 0,
+                wvr ? wvr->cs.msaa_active : 0);
+
    if (!wvr || !pixels || !width || !height || x < 0 || y < 0 ||
        !wvr->cs.zs_write_supported || !wvr->cs.double_buffered ||
        wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
@@ -22061,6 +22075,22 @@ wildcat_draw_depth_pixels(struct pipe_context *pipe,
        !desc || !util_format_has_depth(desc))
       return false;
    fb = &wvr->softpipe->framebuffer;
+   if (getenv("WILDCAT_ZS_TRACE")) {
+      enum wildcat_vbuf_map_result result =
+         wildcat_vbuf_map_compute(wvr, &map);
+
+      mesa_logw("wildcat: depth draw map result=%d native=%d software=%d "
+                "fb=%ux%u target=%ux%u yoff=%u sub=%d level=%u\n",
+                result, wvr->native_depth == fb->zsbuf.texture,
+                wvr->software_depth == fb->zsbuf.texture,
+                result == WC_MAP_OK ? map.fb_width : 0,
+                result == WC_MAP_OK ? map.fb_height : 0,
+                result == WC_MAP_OK ? map.target_width : 0,
+                result == WC_MAP_OK ? map.target_height : 0,
+                result == WC_MAP_OK ? map.y_off : 0,
+                result == WC_MAP_OK ? map.sub_rect : 0,
+                fb->zsbuf.level);
+   }
    if (!fb->zsbuf.texture || wvr->native_depth != fb->zsbuf.texture ||
        wvr->software_depth == fb->zsbuf.texture ||
        fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
