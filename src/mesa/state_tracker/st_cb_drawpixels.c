@@ -1246,6 +1246,21 @@ static bool
 st_wildcat_simple_depth_draw(const struct gl_context *ctx,
                               GLenum format, GLenum type)
 {
+   if (getenv("WILDCAT_ZS_TRACE"))
+      fprintf(stderr, "zs draw gate hook=%d format=%x type=%x fb=%u "
+              "zoom=%g,%g xfer=%x scissor=%x depth=%d,%x,%d,%d "
+              "stencil=%d mask=%x alpha=%d fp=%d,%d query=%d,%d\n",
+              wildcat_draw_depth_pixels != NULL, format, type,
+              ctx->DrawBuffer ? ctx->DrawBuffer->Name : 999u,
+              ctx->Pixel.ZoomX, ctx->Pixel.ZoomY,
+              ctx->_ImageTransferState, ctx->Scissor.EnableFlags,
+              ctx->Depth.Test, ctx->Depth.Func, ctx->Depth.Mask,
+              ctx->Depth.BoundsTest, ctx->Stencil.Enabled,
+              ctx->Color.ColorMask, ctx->Color.AlphaEnabled,
+              ctx->FragmentProgram.Enabled,
+              ctx->_Shader->CurrentProgram[MESA_SHADER_FRAGMENT] != NULL,
+              ctx->Query.CurrentOcclusionObject != NULL,
+              ctx->Query.CondRenderQuery != NULL);
    return wildcat_draw_depth_pixels && format == GL_DEPTH_COMPONENT &&
           type == GL_UNSIGNED_INT && ctx->DrawBuffer &&
           ctx->DrawBuffer->Name == 0 &&
