@@ -338,6 +338,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
+   cs->front_readback_supported = cs->readback_supported &&
+      info->abi_major == 1 && info->abi_minor >= 100;
    cs->copy_zoom_supported =
       (features & DRM_WILDCAT_FEATURE_COPY_ZOOM) != 0;
    cs->copy_supported = (features & DRM_WILDCAT_FEATURE_COPYPIXELS) != 0;
