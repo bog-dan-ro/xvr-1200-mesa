@@ -133,6 +133,13 @@ bool
 wildcat_draw_depth_pixels(struct pipe_context *pipe,
                           struct pipe_resource *pixels,
                           int x, int y, unsigned width, unsigned height);
+bool
+wildcat_copy_stencil_pixels(struct pipe_context *pipe,
+                            const struct pipe_blit_info *info);
+bool
+wildcat_draw_stencil_pixels(struct pipe_context *pipe,
+                            int x, int y, unsigned width, unsigned height,
+                            const uint32_t *pixels);
 
 static thread_local struct pipe_resource *wildcat_front_read_resource;
 
@@ -1168,6 +1175,8 @@ static struct {
    unsigned hw_copies;
    unsigned hw_depth_copies;
    unsigned hw_depth_drawpixels;
+   unsigned hw_stencil_copies;
+   unsigned hw_stencil_drawpixels;
    unsigned hw_front_reads;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
@@ -1612,7 +1621,8 @@ static void wildcat_report_drops(void)
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
              "format=%u OVERSIZE=%u; hw-copies=%u hw-depth-copies=%u "
-             "hw-depth-drawpixels=%u "
+             "hw-depth-drawpixels=%u hw-stencil-copies=%u "
+             "hw-stencil-drawpixels=%u "
              "front-readbacks=%u\n",
              wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
              wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
@@ -1621,6 +1631,8 @@ static void wildcat_report_drops(void)
              wildcat_drops.untextured_oversize,
              wildcat_drops.hw_copies, wildcat_drops.hw_depth_copies,
              wildcat_drops.hw_depth_drawpixels,
+             wildcat_drops.hw_stencil_copies,
+             wildcat_drops.hw_stencil_drawpixels,
              wildcat_drops.hw_front_reads);
    if (wildcat_drops.begin_refused)
       mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
@@ -21953,14 +21965,13 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
-/* The depth READBACK and ZS_WRITE ioctls have the same raw 24-bit word
- * encoding.  Snapshot the whole source before writing: this also makes an
+/* Snapshot the whole Z or stencil source before writing: this also makes an
  * overlapping copy safe without guessing a hardware walk direction.  Both
- * commands are ordered engine operations; no softpipe depth pixels are used.
+ * readback and write are ordered engine operations.
  */
 static bool
-wildcat_native_depth_copy(struct wildcat_vbuf_render *wvr,
-                          const struct pipe_blit_info *info)
+wildcat_native_zs_copy(struct wildcat_vbuf_render *wvr,
+                       const struct pipe_blit_info *info, bool stencil)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    const struct pipe_box *src = &info->src.box, *dst = &info->dst.box;
@@ -21969,17 +21980,21 @@ wildcat_native_depth_copy(struct wildcat_vbuf_render *wvr,
    unsigned src_top, dst_top, width, height;
    bool copied;
 
-   if (!wvr->cs.depth_readback_supported || !wvr->cs.zs_write_supported ||
+   if (!(stencil ? wvr->cs.stencil_readback_supported &&
+                    wvr->cs.stencil_write_supported :
+                    wvr->cs.depth_readback_supported &&
+                    wvr->cs.zs_write_supported) ||
        wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr) ||
        !fb->zsbuf.texture || info->src.resource != fb->zsbuf.texture ||
        info->dst.resource != fb->zsbuf.texture ||
-       wvr->native_depth != fb->zsbuf.texture ||
-       wvr->software_depth == fb->zsbuf.texture ||
+       (stencil ? wvr->native_stencil != fb->zsbuf.texture :
+                  wvr->native_depth != fb->zsbuf.texture ||
+                  wvr->software_depth == fb->zsbuf.texture) ||
        fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
        info->src.level || info->dst.level ||
        info->src.format != fb->zsbuf.format ||
        info->dst.format != fb->zsbuf.format ||
-       info->mask != PIPE_MASK_Z ||
+       info->mask != (stencil ? PIPE_MASK_S : PIPE_MASK_Z) ||
        info->scissor_enable || info->swizzle_enable || info->alpha_blend ||
        info->render_condition_enable || info->window_rectangle_include ||
        info->num_window_rectangles || info->sample0_only || info->dst_sample ||
@@ -22006,17 +22021,28 @@ wildcat_native_depth_copy(struct wildcat_vbuf_render *wvr,
       return false;
    src_top = wildcat_vbuf_box_target_top(wvr, src);
    dst_top = wildcat_vbuf_box_target_top(wvr, dst);
-   copied = !wildcat_cs_readback(&wvr->cs, DRM_WILDCAT_READBACK_DEPTH,
+   copied = !wildcat_cs_readback(&wvr->cs,
+                                 stencil ? DRM_WILDCAT_READBACK_STENCIL :
+                                           DRM_WILDCAT_READBACK_DEPTH,
                                  (unsigned)src->x, src_top, width, height,
                                  words, width * sizeof(*words)) &&
-            !wildcat_cs_zs_write(&wvr->cs, (unsigned)dst->x, dst_top,
-                                 width, height, words,
-                                 width * sizeof(*words));
+            !(stencil ?
+              wildcat_cs_stencil_write(&wvr->cs, (unsigned)dst->x, dst_top,
+                                       width, height, words,
+                                       width * sizeof(*words)) :
+              wildcat_cs_zs_write(&wvr->cs, (unsigned)dst->x, dst_top,
+                                   width, height, words,
+                                   width * sizeof(*words)));
    free(words);
    if (!copied)
       return false;
-   wildcat_vbuf_mark_native_depth(wvr);
-   wildcat_drops.hw_depth_copies++;
+   if (stencil) {
+      wildcat_vbuf_mark_native_stencil(wvr);
+      wildcat_drops.hw_stencil_copies++;
+   } else {
+      wildcat_vbuf_mark_native_depth(wvr);
+      wildcat_drops.hw_depth_copies++;
+   }
    return true;
 }
 
@@ -22029,7 +22055,16 @@ wildcat_copy_depth_pixels(struct pipe_context *pipe,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
-   return wvr && wildcat_native_depth_copy(wvr, info);
+   return wvr && wildcat_native_zs_copy(wvr, info, false);
+}
+
+bool
+wildcat_copy_stencil_pixels(struct pipe_context *pipe,
+                            const struct pipe_blit_info *info)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   return wvr && wildcat_native_zs_copy(wvr, info, true);
 }
 
 /* st_DrawPixels has already unpacked the GL input into a temporary depth
@@ -22103,6 +22138,47 @@ wildcat_draw_depth_pixels(struct pipe_context *pipe,
       return false;
    wildcat_vbuf_mark_native_depth(wvr);
    wildcat_drops.hw_depth_drawpixels++;
+   return true;
+}
+
+/* The state tracker has converted each GL source row into one 8-bit stencil
+ * value per native word and reversed the rows to top-origin target order.
+ * Keep this arm on a fully mapped display target with native-owned stencil:
+ * a partial engine write must not leave the surrounding software shadow as
+ * the only copy of any live stencil pixels.
+ */
+bool
+wildcat_draw_stencil_pixels(struct pipe_context *pipe,
+                            int x, int y, unsigned width, unsigned height,
+                            const uint32_t *pixels)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_framebuffer_state *fb;
+   struct wildcat_vbuf_map map;
+
+   if (!wvr || !pixels || !width || !height || x < 0 || y < 0 ||
+       !wvr->cs.stencil_write_supported ||
+       wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+       wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr))
+      return false;
+   fb = &wvr->softpipe->framebuffer;
+   if (!fb->zsbuf.texture || wvr->native_stencil != fb->zsbuf.texture ||
+       fb->zsbuf.level || fb->zsbuf.first_layer || fb->zsbuf.last_layer ||
+       wildcat_vbuf_map_compute(wvr, &map) != WC_MAP_OK || !map.sub_rect ||
+       map.fb_width != map.target_width ||
+       map.fb_height != map.target_height || map.y_off ||
+       (unsigned)x >= map.fb_width || (unsigned)y >= map.fb_height ||
+       width > map.fb_width - (unsigned)x ||
+       height > map.fb_height - (unsigned)y ||
+       (uint64_t)width * height > SIZE_MAX / sizeof(*pixels))
+      return false;
+   if (wildcat_cs_stencil_write(&wvr->cs, (unsigned)x,
+                                 map.fb_height - (unsigned)y - height,
+                                 width, height, pixels,
+                                 width * sizeof(*pixels)))
+      return false;
+   wildcat_vbuf_mark_native_stencil(wvr);
+   wildcat_drops.hw_stencil_drawpixels++;
    return true;
 }
 

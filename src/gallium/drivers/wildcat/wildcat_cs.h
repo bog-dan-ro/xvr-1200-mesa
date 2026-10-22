@@ -404,6 +404,7 @@ struct wildcat_cs {
    bool texenv_decal_supported;
    /* ABI 1.69: DRM_IOCTL_WILDCAT_ZS_WRITE, host depth into the depth plane. */
    bool zs_write_supported;
+   bool stencil_write_supported;
    /*
     * Whether the kernel can read the hardware stencil planes back.  Without it
     * the software shadow can never be refreshed, so a stencil draw could only
@@ -911,6 +912,9 @@ int wildcat_cs_readback(struct wildcat_cs *cs, uint32_t flags,
 int wildcat_cs_zs_write(struct wildcat_cs *cs, uint32_t x, uint32_t y,
                         uint32_t width, uint32_t height, const void *src,
                         uint32_t stride);
+int wildcat_cs_stencil_write(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+                             uint32_t width, uint32_t height, const void *src,
+                             uint32_t stride);
 
 /*
  * ABI 1.45: copy a rectangle of the render target onto itself through the
