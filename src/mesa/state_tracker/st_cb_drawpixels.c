@@ -1248,7 +1248,6 @@ st_wildcat_simple_depth_draw(const struct gl_context *ctx,
 {
    return wildcat_draw_depth_pixels && format == GL_DEPTH_COMPONENT &&
           type == GL_UNSIGNED_INT && ctx->DrawBuffer &&
-          ctx->DrawBuffer == ctx->WinSysDrawBuffer &&
           ctx->DrawBuffer->Name == 0 &&
           ctx->Pixel.ZoomX == 1.0f && ctx->Pixel.ZoomY == 1.0f &&
           !ctx->_ImageTransferState && !ctx->Scissor.EnableFlags &&
