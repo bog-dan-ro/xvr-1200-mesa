@@ -1170,6 +1170,7 @@ static struct {
     * for 0.2,0,0.
     */
    unsigned soft_texture_program;
+   unsigned soft_bitmap_fragment;
    /* C3: a cube sampler under a mipmapped min-filter.  No vendor hardware
     * path exists -- cubes are single-level on this silicon (Solaris forces
     * the cube's max-level field to 0 and allocates one level per face) --
@@ -1369,7 +1370,9 @@ static void wildcat_report_drops(void)
        !wildcat_drops.soft_stencil && !wildcat_drops.soft_poly_stipple &&
        !wildcat_drops.soft_second_color && !wildcat_drops.soft_fog &&
        !wildcat_drops.soft_fog_declined && !wildcat_drops.soft_blend_equation &&
-       !wildcat_drops.soft_texture_program && !wildcat_drops.soft_shader_depth &&
+       !wildcat_drops.soft_texture_program &&
+       !wildcat_drops.soft_bitmap_fragment &&
+       !wildcat_drops.soft_shader_depth &&
        !wildcat_drops.soft_samples_depth &&
        !wildcat_drops.soft_stencil_depth_equal &&
        !wildcat_drops.soft_hidden_unavailable &&
@@ -1609,6 +1612,7 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
        wildcat_drops.soft_texture_program ||
+       wildcat_drops.soft_bitmap_fragment ||
        wildcat_drops.soft_cube_mipmap ||
        wildcat_drops.soft_two_unit_mipmap ||
        wildcat_drops.soft_3d_mipmap ||
@@ -1621,7 +1625,8 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
-                "texture-program=%u cube-mipmap=%u two-unit-mipmap=%u "
+                "texture-program=%u bitmap-fragment=%u "
+                "cube-mipmap=%u two-unit-mipmap=%u "
                 "3d-mipmap=%u cube-mirror=%u lod-bias=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
                 "hidden-unavailable=%u "
@@ -1633,6 +1638,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_fog,
                 wildcat_drops.soft_blend_equation,
                 wildcat_drops.soft_texture_program,
+                wildcat_drops.soft_bitmap_fragment,
                 wildcat_drops.soft_cube_mipmap,
                 wildcat_drops.soft_two_unit_mipmap,
                 wildcat_drops.soft_3d_mipmap,
@@ -19502,7 +19508,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool samples_depth;
       bool shader_writes_depth;
       bool stencil_depth_equal;
-      bool second_color, fog, texture_program, other_divert;
+      bool second_color, fog, texture_program, bitmap_fragment, other_divert;
       /* The separate-specular program: native only on the lit engine path. */
       bool sepspec_engine_only = false;
       bool uses_depth = wildcat_vbuf_draw_uses_depth(wvr);
@@ -19665,6 +19671,28 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       }
       texture_program = wildcat_vbuf_fs_texture_unexpressible(
          sp, wvr, u_reduced_prim(info->mode));
+      /* The native bitmap upload turns the R8 coverage mask into alpha and
+       * uses the single hardware alpha test to discard zero bits.  A user
+       * alpha predicate needs a second test, and blending needs the saved
+       * raster alpha after coverage discard.  Recognize the same bitmap
+       * shader and R8 view as sync_texture_unit before either native draw
+       * path can reach fragment_state and silently drop the batch. */
+      bitmap_fragment = false;
+      if ((blend && blend->rt[0].blend_enable) ||
+          (dsa && dsa->alpha_enabled && dsa->alpha_func != PIPE_FUNC_ALWAYS)) {
+         const unsigned samplers = sp->fs_variant ?
+            sp->fs_variant->info.samplers_declared : 0;
+
+         if (samplers == 1u || samplers == 2u) {
+            const unsigned unit = samplers == 2u;
+            const struct pipe_sampler_view *view =
+               unit < sp->num_sampler_views[MESA_SHADER_FRAGMENT] ?
+               sp->sampler_views[MESA_SHADER_FRAGMENT][unit] : NULL;
+
+            bitmap_fragment = view && view->format == PIPE_FORMAT_R8_UNORM &&
+               wildcat_vbuf_bitmap_mask_memo(wvr, sp->fs_variant, unit);
+         }
+      }
       /*
        * Every divert reason EXCEPT fog.  Fog is decided below, because it is
        * the one reason that depends on whether the geometry path takes the
@@ -19672,7 +19700,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       other_divert = hidden_unavailable || logicop || stencil ||
                      poly_stipple || second_color ||
-                     blend_equation_split || texture_program || cube_mipmap ||
+                     blend_equation_split || texture_program ||
+                     bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || software_color || software_depth;
@@ -19737,6 +19766,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * before them is the one that moved this client to the CPU. */
          if (texture_program)
             wildcat_drops.soft_texture_program++;
+         if (bitmap_fragment)
+            wildcat_drops.soft_bitmap_fragment++;
          if (cube_mipmap)
             wildcat_drops.soft_cube_mipmap++;
          if (two_unit_mipmap)
