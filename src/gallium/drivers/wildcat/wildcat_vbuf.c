@@ -120,6 +120,8 @@
 #include "wildcat_screen.h"
 #include "wildcat_vbuf.h"
 
+extern thread_local struct pipe_resource *st_wildcat_front_read_resource;
+
 /* Per draw_elements() batch.  Chosen so one batch always fits a single
  * submission: 3060 indices is six full begin packets and about 18.4k words,
  * well inside WILDCAT_CS_MAX_WORDS and the kernel's 64-entry budget. */
@@ -1138,6 +1140,7 @@ static struct {
    unsigned drops_scissor;
    /* ABI 1.45: rectangles copied by the native engine copy. */
    unsigned hw_copies;
+   unsigned hw_front_reads;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
     * softpipe for one of six reasons.  It is counted per reason because the
@@ -1580,13 +1583,13 @@ static void wildcat_report_drops(void)
                 100.0 * wildcat_drops.bo_stalls / wildcat_drops.submit_count);
    mesa_logw("wildcat: %u batches submitted; DROPPED prim=%u framebuffer=%u "
              "depth=%u fragment=%u scissor=%u; drawn-untextured: "
-             "format=%u OVERSIZE=%u; hw-copies=%u\n",
+             "format=%u OVERSIZE=%u; hw-copies=%u front-readbacks=%u\n",
              wildcat_drops.draws_submitted, wildcat_drops.drops_prim,
              wildcat_drops.drops_framebuffer, wildcat_drops.drops_depth,
              wildcat_drops.drops_fragment, wildcat_drops.drops_scissor,
              wildcat_drops.untextured_draws,
              wildcat_drops.untextured_oversize,
-             wildcat_drops.hw_copies);
+             wildcat_drops.hw_copies, wildcat_drops.hw_front_reads);
    if (wildcat_drops.begin_refused)
       mesa_logw("wildcat: %u draw-module batches NOT DRAWN: the stream layer "
                 "refused their state\n", wildcat_drops.begin_refused);
@@ -20348,15 +20351,25 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
                       struct pipe_resource *resource, unsigned level,
                       const struct pipe_box *box,
                       struct wildcat_vbuf_map *map, unsigned off[4],
-                      bool *fmt_has_alpha)
+                      bool *fmt_has_alpha, bool *front)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned r_off, g_off, b_off, a_off;
+
+   *front = false;
 
    if (!wvr->cs.readback_supported || level || !box)
       return false;
    if (!fb->nr_cbufs || !fb->cbufs[0].texture)
       return false;
+   if (resource == st_wildcat_front_read_resource &&
+       resource != fb->cbufs[0].texture &&
+       wvr->cs.front_readback_supported && wvr->cs.double_buffered &&
+       !wvr->cs.offscreen_target && !wvr->cs.hidden_draw &&
+       (resource->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+       resource->width0 == fb->width && resource->height0 == fb->height &&
+       wvr->native_color == fb->cbufs[0].texture)
+      *front = true;
    if (fb->cbufs[0].texture != resource || wvr->native_color != resource) {
       /*
        * ONLY the bound colour buffer reads the glass; an UNBOUND sibling
@@ -20370,11 +20383,11 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
        * freshen exists to load a sibling FROM the glass, so its own map is
        * served, under the sibling safety conditions.
        */
-      if (resource != wvr->freshen_target ||
+      if (!*front && (resource != wvr->freshen_target ||
           !(resource->bind &
             (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
           wvr->cs.double_buffered ||
-          resource == wvr->software_color)
+          resource == wvr->software_color))
          return false;
    }
    if (wildcat_vbuf_map_compute(wvr, map) != WC_MAP_OK)
@@ -20519,7 +20532,7 @@ wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                       const struct wildcat_vbuf_map *map,
-                      const unsigned off[4], bool fmt_has_alpha,
+                      const unsigned off[4], bool fmt_has_alpha, bool front,
                       const struct pipe_box *box,
                       struct pipe_transfer *transfer, void *ptr)
 {
@@ -20575,9 +20588,13 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * setup/close chains. */
    src_top = wvr->last_flip_y ? box->y :
       map->fb_height - box->y - box->height;
-   if (wildcat_cs_readback(&wvr->cs, 0, box->x, src_top,
+   if (wildcat_cs_readback(&wvr->cs,
+                           front ? DRM_WILDCAT_READBACK_FRONT : 0,
+                           box->x, src_top,
                            box->width, box->height, raw, box->width * 4))
       return false;
+   if (front)
+      wildcat_drops.hw_front_reads++;
    for (i = 0; i < box->height; i++) {
       /* Whether resource row 0 is the target's first or last returned row
        * depends on the orientation used by the draw. */
@@ -20755,7 +20772,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    struct wildcat_vbuf_map map;
    unsigned off[4] = {0};
    bool fill, fill_depth, read_depth = false, read_stencil = false;
-   bool requested_write, fmt_has_alpha = false;
+   bool requested_write, fmt_has_alpha = false, front = false;
    void *ptr;
 
    if (!wvr)
@@ -20791,7 +20808,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    fill = fill_depth ||
           (!wvr->software_render && (usage & PIPE_MAP_READ) &&
            wildcat_readback_plan(wvr, resource, level, box, &map, off,
-                                 &fmt_has_alpha));
+                                 &fmt_has_alpha, &front));
    if (fill)
       usage |= PIPE_MAP_WRITE;
 
@@ -20863,7 +20880,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
          ptr = NULL;
       }
    } else if (ptr && fill &&
-              !wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, box,
+              !wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, front, box,
                                      *out_transfer, ptr)) {
       pipe->texture_unmap(pipe, *out_transfer);
       *out_transfer = NULL;
