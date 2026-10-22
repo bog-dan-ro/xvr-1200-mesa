@@ -22211,7 +22211,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (fb->zsbuf.texture == info->dst.resource)
       dst_bound = true;
 
-   if (dst_bound && wildcat_native_depth_copy(wvr, info))
+   if (dst_bound && wildcat_native_zs_copy(wvr, info, false))
       return;
 
    /* A ZS blit samples softpipe's packed resource.  Refresh every plane the
