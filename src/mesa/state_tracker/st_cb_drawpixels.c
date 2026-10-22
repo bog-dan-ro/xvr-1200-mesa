@@ -1241,6 +1241,70 @@ extern bool wildcat_draw_depth_pixels(struct pipe_context *,
                                      struct pipe_resource *,
                                      int, int, unsigned, unsigned)
    __attribute__((weak));
+extern bool wildcat_draw_stencil_pixels(struct pipe_context *,
+                                       int, int, unsigned, unsigned,
+                                       const uint32_t *)
+   __attribute__((weak));
+
+static bool
+st_wildcat_simple_stencil_draw(struct gl_context *ctx,
+                               GLint x, GLint y, GLsizei width,
+                               GLsizei height, GLenum format, GLenum type,
+                               const struct gl_pixelstore_attrib *unpack,
+                               const void *pixels)
+{
+   struct st_context *st = st_context(ctx);
+   struct gl_pixelstore_attrib mapped_unpack = *unpack;
+   uint32_t *words;
+   const void *mapped;
+   bool drawn;
+
+   if (!wildcat_draw_stencil_pixels || format != GL_STENCIL_INDEX ||
+       (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT) ||
+       width <= 0 || height <= 0 || x < 0 || y < 0 ||
+       (uint64_t)width * height > SIZE_MAX / sizeof(*words) ||
+       !ctx->DrawBuffer || ctx->DrawBuffer->Name != 0 ||
+       ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+       ctx->_ImageTransferState || ctx->Pixel.MapStencilFlag ||
+       ctx->Pixel.IndexShift || ctx->Pixel.IndexOffset ||
+       ctx->Scissor.EnableFlags || ctx->Stencil.WriteMask[0] != 0xff ||
+       ctx->Stencil.Enabled || ctx->Depth.Test ||
+       ctx->Color.ColorMask || ctx->Color.AlphaEnabled ||
+       ctx->FragmentProgram.Enabled ||
+       ctx->_Shader->CurrentProgram[MESA_SHADER_FRAGMENT] ||
+       _mesa_ati_fragment_shader_enabled(ctx) ||
+       ctx->Query.CurrentOcclusionObject || ctx->Query.CondRenderQuery ||
+       (type == GL_UNSIGNED_INT && unpack->SwapBytes))
+      return false;
+   words = malloc((size_t)width * height * sizeof(*words));
+   if (!words)
+      return false;
+   mapped = _mesa_map_pbo_source(ctx, &mapped_unpack, pixels);
+   if (!mapped) {
+      free(words);
+      return false;
+   }
+   for (GLsizei row = 0; row < height; row++) {
+      const uint8_t *src = _mesa_image_address2d(&mapped_unpack, mapped,
+                                                   width, height, format,
+                                                   type, row, 0);
+      uint32_t *dst = words + (size_t)(height - row - 1) * width;
+
+      for (GLsizei col = 0; col < width; col++) {
+         if (type == GL_UNSIGNED_BYTE) {
+            dst[col] = src[col];
+         } else {
+            uint32_t value;
+            memcpy(&value, src + (size_t)col * sizeof(value), sizeof(value));
+            dst[col] = value & 0xff;
+         }
+      }
+   }
+   _mesa_unmap_pbo_source(ctx, &mapped_unpack);
+   drawn = wildcat_draw_stencil_pixels(st->pipe, x, y, width, height, words);
+   free(words);
+   return drawn;
+}
 
 static bool
 st_wildcat_simple_depth_draw(const struct gl_context *ctx,
@@ -1305,6 +1369,9 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
 
    if (write_stencil &&
        !st->screen->caps.shader_stencil_export) {
+      if (st_wildcat_simple_stencil_draw(ctx, x, y, width, height,
+                                         format, type, unpack, pixels))
+         return;
       /* software fallback */
       draw_stencil_pixels(ctx, x, y, width, height, format, type,
                           unpack, pixels);
@@ -1738,6 +1805,9 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
 extern bool wildcat_copy_depth_pixels(struct pipe_context *,
                                      const struct pipe_blit_info *)
    __attribute__((weak));
+extern bool wildcat_copy_stencil_pixels(struct pipe_context *,
+                                       const struct pipe_blit_info *)
+   __attribute__((weak));
 
 static bool
 st_wildcat_copy_depth_pixels(struct gl_context *ctx,
@@ -1793,6 +1863,57 @@ st_wildcat_copy_depth_pixels(struct gl_context *ctx,
    return wildcat_copy_depth_pixels(st->pipe, &blit);
 }
 
+static bool
+st_wildcat_copy_stencil_pixels(struct gl_context *ctx,
+                               GLint srcx, GLint srcy,
+                               GLsizei width, GLsizei height,
+                               GLint dstx, GLint dsty, GLenum type)
+{
+   struct gl_renderbuffer *rb;
+   struct pipe_blit_info blit = {0};
+   struct st_context *st = st_context(ctx);
+   GLint src_pipe_y, dst_pipe_y;
+
+   if (!wildcat_copy_stencil_pixels || type != GL_STENCIL ||
+       !ctx->DrawBuffer || ctx->DrawBuffer->Name != 0 ||
+       ctx->ReadBuffer != ctx->DrawBuffer ||
+       ctx->Pixel.ZoomX != 1.0f || ctx->Pixel.ZoomY != 1.0f ||
+       ctx->_ImageTransferState || ctx->Pixel.MapStencilFlag ||
+       ctx->Pixel.IndexShift || ctx->Pixel.IndexOffset ||
+       ctx->Scissor.EnableFlags || ctx->Stencil.WriteMask[0] != 0xff ||
+       ctx->Query.CurrentOcclusionObject || ctx->Query.CondRenderQuery ||
+       width <= 0 || height <= 0 || srcx < 0 || srcy < 0 ||
+       dstx < 0 || dsty < 0 ||
+       srcx + width > (GLint)ctx->ReadBuffer->Width ||
+       srcy + height > (GLint)ctx->ReadBuffer->Height ||
+       dstx + width > (GLint)ctx->DrawBuffer->Width ||
+       dsty + height > (GLint)ctx->DrawBuffer->Height)
+      return false;
+   rb = ctx->ReadBuffer->Attachment[BUFFER_STENCIL].Renderbuffer;
+   if (!rb || !rb->texture)
+      return false;
+   src_pipe_y = srcy;
+   dst_pipe_y = dsty;
+   if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+      src_pipe_y = rb->Height - srcy - height;
+      dst_pipe_y = rb->Height - dsty - height;
+   }
+   blit.src.resource = rb->texture;
+   blit.src.level = rb->surface.level;
+   blit.src.format = rb->texture->format;
+   blit.src.box.x = srcx;
+   blit.src.box.y = src_pipe_y;
+   blit.src.box.z = rb->surface.first_layer;
+   blit.src.box.width = width;
+   blit.src.box.height = height;
+   blit.src.box.depth = 1;
+   blit.dst = blit.src;
+   blit.dst.box.x = dstx;
+   blit.dst.box.y = dst_pipe_y;
+   blit.mask = PIPE_MASK_S;
+   return wildcat_copy_stencil_pixels(st->pipe, &blit);
+}
+
 void
 st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
               GLsizei width, GLsizei height,
@@ -1826,6 +1947,9 @@ st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
 
    if (st_wildcat_copy_depth_pixels(ctx, srcx, srcy, width, height,
                                     dstx, dsty, type))
+      return;
+   if (st_wildcat_copy_stencil_pixels(ctx, srcx, srcy, width, height,
+                                      dstx, dsty, type))
       return;
 
    if (blit_copy_pixels(ctx, srcx, srcy, width, height, dstx, dsty, type))

@@ -446,6 +446,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_TEXENV_DECAL) &&
       debug_get_bool_option("WILDCAT_TEXENV_DECAL", true);
    cs->zs_write_supported = features & DRM_WILDCAT_FEATURE_ZS_WRITE;
+   cs->stencil_write_supported = cs->zs_write_supported &&
+      info->abi_major == 1 && info->abi_minor >= 101;
    /*
     * The stencil readback is the same ioctl as the depth one with one flag, so
     * it needs the READBACK feature too -- and it needs the display target,
@@ -1438,6 +1440,30 @@ wildcat_cs_zs_write(struct wildcat_cs *cs, uint32_t x, uint32_t y,
    memset(&req, 0, sizeof(req));
    req.size = sizeof(req);
    req.flags = DRM_WILDCAT_ZS_WRITE_DEPTH;
+   req.x = x;
+   req.y = y;
+   req.width = width;
+   req.height = height;
+   req.stride = stride;
+   req.data = (uintptr_t)src;
+   req.data_size = (uint64_t)stride * height;
+   return drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_ZS_WRITE, &req) ? -1 : 0;
+}
+
+int
+wildcat_cs_stencil_write(struct wildcat_cs *cs, uint32_t x, uint32_t y,
+                         uint32_t width, uint32_t height, const void *src,
+                         uint32_t stride)
+{
+   struct drm_wildcat_zs_write req;
+
+   if (!cs->stencil_write_supported || !src || !width || !height)
+      return -1;
+   if (wildcat_cs_flush(cs))
+      return -1;
+   memset(&req, 0, sizeof(req));
+   req.size = sizeof(req);
+   req.flags = DRM_WILDCAT_ZS_WRITE_STENCIL;
    req.x = x;
    req.y = y;
    req.width = width;
