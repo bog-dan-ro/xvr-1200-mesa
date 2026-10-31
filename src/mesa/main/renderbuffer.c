@@ -28,6 +28,7 @@
 #include "context.h"
 #include "bufferobj.h"
 #include "fbobject.h"
+#include "accum.h"
 #include "formats.h"
 #include "glformats.h"
 #include "mtypes.h"
@@ -69,6 +70,7 @@ choose_renderbuffer_format(struct gl_context *ctx,
 static void
 delete_renderbuffer(struct gl_context *ctx, struct gl_renderbuffer *rb)
 {
+   _mesa_discard_accum_journal(rb);
    pipe_resource_reference(&rb->texture, NULL);
    free(rb->data);
    free(rb->Label);
@@ -129,6 +131,9 @@ renderbuffer_alloc_storage(struct gl_context * ctx,
    struct pipe_screen *screen = ctx->screen;
    enum pipe_format format = PIPE_FORMAT_NONE;
    struct pipe_resource templ;
+
+
+   _mesa_discard_accum_journal(rb);
 
    /* init renderbuffer fields */
    rb->Width  = width;

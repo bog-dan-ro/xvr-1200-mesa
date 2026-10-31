@@ -40,6 +40,10 @@
 #include "util/glheader.h"
 
 struct gl_context;
+struct gl_renderbuffer;
+
+extern void
+_mesa_discard_accum_journal(struct gl_renderbuffer *rb);
 
 extern void
 _mesa_clear_accum_buffer(struct gl_context *ctx);
