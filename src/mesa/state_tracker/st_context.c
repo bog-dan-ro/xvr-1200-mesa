@@ -783,10 +783,9 @@ st_accum(struct gl_context *ctx, GLenum op, GLfloat value,
    default:
       return GL_FALSE;
    }
-   /* Core Mesa's accum_return has just applied the GL colour write mask in
-    * software.  The pipe blend state that carries the same mask is only
-    * refreshed at draw validation, so bring it up to date before the mirror
-    * reads it -- exactly what a draw or st_Clear would do first. */
+   /* The pipe blend state carries RETURN's GL colour mask but is only
+    * refreshed at draw validation.  Bring it up to date before the native
+    * operation reads it. */
    {
       st_state_bitset pipeline_mask = {0};
 

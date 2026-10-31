@@ -712,10 +712,10 @@ struct pipe_context {
                 const struct pipe_blit_info *info);
 
    /**
-    * Optional native mirror of a successfully completed software legacy
-    * accumulation-buffer operation.  The state tracker keeps its signed-16
-    * software buffer authoritative, so returning false is always a safe
-    * fallback.  x/y name GL bottom-origin framebuffer coordinates.
+    * Optional native legacy accumulation operation.  A true result makes the
+    * hardware store authoritative; core Mesa records inputs for deferred
+    * signed-16 replay if a later operation needs software.  x/y name GL
+    * bottom-origin framebuffer coordinates.
     */
    bool (*accum)(struct pipe_context *pipe,
                  enum pipe_accum_op op,

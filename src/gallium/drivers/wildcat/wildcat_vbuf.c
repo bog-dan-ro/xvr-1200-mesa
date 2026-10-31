@@ -2515,6 +2515,17 @@ static bool
 wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr);
 
 static void
+wildcat_vbuf_materialize_shadow_color_res(struct pipe_context *pipe,
+                                          struct wildcat_vbuf_render *wvr,
+                                          struct pipe_resource *res);
+
+static void
+wildcat_vbuf_freshen_resource(struct pipe_context *pipe,
+                              struct wildcat_vbuf_render *wvr,
+                              struct pipe_resource *resource,
+                              unsigned level, unsigned layer);
+
+static void
 wildcat_accum_invalidate(struct wildcat_vbuf_render *wvr)
 {
    if (wvr->accum_hw_valid)
@@ -4771,12 +4782,8 @@ wildcat_vbuf_clear_write_mask(unsigned mask, bool alpha_buffer)
 static bool
 wildcat_vbuf_framebuffer_multisampled(const struct wildcat_vbuf_render *wvr);
 
-/*
- * Mirror Mesa's already-completed signed-16 accumulation operation into the
- * current kernel-owned target.  The software renderbuffer remains the exact
- * fallback and source of truth; this function only advances `accum_hw_valid`
- * after the synchronous typed ioctl succeeds.
- */
+/* Execute a native accumulation operation.  Core Mesa journals successful
+ * operations so it can rebuild its signed-16 buffer on a later fallback. */
 static bool
 wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
               const float clear_color[4], unsigned x, unsigned y,
@@ -4803,9 +4810,6 @@ wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
       goto invalidate;
    drm_op = (uint32_t)op;
 
-   if (op == PIPE_ACCUM_RETURN && fb->nr_cbufs && fb->cbufs[0].texture)
-      wildcat_vbuf_mark_software_color(wvr, fb->cbufs[0].texture);
-
    if (!wvr->cs.accum_supported || wvr->cs.msaa_active ||
        wvr->software_render ||
        wildcat_vbuf_framebuffer_multisampled(wvr) ||
@@ -4821,8 +4825,13 @@ wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
        map.fb_height > map.target_height - map.y_off)
       goto invalidate;
 
-   /* Core Mesa has just written the exact RETURN result into this resource.
-    * Keep that ownership if any gate or the ioctl below fails. */
+   /* A partial CLEAR/LOAD cannot establish a fresh store: untouched pixels
+    * would come from the previous drawable or process. */
+   if ((op == PIPE_ACCUM_CLEAR || op == PIPE_ACCUM_LOAD) &&
+       !wvr->accum_hw_valid &&
+       (x != 0 || y != 0 || width != map.fb_width ||
+        height != map.fb_height))
+      goto invalidate;
    if (op != PIPE_ACCUM_CLEAR && op != PIPE_ACCUM_LOAD &&
        !wvr->accum_hw_valid)
       goto invalidate;
@@ -4880,6 +4889,18 @@ wildcat_accum(struct pipe_context *pipe, enum pipe_accum_op op, float value,
    return true;
 
 invalidate:
+   if (op == PIPE_ACCUM_RETURN && fb->nr_cbufs && fb->cbufs[0].texture) {
+      /* A native colour clear may still be deferred in softpipe.  Resolve it
+       * before core Mesa maps the colour renderbuffer for software RETURN;
+       * otherwise a later flush paints the old clear over that RETURN. */
+      wildcat_vbuf_materialize_shadow_color_res(pipe, wvr,
+                                                fb->cbufs[0].texture);
+      wvr->fallback_flush(pipe, NULL, 0);
+      if (wvr->native_color == fb->cbufs[0].texture)
+         wildcat_vbuf_freshen_resource(pipe, wvr,
+                                       fb->cbufs[0].texture, 0, 0);
+      wildcat_vbuf_mark_software_color(wvr, fb->cbufs[0].texture);
+   }
    wildcat_accum_invalidate(wvr);
    return false;
 }
