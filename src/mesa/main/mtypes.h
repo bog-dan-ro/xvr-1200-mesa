@@ -2601,6 +2601,8 @@ struct gl_renderbuffer
     */
    bool software;
    void *data;
+   /* Deferred exact software replay for native accumulation operations. */
+   struct gl_accum_journal *AccumJournal;
 
    bool use_readpix_cache;
 
