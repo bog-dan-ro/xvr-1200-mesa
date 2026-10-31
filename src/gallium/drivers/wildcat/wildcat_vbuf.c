@@ -130,6 +130,9 @@ bool
 wildcat_copy_depth_pixels(struct pipe_context *pipe,
                           const struct pipe_blit_info *info);
 bool
+wildcat_copy_zoom_overlap(struct pipe_context *pipe,
+                          const struct pipe_blit_info *info);
+bool
 wildcat_draw_depth_pixels(struct pipe_context *pipe,
                           struct pipe_resource *pixels,
                           int x, int y, unsigned width, unsigned height);
@@ -21915,8 +21918,8 @@ wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
  * signed 12.19 becomes the engine's CG_ZOOMX/CG_ZOOMY copy (glPixelZoom).
  * Coordinates go to the kernel as top-origin device rows using the same
  * orientation rule as the readback fill (last_flip_y); the kernel validates
- * against the live target and refuses anything it cannot express (overlap
- * under zoom included), in which case the caller falls back.
+ * against the live target and refuses anything it cannot express.  One
+ * rightward 2x overlapping shape is measured; other scaled overlaps fall back.
  */
 static bool
 wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
@@ -21984,6 +21987,23 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
                 s->width, s->height, s->x, s->y, d->x, d->y,
                 s->x, src_top, d->x, dst_top);
    return true;
+}
+
+/* The 2x rightward same-row overlap is measured on the hardware.  Keep this
+ * direct entry separate from the general blit path, whose overlap fallback
+ * must preserve the source snapshot for every other shape. */
+bool
+wildcat_copy_zoom_overlap(struct pipe_context *pipe,
+                          const struct pipe_blit_info *info)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+   const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
+
+   if (!wvr || s->width <= 0 || s->height <= 0 ||
+       d->width != 2 * s->width || d->height != s->height ||
+       d->y != s->y || d->x <= s->x || d->x >= s->x + s->width)
+      return false;
+   return wildcat_native_copy_rect(wvr, info);
 }
 
 /* Snapshot the whole Z or stencil source before writing: this also makes an
