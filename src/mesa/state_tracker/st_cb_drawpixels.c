@@ -1638,6 +1638,10 @@ zoomed_blit_shape_ok(struct gl_context *ctx, GLint srcx, GLint srcy,
    return GL_TRUE;
 }
 
+extern bool wildcat_copy_zoom_overlap(struct pipe_context *,
+                                      const struct pipe_blit_info *)
+   __attribute__((weak));
+
 static GLboolean
 blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
                  GLsizei width, GLsizei height,
@@ -1740,9 +1744,14 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
          readH = -readH;
       }
 
-      if (rbRead != rbDraw ||
-          !_mesa_regions_overlap(readX, readY, readX + readW, readY + readH,
-                                 drawX, drawY, drawX + drawW, drawY + drawH)) {
+      GLboolean overlap = rbRead == rbDraw &&
+         _mesa_regions_overlap(readX, readY, readX + readW, readY + readH,
+                               drawX, drawY, drawX + drawW, drawY + drawH);
+
+      if (!overlap ||
+          (zoomed && wildcat_copy_zoom_overlap &&
+           GET_COLORMASK(ctx->Color.ColorMask, 0) == 0xf &&
+           !ctx->Stencil.Enabled)) {
          struct pipe_blit_info blit;
 
          memset(&blit, 0, sizeof(blit));
@@ -1779,7 +1788,10 @@ blit_copy_pixels(struct gl_context *ctx, GLint srcx, GLint srcy,
          if (ctx->DrawBuffer != ctx->WinSysDrawBuffer)
             st_window_rectangles_to_blit(ctx, &blit);
 
-         if (screen->is_format_supported(screen, blit.src.format,
+         if (overlap) {
+            if (wildcat_copy_zoom_overlap(pipe, &blit))
+               return GL_TRUE;
+         } else if (screen->is_format_supported(screen, blit.src.format,
                                          blit.src.resource->target,
                                          blit.src.resource->nr_samples,
                                          blit.src.resource->nr_storage_samples,
