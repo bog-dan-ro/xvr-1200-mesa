@@ -106,13 +106,6 @@ wildcat_is_native_window_msaa_supported(struct pipe_screen *screen,
    }
 
    switch (zs_format) {
-   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
-   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
-      return sample_count == 4 && wildcat->drm_info.abi_minor >= 107 &&
-         (wildcat->drm_info.features2 & DRM_WILDCAT_FEATURE2_MSAA_STENCIL) &&
-         (color_format == PIPE_FORMAT_B8G8R8X8_UNORM ||
-          color_format == PIPE_FORMAT_R8G8B8X8_UNORM ||
-          color_format == PIPE_FORMAT_X8R8G8B8_UNORM);
    case PIPE_FORMAT_NONE:
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z24X8_UNORM:
