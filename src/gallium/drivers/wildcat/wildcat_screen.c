@@ -88,6 +88,13 @@ wildcat_is_native_window_msaa_supported(struct pipe_screen *screen,
       return false;
 
    switch (color_format) {
+   case PIPE_FORMAT_B8G8R8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_A8R8G8B8_UNORM:
+      if (sample_count != 4 || wildcat->drm_info.abi_minor < 106 ||
+          !(wildcat->drm_info.features2 & DRM_WILDCAT_FEATURE2_MSAA_ALPHA))
+         return false;
+      break;
    case PIPE_FORMAT_B8G8R8X8_UNORM:
    case PIPE_FORMAT_R8G8B8X8_UNORM:
    /* GLX's BGRX8888 config aliases to host-order X8R8G8B8 on SPARC64.
