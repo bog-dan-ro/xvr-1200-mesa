@@ -19677,23 +19677,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
-      /*
-       * Fail closed for the one combined state whose two proved depth
-       * producers cannot agree bit-for-bit.  RHEL3's viewport writes
-       * ZScale/ZCenter as float values derived from dwDepthMaxValue
-       * 0xffffff00.  A fragment at window z=0.75 therefore rounds in the
-       * geometry pipeline to 0xbfffff00, while the typed CLEAR's exact UNORM32
-       * scaling writes 0xbfffff40.  Measured on the Blade: LESS passes, EQUAL
-       * fails, and forcing ALWAYS passes the otherwise identical
-       * depthstencil-default_fb-clear draw.
-       *
-       * This is not a stencil-register limitation, and the native stencil
-       * oracle uses depth ALWAYS.  Only a stencil draw that also depends on
-       * depth EQUAL takes this fallback.  The ZS sync below refreshes both
-       * independently-owned planes before softpipe compares them.
-       */
-      stencil_depth_equal = uses_stencil && uses_depth && dsa &&
-                            dsa->depth_func == PIPE_FUNC_EQUAL;
+      /* Native CLEAR rounds its depth to the geometry pipeline's float32
+       * precision, so EQUAL after a clear can use the hardware stencil path. */
+      stencil_depth_equal = false;
       second_color = wildcat_vbuf_fs_uses_second_color(sp);
       /*
        * ABI 1.52: the separate-specular MODULATE program is the one COLOR[1]
@@ -20387,10 +20373,16 @@ software_clear:
    }
    if (buffers & PIPE_CLEAR_DEPTH) {
       double clamped = CLAMP(depth, 0.0, 1.0);
+      uint32_t native;
 
-      depth_unorm = clamped <= 0.0 ? 0 :
-                    clamped >= 1.0 ? UINT32_MAX :
-                    (uint32_t)(clamped * 4294967295.0 + 0.5);
+      /* The viewport writes float32 ZScale/ZCenter derived from 0xffffff00.
+       * Its z=0.75 fragment is 0xbfffff00, whereas an exact double-precision
+       * clear would be 0xbfffff40 and fail EQUAL.  Quantize the native clear
+       * to float32, then invert the kernel's UNORM32 -> 0xffffff00 mapping.
+       * The integer round trip preserves the quantized native word exactly. */
+      native = (uint32_t)(float)(clamped * 4294967040.0);
+      depth_unorm = (uint32_t)(((uint64_t)native * UINT32_MAX +
+                                0x7fffff80ULL) / 0xffffff00ULL);
       clear_buffers |= DRM_WILDCAT_CLEAR_DEPTH;
    }
    if (buffers & PIPE_CLEAR_STENCIL)
