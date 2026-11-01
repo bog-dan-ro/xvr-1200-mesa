@@ -1820,6 +1820,76 @@ extern bool wildcat_copy_depth_pixels(struct pipe_context *,
 extern bool wildcat_copy_stencil_pixels(struct pipe_context *,
                                        const struct pipe_blit_info *)
    __attribute__((weak));
+extern bool wildcat_copy_negative_pixels(struct pipe_context *,
+                                        const struct pipe_blit_info *)
+   __attribute__((weak));
+
+/* A bounded native negative zoom copy.  The kernel's direct full-frame
+ * oracle proves the -2 X/Y shape; every other zoom uses the ordinary
+ * textured-quad route.  dstx/dsty are the GL raster position, so a negative
+ * 2x factor places the destination box immediately below and to its left. */
+static bool
+st_wildcat_copy_negative_pixels(struct gl_context *ctx,
+                                GLint srcx, GLint srcy,
+                                GLsizei width, GLsizei height,
+                                GLint dstx, GLint dsty, GLenum type)
+{
+   struct st_context *st = st_context(ctx);
+   struct gl_renderbuffer *rb_read, *rb_draw;
+   struct pipe_blit_info blit = {0};
+   GLint src_pipe_y, dst_pipe_y;
+
+   if (!wildcat_copy_negative_pixels || type != GL_COLOR ||
+       ctx->Pixel.ZoomX != -2.0f || ctx->Pixel.ZoomY != -2.0f ||
+       ctx->ReadBuffer != ctx->DrawBuffer ||
+       ctx->DrawBuffer != ctx->WinSysDrawBuffer ||
+       ctx->_ImageTransferState || ctx->Scissor.EnableFlags ||
+       ctx->Color.BlendEnabled || ctx->Color.AlphaEnabled ||
+       GET_COLORMASK(ctx->Color.ColorMask, 0) != 0xf ||
+       (ctx->Color.ColorLogicOpEnabled && ctx->Color.LogicOp != GL_COPY) ||
+       ctx->Depth.BoundsTest ||
+       (ctx->Depth.Test && (ctx->Depth.Func != GL_ALWAYS || ctx->Depth.Mask)) ||
+       ctx->Stencil.Enabled || ctx->Fog.Enabled ||
+       ctx->FragmentProgram.Enabled ||
+       ctx->_Shader->CurrentProgram[MESA_SHADER_FRAGMENT] ||
+       _mesa_ati_fragment_shader_enabled(ctx) ||
+       ctx->DrawBuffer->_NumColorDrawBuffers != 1 ||
+       ctx->Query.CurrentOcclusionObject || ctx->Query.CondRenderQuery ||
+       width <= 0 || height <= 0 || srcx < 0 || srcy < 0 ||
+       srcx > (GLint)ctx->ReadBuffer->Width - width ||
+       srcy > (GLint)ctx->ReadBuffer->Height - height ||
+       dstx < 2 * width || dsty < 2 * height ||
+       dstx > (GLint)ctx->DrawBuffer->Width ||
+       dsty > (GLint)ctx->DrawBuffer->Height)
+      return false;
+   rb_read = st_get_color_read_renderbuffer(ctx);
+   rb_draw = ctx->DrawBuffer->_ColorDrawBuffers[0];
+   if (!rb_read || rb_read != rb_draw || !rb_read->texture)
+      return false;
+   src_pipe_y = srcy;
+   dst_pipe_y = dsty - 2 * height;
+   if (_mesa_fb_orientation(ctx->ReadBuffer) == Y_0_TOP) {
+      src_pipe_y = rb_read->Height - srcy - height;
+      dst_pipe_y = rb_draw->Height - dsty;
+   }
+   blit.src.resource = rb_read->texture;
+   blit.src.level = rb_read->surface.level;
+   blit.src.format = rb_read->texture->format;
+   blit.src.box.x = srcx;
+   blit.src.box.y = src_pipe_y;
+   blit.src.box.z = rb_read->surface.first_layer;
+   blit.src.box.width = width;
+   blit.src.box.height = height;
+   blit.src.box.depth = 1;
+   blit.dst = blit.src;
+   blit.dst.box.x = dstx - 2 * width;
+   blit.dst.box.y = dst_pipe_y;
+   blit.dst.box.width = 2 * width;
+   blit.dst.box.height = 2 * height;
+   blit.mask = PIPE_MASK_RGBA;
+   blit.filter = PIPE_TEX_FILTER_NEAREST;
+   return wildcat_copy_negative_pixels(st->pipe, &blit);
+}
 
 static bool
 st_wildcat_copy_depth_pixels(struct gl_context *ctx,
@@ -1957,6 +2027,9 @@ st_CopyPixels(struct gl_context *ctx, GLint srcx, GLint srcy,
    ST_PIPELINE_META_STATE_MASK(mask);
    st_validate_state(st, mask);
 
+   if (st_wildcat_copy_negative_pixels(ctx, srcx, srcy, width, height,
+                                       dstx, dsty, type))
+      return;
    if (st_wildcat_copy_depth_pixels(ctx, srcx, srcy, width, height,
                                     dstx, dsty, type))
       return;

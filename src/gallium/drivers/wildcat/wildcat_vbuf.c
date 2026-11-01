@@ -133,6 +133,9 @@ bool
 wildcat_copy_zoom_overlap(struct pipe_context *pipe,
                           const struct pipe_blit_info *info);
 bool
+wildcat_copy_negative_pixels(struct pipe_context *pipe,
+                             const struct pipe_blit_info *info);
+bool
 wildcat_draw_depth_pixels(struct pipe_context *pipe,
                           struct pipe_resource *pixels,
                           int x, int y, unsigned width, unsigned height);
@@ -21923,7 +21926,8 @@ wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
  */
 static bool
 wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
-                         const struct pipe_blit_info *info)
+                         const struct pipe_blit_info *info,
+                         bool flip_x, bool flip_y)
 {
    const struct pipe_box *s = &info->src.box, *d = &info->dst.box;
    uint32_t zx, zy;
@@ -21968,6 +21972,16 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
       zx = (uint32_t)rx;
       zy = (uint32_t)ry;
    }
+   if (flip_x || flip_y) {
+      /* The offscreen full-frame oracle proves X=-2 with Y=1 or -2.
+       * The GL hook below admits the two-axis case only. */
+      if (!flip_x || zx != 0x00100000u ||
+          zy != (flip_y ? 0x00100000u : WC_COPY_ZOOM_ONE))
+         return false;
+      zx = (uint32_t)-(int32_t)zx;
+      if (flip_y)
+         zy = (uint32_t)-(int32_t)zy;
+   }
    fbh = (int)wvr->softpipe->framebuffer.height;
    src_top = wvr->last_flip_y ? s->y : fbh - s->y - s->height;
    dst_top = wvr->last_flip_y ? d->y : fbh - d->y - d->height;
@@ -22003,7 +22017,16 @@ wildcat_copy_zoom_overlap(struct pipe_context *pipe,
        d->width != 2 * s->width || d->height != s->height ||
        d->y != s->y || d->x <= s->x || d->x >= s->x + s->width)
       return false;
-   return wildcat_native_copy_rect(wvr, info);
+   return wildcat_native_copy_rect(wvr, info, false, false);
+}
+
+bool
+wildcat_copy_negative_pixels(struct pipe_context *pipe,
+                             const struct pipe_blit_info *info)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   return wvr && wildcat_native_copy_rect(wvr, info, true, true);
 }
 
 /* Snapshot the whole Z or stencil source before writing: this also makes an
@@ -22278,7 +22301,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
     * docs/12-buffers-and-presentation.md section 12.8).
     */
    if (dst_bound && !(info->mask & PIPE_MASK_ZS) &&
-       wildcat_native_copy_rect(wvr, info))
+       wildcat_native_copy_rect(wvr, info, false, false))
       return;
 
    if (dst_bound) {
