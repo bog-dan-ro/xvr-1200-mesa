@@ -16480,6 +16480,15 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    clip_hw = rast->clip_plane_enable != 0 && wvr->cs.user_clip_supported &&
              wildcat_user_clip_enabled() &&
              !(rast->clip_plane_enable & ~0x3fu) && !wvr->cs.msaa_active;
+   /* The draw module preserves each GL edge flag while decomposing an
+    * unfilled polygon.  The HWTL packer has no edge-flag attribute, so its
+    * polygon-mode path would draw suppressed boundary edges. */
+   if (draw->vs.edgeflag_output &&
+       (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+        rast->fill_back != PIPE_POLYGON_MODE_FILL)) {
+      wildcat_hwtl_fallback(wvr, "an unfilled polygon has edge flags");
+      return false;
+   }
    /*
     * ABI 1.43: an unfilled polygon mode stays on the geometry engine when the
     * primitive is a triangle list/strip/fan (every edge of every triangle is
