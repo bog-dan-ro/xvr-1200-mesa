@@ -437,10 +437,12 @@ struct wildcat_cs {
    /* ABI 1.66: DRM_IOCTL_WILDCAT_SNAPSHOT, and the screen's slot table. */
    bool snapshot_supported;
    struct wildcat_snapshots *snapshots;
-   /* ABI 1.39 native-window 4x multisample store/resolver ownership. */
+   /* Native-window multisample store/resolver ownership. */
    bool msaa_supported;
+   bool msaa8_supported;
    bool msaa_active;
    bool warned_msaa;
+   uint32_t msaa_samples;
    uint32_t msctrl;
    /* ABI 1.40 typed accumulation operations. */
    bool accum_supported;
@@ -982,8 +984,8 @@ int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
  * without the feature the band stays on the displayed image as before. */
 int wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable);
 
-/* Acquire/release the native 4x store and resolver for this DRM file. */
-int wildcat_cs_set_msaa(struct wildcat_cs *cs, bool enable);
+/* Acquire/release the native store and resolver for this DRM file. */
+int wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples);
 
 /* Set the exact RHEL3 live GL multisample-control word for the next draw. */
 int wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl);
