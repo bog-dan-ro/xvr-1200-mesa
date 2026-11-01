@@ -2329,8 +2329,10 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
         color->texture->target != PIPE_TEXTURE_RECT) ||
        color->texture->width0 != sw || color->texture->height0 != sh ||
        (color->texture->nr_samples != 4 &&
-        color->texture->nr_samples != 8) ||
+        color->texture->nr_samples != 8 &&
+        color->texture->nr_samples != 16) ||
        (color->texture->nr_samples == 8 && !wvr->cs.msaa8_supported) ||
+       (color->texture->nr_samples == 16 && !wvr->cs.msaa16_supported) ||
        color->texture->nr_storage_samples != color->texture->nr_samples ||
        !(color->texture->bind & PIPE_BIND_RENDER_TARGET))
       return false;
@@ -4936,8 +4938,10 @@ wildcat_vbuf_msaa_control(struct wildcat_vbuf_render *wvr)
 {
    const struct pipe_rasterizer_state *raster = wvr->softpipe->rasterizer;
    const struct pipe_blend_state *blend = wvr->softpipe->blend;
-   uint32_t control = wvr->cs.msaa_samples == 8 ?
-      WC3C_MSAA_MODE_8X_DISABLED : WC3C_MSAA_MODE_DISABLED;
+   uint32_t control = wvr->cs.msaa_samples == 16 ?
+      WC3C_MSAA_MODE_16X_DISABLED :
+      (wvr->cs.msaa_samples == 8 ? WC3C_MSAA_MODE_8X_DISABLED :
+       WC3C_MSAA_MODE_DISABLED);
 
    if (!wvr->cs.msaa_active)
       return true;

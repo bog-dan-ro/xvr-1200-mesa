@@ -466,6 +466,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (features & DRM_WILDCAT_FEATURE_MSAA4);
    cs->msaa8_supported = cs->msaa_supported && info->abi_minor >= 104 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_MSAA8);
+   cs->msaa16_supported = cs->msaa_supported && info->abi_minor >= 105 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_MSAA16);
    cs->accum_supported =
       info->abi_major == 1 && info->abi_minor >= 40 &&
       (features & DRM_WILDCAT_FEATURE_ACCUM);
@@ -3416,6 +3418,16 @@ wildcat_cs_finish(struct wildcat_cs *cs)
    return ret;
 }
 
+static uint32_t
+wildcat_cs_msaa_base(unsigned samples)
+{
+   if (samples == 16)
+      return WC3C_MSAA_MODE_16X_DISABLED;
+   if (samples == 8)
+      return WC3C_MSAA_MODE_8X_DISABLED;
+   return WC3C_MSAA_MODE_DISABLED;
+}
+
 int
 wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl)
 {
@@ -3424,8 +3436,7 @@ wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl)
       WC3C_MSAA_ALPHA_TO_COVERAGE | WC3C_MSAA_ALPHA_TO_ONE |
       WC3C_MSAA_COVERAGE_MASK;
 
-   uint32_t base = cs->msaa_samples == 8 ?
-      WC3C_MSAA_MODE_8X_DISABLED : WC3C_MSAA_MODE_DISABLED;
+   uint32_t base = wildcat_cs_msaa_base(cs->msaa_samples);
 
    if ((msctrl & ~variable) != base) {
       errno = EINVAL;
@@ -3446,8 +3457,9 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
        (!enable || cs->msaa_samples == samples))
       return 0;
    if (!cs->msaa_supported ||
-       (enable && samples != 4 && samples != 8) ||
+       (enable && samples != 4 && samples != 8 && samples != 16) ||
        (samples == 8 && !cs->msaa8_supported) ||
+       (samples == 16 && !cs->msaa16_supported) ||
        (enable && cs->msaa_active)) {
       errno = EOPNOTSUPP;
       return -1;
@@ -3465,8 +3477,7 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
    if (wildcat_cs_submit_disabled()) {
       cs->msaa_active = enable;
       cs->msaa_samples = samples;
-      cs->msctrl = samples == 8 ?
-         WC3C_MSAA_MODE_8X_DISABLED : WC3C_MSAA_MODE_DISABLED;
+      cs->msctrl = wildcat_cs_msaa_base(samples);
       cs->stream_execute_function = WC3C_EXEC_FUNCTION;
       return 0;
    }
@@ -3489,8 +3500,7 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
 
    cs->msaa_active = enable;
    cs->msaa_samples = samples;
-   cs->msctrl = samples == 8 ?
-      WC3C_MSAA_MODE_8X_DISABLED : WC3C_MSAA_MODE_DISABLED;
+   cs->msctrl = wildcat_cs_msaa_base(samples);
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    return 0;
 }
