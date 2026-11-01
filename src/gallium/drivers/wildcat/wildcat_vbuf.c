@@ -2328,8 +2328,10 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
        (color->texture->target != PIPE_TEXTURE_2D &&
         color->texture->target != PIPE_TEXTURE_RECT) ||
        color->texture->width0 != sw || color->texture->height0 != sh ||
-       color->texture->nr_samples != 4 ||
-       color->texture->nr_storage_samples != 4 ||
+       (color->texture->nr_samples != 4 &&
+        color->texture->nr_samples != 8) ||
+       (color->texture->nr_samples == 8 && !wvr->cs.msaa8_supported) ||
+       color->texture->nr_storage_samples != color->texture->nr_samples ||
        !(color->texture->bind & PIPE_BIND_RENDER_TARGET))
       return false;
    if (color->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
@@ -2345,8 +2347,8 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
        (zs->texture->target != PIPE_TEXTURE_2D &&
         zs->texture->target != PIPE_TEXTURE_RECT) ||
        zs->texture->width0 != sw || zs->texture->height0 != sh ||
-       zs->texture->nr_samples != 4 ||
-       zs->texture->nr_storage_samples != 4)
+       zs->texture->nr_samples != color->texture->nr_samples ||
+       zs->texture->nr_storage_samples != color->texture->nr_samples)
       return false;
    switch (zs->format) {
    case PIPE_FORMAT_Z16_UNORM:
@@ -4934,7 +4936,8 @@ wildcat_vbuf_msaa_control(struct wildcat_vbuf_render *wvr)
 {
    const struct pipe_rasterizer_state *raster = wvr->softpipe->rasterizer;
    const struct pipe_blend_state *blend = wvr->softpipe->blend;
-   uint32_t control = WC3C_MSAA_MODE_DISABLED;
+   uint32_t control = wvr->cs.msaa_samples == 8 ?
+      WC3C_MSAA_MODE_8X_DISABLED : WC3C_MSAA_MODE_DISABLED;
 
    if (!wvr->cs.msaa_active)
       return true;
@@ -21277,6 +21280,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    struct pipe_resource *old_color = NULL, *new_color = NULL;
    bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
    bool new_msaa;
+   unsigned new_msaa_samples;
    bool target_bound = false;
    bool adopt_window;
 
@@ -21334,6 +21338,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * mismatched cached mode before that comparison rather than afterwards. */
    wildcat_vbuf_invalidate_mismatched_scanout(wvr, fb);
    new_msaa = wildcat_vbuf_native_msaa_eligible(wvr, fb);
+   new_msaa_samples = new_msaa ? fb->cbufs[0].texture->nr_samples : 0;
    old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
                    wildcat_vbuf_fb_is_offscreen(wvr, old_fb);
    new_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
@@ -21360,8 +21365,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     */
    (void)wildcat_cs_flush(&wvr->cs);
 
-   if (wvr->cs.msaa_active && !new_msaa)
-      (void)wildcat_cs_set_msaa(&wvr->cs, false);
+   if (wvr->cs.msaa_active &&
+       wvr->cs.msaa_samples != new_msaa_samples)
+      (void)wildcat_cs_set_msaa(&wvr->cs, 0);
 
    /*
     * `wvr->cs.offscreen_target` is the third condition, and it is the one that
@@ -21445,9 +21451,10 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * exposing the private four-sample attachment to the state tracker. */
    if (new_msaa && !wvr->cs.msaa_active) {
       if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
-          !wildcat_cs_set_msaa(&wvr->cs, true)) {
+          !wildcat_cs_set_msaa(&wvr->cs, new_msaa_samples)) {
          if (wildcat_trace_enabled())
-            mesa_logw("wildcat: native 4x MSAA framebuffer acquired\n");
+            mesa_logw("wildcat: native %ux MSAA framebuffer acquired\n",
+                      new_msaa_samples);
       }
    }
 

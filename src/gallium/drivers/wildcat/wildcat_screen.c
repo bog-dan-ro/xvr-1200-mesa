@@ -79,7 +79,10 @@ wildcat_is_native_window_msaa_supported(struct pipe_screen *screen,
        wildcat->drm_info.abi_major != DRM_WILDCAT_ABI_MAJOR ||
        wildcat->drm_info.abi_minor < 39 ||
        !(wildcat->drm_info.features & DRM_WILDCAT_FEATURE_MSAA4) ||
-       sample_count != 4 || !double_buffered)
+       (sample_count != 4 &&
+        !(sample_count == 8 && wildcat->drm_info.abi_minor >= 104 &&
+          (wildcat->drm_info.features2 & DRM_WILDCAT_FEATURE2_MSAA8))) ||
+       !double_buffered)
       return false;
 
    switch (color_format) {
