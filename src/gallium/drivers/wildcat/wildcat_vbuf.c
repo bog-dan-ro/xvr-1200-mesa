@@ -533,6 +533,8 @@ struct wildcat_texenv_program {
 struct wildcat_two_unit_env {
    uint32_t base_format[2];
    int env_color_slot[2];
+   /* A fixed glTexCoord folded into an FS constant for either sampler. */
+   int coord_const_slot[2];
    /* The constant st/mesa folded a constant glColor into, else -1. */
    int primary_color_slot;
    struct wc3c_tex_combine combine1;
@@ -9164,14 +9166,15 @@ wildcat_vbuf_two_unit_env_program(const struct wildcat_cs *cs,
    p = calloc(1, sizeof(*p));
    if (!p)
       return false;
-   /* A folded coordinate would need its own draw-time check per unit. */
    if (!wc_fs_eval_decode(fs, 3u, p) ||
-       p->coord_const[0] >= 0 || p->coord_const[1] >= 0 ||
-       (p->coord_input[0] < 0 && p->coord_input[1] < 0))
+       (p->coord_input[0] < 0 && p->coord_const[0] < 0 &&
+        p->coord_input[1] < 0 && p->coord_const[1] < 0))
       goto out;
    for (unsigned u = 0; u < 2; u++)
-      if (p->coord_input[u] < 0)
+      if (p->coord_input[u] < 0 && p->coord_const[u] < 0) {
          p->coord_input[u] = p->coord_input[u ^ 1u];
+         p->coord_const[u] = p->coord_const[u ^ 1u];
+      }
    for (unsigned s = 0; s < WC_FS_EVAL_CONSTS; s++)
       if (p->const_read & (1u << s)) {
          if (nslots == 3)
@@ -9262,6 +9265,8 @@ wildcat_vbuf_two_unit_env_program(const struct wildcat_cs *cs,
          out->base_format[1] = WC3C_TEX_BASE_RGBA;
          out->env_color_slot[0] = mode == WC3C_TEXENV_BLEND ? k_slot[0] : -1;
          out->env_color_slot[1] = k_slot[1];
+         out->coord_const_slot[0] = p->coord_const[0];
+         out->coord_const_slot[1] = p->coord_const[1];
          out->primary_color_slot = role_slot[2];
          out->combine1 = c;
          coord_input[0] = (unsigned)p->coord_input[0];
@@ -9293,6 +9298,8 @@ wildcat_vbuf_two_unit_modulate_memo(struct wildcat_vbuf_render *wvr,
       m->u.two_unit.alpha_slot = -1;
       m->u.two_unit.env_mode[0] = WC3C_TEXENV_MODULATE;
       m->u.two_unit.env_mode[1] = WC3C_TEXENV_MODULATE;
+      m->u.two_unit.env.coord_const_slot[0] = -1;
+      m->u.two_unit.env.coord_const_slot[1] = -1;
       m->ok = wildcat_vbuf_two_unit_modulate_shader(fs, m->u.two_unit.coord_input,
                                                     m->u.two_unit.base_rgb);
       if (!m->ok &&
@@ -9875,11 +9882,11 @@ unsupported:
     * containing it -- while the 2D and 3D arms of the same test passed, because
     * there t is a real axis.
     *
-    * The r axis has the identical problem in principle and is deliberately NOT
-    * touched: wc3c_validate (wildcat_3d_client.h:1786) requires unit 1's wrap_r
-    * to be REPEAT, so forcing it would have the kernel reject every two-unit
-    * submission.  Nothing in the profile drives r outside [0,1), so there is no
-    * evidence of a fault to weigh against that.
+    * The r axis of a 2D texture is also ignored.  Unit 1's validated frame
+    * requires REPEAT there, so normalize it regardless of the rectangle
+    * sampler's unused wrap_r.  st_DrawPixels binds a rectangle sampler with
+    * CLAMP_TO_EDGE on all axes; preserving that unused R setting would make
+    * the two-unit state block refuse the entire draw.
     */
    if (view->target == PIPE_TEXTURE_1D)
       wrap_t = WC3C_TEXWRAP_CLAMP_TO_EDGE;
@@ -9887,6 +9894,8 @@ unsupported:
       wrap_s = wrap_t = wrap_r = WC3C_TEXWRAP_CLAMP_TO_EDGE;
       mirror_s = mirror_t = mirror_r = false;
    }
+   if (hw_unit == 1 && target == WC3C_TEX_TARGET_2D)
+      wrap_r = WC3C_TEXWRAP_REPEAT;
    mirror_axes = (mirror_s ? 1u : 0u) | (mirror_t ? 2u : 0u) |
                  (mirror_r ? 4u : 0u);
    min_filter = (samp && samp->min_img_filter == PIPE_TEX_FILTER_LINEAR) ?
@@ -10490,6 +10499,41 @@ wildcat_vbuf_texenv_coord_ok(const struct softpipe_context *sp,
    return c[0] == 0.0f && c[1] == 0.0f && c[3] != 0.0f;
 }
 
+/* A folded two-unit coordinate is supplied as the packer's constant s/t
+ * when the draw module has no varying for that hardware unit.  Limit this
+ * path to q=1, which covers glTexCoord2f and agrees for TEX and TXP. */
+static bool
+wildcat_vbuf_two_unit_coord(const struct softpipe_context *sp,
+                            int slot, float *s, float *t)
+{
+   const struct tgsi_exec_consts_info *ci =
+      &sp->mapped_constants[MESA_SHADER_FRAGMENT][0];
+   const float *c;
+
+   if (slot < 0) {
+      *s = *t = 0.0f;
+      return true;
+   }
+   if (!ci->ptr || ci->size < (unsigned)(slot + 1) * 4 * sizeof(float))
+      return false;
+   c = (const float *)ci->ptr + slot * 4;
+   if (!isfinite(c[0]) || !isfinite(c[1]) || c[3] != 1.0f)
+      return false;
+   *s = c[0];
+   *t = c[1];
+   return true;
+}
+
+static bool
+wildcat_vbuf_two_unit_coords_ok(const struct softpipe_context *sp,
+                                const struct wildcat_two_unit_env *env)
+{
+   float s, t;
+
+   return wildcat_vbuf_two_unit_coord(sp, env->coord_const_slot[0], &s, &t) &&
+          wildcat_vbuf_two_unit_coord(sp, env->coord_const_slot[1], &s, &t);
+}
+
 static bool
 wildcat_vbuf_decal_view_ok(struct softpipe_context *sp, unsigned unit)
 {
@@ -10513,6 +10557,7 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
    bool base_format_rgb[2] = { false, false };
    uint32_t env_mode[2];
    int two_unit_rgb_slot = -1, two_unit_alpha_slot = -1;
+   struct wildcat_two_unit_env two_unit_env;
    unsigned mask;
 
    if (!sp->fs_variant)
@@ -10587,8 +10632,10 @@ wildcat_vbuf_fs_texture_unexpressible(struct softpipe_context *sp,
        wildcat_vbuf_two_unit_modulate_memo(wvr, sp->fs_variant, coord_input,
                                            base_format_rgb, env_mode,
                                            &two_unit_rgb_slot,
-                                           &two_unit_alpha_slot, NULL) &&
-       wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot))
+                                           &two_unit_alpha_slot,
+                                           &two_unit_env) &&
+       wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot) &&
+       wildcat_vbuf_two_unit_coords_ok(sp, &two_unit_env))
       return false;		/* a recognized two-unit form */
    /*
     * The C5 divert fires HERE, before sync_texture's WILDCAT_DUMP_FS branch
@@ -10634,7 +10681,8 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
                                                    &two_unit_rgb_slot,
                                                    &two_unit_alpha_slot,
                                                    &two_unit_env) &&
-               wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot);
+               wildcat_vbuf_two_unit_alpha_ok(sp, two_unit_alpha_slot) &&
+               wildcat_vbuf_two_unit_coords_ok(sp, &two_unit_env);
    if (!sp->fs_variant || (mask != 1 && mask != 2 && !two_units)) {
       /*
        * WILDCAT_DUMP_FS dumps any fragment program this driver cannot express,
@@ -10685,6 +10733,12 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
          unsigned in = coord_input[u];
          const struct tgsi_shader_info *info = &sp->fs_variant->info;
 
+         if (two_unit_env.coord_const_slot[u] >= 0) {
+            wvr->texture_unit[u] = u;
+            wvr->coord_index[u] = UINT_MAX;
+            continue;
+         }
+
          if (in >= info->num_inputs ||
              (info->input_semantic_name[in] != TGSI_SEMANTIC_TEXCOORD &&
               info->input_semantic_name[in] != TGSI_SEMANTIC_GENERIC)) {
@@ -10728,6 +10782,19 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
       }
       if (wvr->cs.texture.levels > 1u || wvr->cs.texture1.levels > 1u)
          wildcat_drops.two_unit_mip_draws++;
+      for (unsigned u = 0; u < 2; u++)
+         if (two_unit_env.coord_const_slot[u] >= 0) {
+            float s, t;
+
+            /* The gate read these same constants before vertex_info. */
+            if (!wildcat_vbuf_two_unit_coord(sp,
+                    two_unit_env.coord_const_slot[u], &s, &t)) {
+               wildcat_cs_disable_texture(&wvr->cs);
+               return;
+            }
+            wvr->tex_s_bias[u] += s * wvr->tex_s_scale[u];
+            wvr->tex_t_bias[u] += t * wvr->tex_t_scale[u];
+         }
       wvr->texture_units = 2;
       /* The replace form's colour is the CONSTANT (C.rgb or white, C.w);
        * the pack loop and the vbuf flat colour both read these slots. */
@@ -18183,8 +18250,14 @@ probed:
                   float rq;
 
                   if (tex_slot[u] < 0) {
-                     wildcat_pack_float(&ot[0], 0.0f);
-                     wildcat_pack_float(&ot[1], 0.0f);
+                     /* A constant FS texcoord has no VS output.  The
+                      * texture sync folded it into the POT scale/bias. */
+                     wildcat_pack_float(&ot[0],
+                        wvr->coord_index[u] == UINT_MAX ?
+                           wvr->tex_s_bias[u] : 0.0f);
+                     wildcat_pack_float(&ot[1],
+                        wvr->coord_index[u] == UINT_MAX ?
+                           wvr->tex_t_bias[u] : 0.0f);
                      if (texcoords == 3)
                         wildcat_pack_float(&ot[2], 0.0f);
                      continue;
