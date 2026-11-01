@@ -20248,12 +20248,6 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
       WILDCAT_CLEAR_SKIP("kernel has no ABI 1.34 stencil feature");
    if ((buffers & PIPE_CLEAR_STENCIL) && !(stencil_clear_mask & 0xff))
       WILDCAT_CLEAR_SKIP("stencil clear fully masked out");
-   if (wvr->cs.msaa_active && wvr->cs.msaa_stencil &&
-       (buffers & PIPE_CLEAR_STENCIL) &&
-       (((buffers & (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) !=
-         (PIPE_CLEAR_COLOR0 | PIPE_CLEAR_DEPTH)) ||
-        stencil_clear_mask != 0xff))
-      WILDCAT_CLEAR_SKIP("MSAA stencil clear is outside the vendor full-mask arm");
    if ((buffers & PIPE_CLEAR_STENCIL) &&
        !wvr->softpipe->framebuffer.zsbuf.texture)
       WILDCAT_CLEAR_SKIP("stencil requested but the framebuffer has no zsbuf");
