@@ -182,6 +182,7 @@ struct wildcat_cs {
     */
    struct wc3c_polygon_stipple_state poly_stipple;
    bool poly_stipple_supported;
+   bool polygon_smooth_supported;
 
    /*
     * Hardware transform and cull (ABI 1.16).
@@ -819,6 +820,7 @@ void wildcat_cs_set_polygon_offset(struct wildcat_cs *cs, bool fill_enabled,
  */
 void wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
                                     const uint32_t mask[32]);
+void wildcat_cs_set_polygon_smooth(struct wildcat_cs *cs, bool enabled);
 
 /*
  * Combined transform for the next begin.  `m` is 16 floats in stream order --
