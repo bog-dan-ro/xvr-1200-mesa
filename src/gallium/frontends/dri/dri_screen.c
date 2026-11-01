@@ -504,7 +504,7 @@ dri_fill_in_modes(struct dri_screen *screen)
        * configurations here.  Build one ZS/DB combination at a time so the
        * callback's restrictions cannot be broadened by a Cartesian product. */
       if (p_screen->is_native_window_msaa_supported) {
-         for (unsigned candidate = 4; candidate <= 8; candidate *= 2) {
+         for (unsigned candidate = 4; candidate <= 16; candidate *= 2) {
             bool regular_mode = false;
 
             for (i = 0; i < num_msaa_modes; i++)
