@@ -468,6 +468,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       (info->features2 & DRM_WILDCAT_FEATURE2_MSAA8);
    cs->msaa16_supported = cs->msaa_supported && info->abi_minor >= 105 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_MSAA16);
+   cs->msaa_stencil_supported = cs->msaa_supported && info->abi_minor >= 107 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_MSAA_STENCIL);
    cs->accum_supported =
       info->abi_major == 1 && info->abi_minor >= 40 &&
       (features & DRM_WILDCAT_FEATURE_ACCUM);
@@ -1588,7 +1590,7 @@ wildcat_cs_fini(struct wildcat_cs *cs)
 {
    wildcat_cs_accum_release(cs);
    if (cs->msaa_active)
-      (void)wildcat_cs_set_msaa(cs, 0);
+      (void)wildcat_cs_set_msaa(cs, 0, false);
    if (cs->offscreen_target)
       (void)wildcat_cs_set_target(cs, false, 0, 0);
    /* A native window context owns double buffering independently of the X
@@ -3419,13 +3421,14 @@ wildcat_cs_finish(struct wildcat_cs *cs)
 }
 
 static uint32_t
-wildcat_cs_msaa_base(unsigned samples)
+wildcat_cs_msaa_base(unsigned samples, bool stencil)
 {
    if (samples == 16)
       return WC3C_MSAA_MODE_16X_DISABLED;
    if (samples == 8)
       return WC3C_MSAA_MODE_8X_DISABLED;
-   return WC3C_MSAA_MODE_DISABLED;
+   return stencil ? WC3C_MSAA_MODE_DISABLED & ~0x80000000u :
+      WC3C_MSAA_MODE_DISABLED;
 }
 
 int
@@ -3436,7 +3439,8 @@ wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl)
       WC3C_MSAA_ALPHA_TO_COVERAGE | WC3C_MSAA_ALPHA_TO_ONE |
       WC3C_MSAA_COVERAGE_MASK;
 
-   uint32_t base = wildcat_cs_msaa_base(cs->msaa_samples);
+   uint32_t base = wildcat_cs_msaa_base(cs->msaa_samples,
+                                        cs->msaa_stencil);
 
    if ((msctrl & ~variable) != base) {
       errno = EINVAL;
@@ -3447,19 +3451,21 @@ wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl)
 }
 
 int
-wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
+wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples, bool stencil)
 {
    struct drm_wildcat_msaa request = {0};
    bool enable = samples != 0;
    int ret;
 
    if (cs->msaa_active == enable &&
-       (!enable || cs->msaa_samples == samples))
+       (!enable || (cs->msaa_samples == samples &&
+                    cs->msaa_stencil == stencil)))
       return 0;
    if (!cs->msaa_supported ||
        (enable && samples != 4 && samples != 8 && samples != 16) ||
        (samples == 8 && !cs->msaa8_supported) ||
        (samples == 16 && !cs->msaa16_supported) ||
+       (stencil && (!cs->msaa_stencil_supported || samples != 4)) ||
        (enable && cs->msaa_active)) {
       errno = EOPNOTSUPP;
       return -1;
@@ -3477,13 +3483,15 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
    if (wildcat_cs_submit_disabled()) {
       cs->msaa_active = enable;
       cs->msaa_samples = samples;
-      cs->msctrl = wildcat_cs_msaa_base(samples);
+      cs->msaa_stencil = stencil;
+      cs->msctrl = wildcat_cs_msaa_base(samples, stencil);
       cs->stream_execute_function = WC3C_EXEC_FUNCTION;
       return 0;
    }
 
    request.size = sizeof(request);
    request.samples = samples;
+   request.flags = stencil ? DRM_WILDCAT_MSAA_FLAG_STENCIL : 0;
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_MSAA, &request);
    if (ret) {
       if (enable && !cs->warned_msaa) {
@@ -3500,7 +3508,8 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
 
    cs->msaa_active = enable;
    cs->msaa_samples = samples;
-   cs->msctrl = wildcat_cs_msaa_base(samples);
+   cs->msaa_stencil = stencil;
+   cs->msctrl = wildcat_cs_msaa_base(samples, stencil);
    cs->stream_execute_function = WC3C_EXEC_FUNCTION;
    return 0;
 }
@@ -3531,7 +3540,7 @@ wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
       return 0;
    if (cs->double_buffered == enable)
       return 0;
-   if (!enable && cs->msaa_active && wildcat_cs_set_msaa(cs, 0))
+   if (!enable && cs->msaa_active && wildcat_cs_set_msaa(cs, 0, false))
       return -1;
    if (wildcat_cs_submit_disabled())
       return 0;
@@ -3673,7 +3682,7 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
       errno = EOPNOTSUPP;
       return -1;
    }
-   if (offscreen && cs->msaa_active && wildcat_cs_set_msaa(cs, 0))
+   if (offscreen && cs->msaa_active && wildcat_cs_set_msaa(cs, 0, false))
       return -1;
    if (offscreen) {
       if (!width || !height) {
