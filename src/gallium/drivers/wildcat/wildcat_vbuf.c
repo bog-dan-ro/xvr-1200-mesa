@@ -2356,6 +2356,11 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
        zs->texture->nr_storage_samples != color->texture->nr_samples)
       return false;
    switch (zs->format) {
+   case PIPE_FORMAT_Z24_UNORM_S8_UINT:
+   case PIPE_FORMAT_S8_UINT_Z24_UNORM:
+      return color->texture->nr_samples == 4 &&
+         wvr->cs.msaa_stencil_supported &&
+         !util_format_has_alpha(color->texture->format);
    case PIPE_FORMAT_Z16_UNORM:
    case PIPE_FORMAT_Z24X8_UNORM:
    case PIPE_FORMAT_X8Z24_UNORM:
@@ -4944,7 +4949,9 @@ wildcat_vbuf_msaa_control(struct wildcat_vbuf_render *wvr)
    uint32_t control = wvr->cs.msaa_samples == 16 ?
       WC3C_MSAA_MODE_16X_DISABLED :
       (wvr->cs.msaa_samples == 8 ? WC3C_MSAA_MODE_8X_DISABLED :
-       WC3C_MSAA_MODE_DISABLED);
+       (wvr->cs.msaa_stencil ?
+        WC3C_MSAA_MODE_DISABLED & ~0x80000000u :
+        WC3C_MSAA_MODE_DISABLED));
 
    if (!wvr->cs.msaa_active)
       return true;
@@ -5137,7 +5144,8 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
 
       /* Stencil is still excluded.  The RHEL3 MS fragment frame carries no
        * independently validated partial RGB write-mask form. */
-      state->stencil = 0;
+      if (!wvr->cs.msaa_stencil)
+         state->stencil = 0;
       if ((mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
          return wildcat_vbuf_fragment_unsupported(wvr,
             "native MSAA requires full RGB colour writes");
@@ -21295,6 +21303,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    struct pipe_resource *old_color = NULL, *new_color = NULL;
    bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
    bool new_msaa;
+   bool new_msaa_stencil;
    unsigned new_msaa_samples;
    bool target_bound = false;
    bool adopt_window;
@@ -21354,6 +21363,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    wildcat_vbuf_invalidate_mismatched_scanout(wvr, fb);
    new_msaa = wildcat_vbuf_native_msaa_eligible(wvr, fb);
    new_msaa_samples = new_msaa ? fb->cbufs[0].texture->nr_samples : 0;
+   new_msaa_stencil = new_msaa && fb->zsbuf.texture &&
+      util_format_has_stencil(util_format_description(fb->zsbuf.format));
    old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
                    wildcat_vbuf_fb_is_offscreen(wvr, old_fb);
    new_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
@@ -21381,8 +21392,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    (void)wildcat_cs_flush(&wvr->cs);
 
    if (wvr->cs.msaa_active &&
-       wvr->cs.msaa_samples != new_msaa_samples)
-      (void)wildcat_cs_set_msaa(&wvr->cs, 0);
+       (wvr->cs.msaa_samples != new_msaa_samples ||
+        wvr->cs.msaa_stencil != new_msaa_stencil))
+      (void)wildcat_cs_set_msaa(&wvr->cs, 0, false);
 
    /*
     * `wvr->cs.offscreen_target` is the third condition, and it is the one that
@@ -21466,7 +21478,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * exposing the private four-sample attachment to the state tracker. */
    if (new_msaa && !wvr->cs.msaa_active) {
       if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
-          !wildcat_cs_set_msaa(&wvr->cs, new_msaa_samples)) {
+          !wildcat_cs_set_msaa(&wvr->cs, new_msaa_samples,
+                              new_msaa_stencil)) {
          if (wildcat_trace_enabled())
             mesa_logw("wildcat: native %ux MSAA framebuffer acquired\n",
                       new_msaa_samples);

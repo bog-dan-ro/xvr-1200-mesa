@@ -441,7 +441,9 @@ struct wildcat_cs {
    bool msaa_supported;
    bool msaa8_supported;
    bool msaa16_supported;
+   bool msaa_stencil_supported;
    bool msaa_active;
+   bool msaa_stencil;
    bool warned_msaa;
    uint32_t msaa_samples;
    uint32_t msctrl;
@@ -986,7 +988,7 @@ int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
 int wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable);
 
 /* Acquire/release the native store and resolver for this DRM file. */
-int wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples);
+int wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples, bool stencil);
 
 /* Set the exact RHEL3 live GL multisample-control word for the next draw. */
 int wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl);
