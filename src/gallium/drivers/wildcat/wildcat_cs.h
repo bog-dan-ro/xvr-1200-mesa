@@ -440,6 +440,7 @@ struct wildcat_cs {
    /* Native-window multisample store/resolver ownership. */
    bool msaa_supported;
    bool msaa8_supported;
+   bool msaa16_supported;
    bool msaa_active;
    bool warned_msaa;
    uint32_t msaa_samples;
