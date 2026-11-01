@@ -226,7 +226,8 @@ wildcat_cs_rare_state_live(const struct wildcat_cs *cs)
             cs->poly_offset.prev_armed)) ||
           (cs->poly_stipple_supported &&
            (wc3c_polygon_stipple_live(&cs->poly_stipple) != 0 ||
-            cs->poly_stipple.prev_enabled)) ||
+            cs->poly_stipple.prev_enabled || cs->poly_stipple.smooth ||
+            cs->poly_stipple.prev_smooth)) ||
           cs->lighting.enabled || cs->lighting.prev_enabled ||
           cs->clip.enabled || cs->texgen.enabled;
 }
@@ -297,6 +298,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->primitive_raster.line_stipple_pattern = 0xffffu;
    cs->polygon_offset_supported = features & DRM_WILDCAT_FEATURE_POLYGON_OFFSET;
    cs->poly_stipple_supported = features & DRM_WILDCAT_FEATURE_POLY_STIPPLE;
+   cs->polygon_smooth_supported = cs->poly_stipple_supported &&
+      info->abi_minor >= 103;
    /*
     * PERSISTENT COUGAR REGISTERS MUST BE CLAIMED, NOT ASSUMED.
     *
@@ -1563,6 +1566,12 @@ wildcat_cs_set_polygon_stipple(struct wildcat_cs *cs, bool enabled,
          wc3c_polygon_stipple_wire_word(mask[(31u - w) & 31u]);
 }
 
+void
+wildcat_cs_set_polygon_smooth(struct wildcat_cs *cs, bool enabled)
+{
+   cs->poly_stipple.smooth = enabled && cs->polygon_smooth_supported;
+}
+
 /*
  * Texture allocations are deliberately NOT released here: the resident set is
  * owned by wildcat_vbuf.c, which frees it in its own teardown, and the kernel
@@ -2364,12 +2373,14 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
    if (cs->poly_stipple_supported) {
       bool live = wc3c_polygon_stipple_live(&cs->poly_stipple) != 0;
 
-      if (live || cs->poly_stipple.prev_enabled) {
+      if (live || cs->poly_stipple.prev_enabled ||
+          cs->poly_stipple.smooth || cs->poly_stipple.prev_smooth) {
          wc3c_emit_polygon_stipple_state_units(
             &cs->stream, &cs->poly_stipple,
             cs->polygon_offset_supported ? &cs->poly_offset : NULL,
             wildcat_cs_units(cs));
          cs->poly_stipple.prev_enabled = live;
+         cs->poly_stipple.prev_smooth = cs->poly_stipple.smooth;
          if (cs->stream.failed)
             return -1;
       }
