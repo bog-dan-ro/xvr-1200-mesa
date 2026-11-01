@@ -2336,7 +2336,10 @@ wildcat_vbuf_native_msaa_eligible(struct wildcat_vbuf_render *wvr,
        color->texture->nr_storage_samples != color->texture->nr_samples ||
        !(color->texture->bind & PIPE_BIND_RENDER_TARGET))
       return false;
-   if (color->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+   if (color->format != PIPE_FORMAT_B8G8R8A8_UNORM &&
+       color->format != PIPE_FORMAT_R8G8B8A8_UNORM &&
+       color->format != PIPE_FORMAT_A8R8G8B8_UNORM &&
+       color->format != PIPE_FORMAT_B8G8R8X8_UNORM &&
        color->format != PIPE_FORMAT_R8G8B8X8_UNORM &&
        color->format != PIPE_FORMAT_X8R8G8B8_UNORM)
       return false;
@@ -5040,7 +5043,7 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    state->dst_rgb = WC3C_BLEND_ZERO;
    state->src_alpha = WC3C_BLEND_ONE;
    state->dst_alpha = WC3C_BLEND_ZERO;
-   if (wvr->cs.dest_alpha_supported && !wvr->cs.msaa_active) {
+   if (wvr->cs.dest_alpha_supported) {
       unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
 
       if (!have_color)
@@ -5132,9 +5135,8 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
    if (wvr->cs.msaa_active) {
       unsigned mask = blend ? blend->rt[0].colormask : PIPE_MASK_RGBA;
 
-      /* This bounded visual has no alpha or stencil planes, and the RHEL3
-       * MS fragment frame carries no independently validated colour-mask
-       * form.  Preserve exactness by accepting only full RGB writes. */
+      /* Stencil is still excluded.  The RHEL3 MS fragment frame carries no
+       * independently validated partial RGB write-mask form. */
       state->stencil = 0;
       if ((mask & PIPE_MASK_RGB) != PIPE_MASK_RGB)
          return wildcat_vbuf_fragment_unsupported(wvr,
