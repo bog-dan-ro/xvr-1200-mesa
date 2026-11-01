@@ -11068,6 +11068,9 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast && rast->poly_stipple_enable,
       wvr->poly_stipple);
+   wildcat_cs_set_polygon_smooth(&wvr->cs,
+      rast && primitive.primitive == WC3C_PRIMITIVE_TRIANGLES &&
+      rast->poly_smooth);
 
    /*
     * The draw module already transformed, clipped, culled and viewport-mapped
@@ -17724,6 +17727,7 @@ probed:
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast->poly_stipple_enable,
       wvr->poly_stipple);
+   wildcat_cs_set_polygon_smooth(&wvr->cs, rast->poly_smooth);
    if (poly_hw) {
       /*
        * ABI 1.43.  The edges / vertices a LINE / POINT face produces rasterize
@@ -19094,6 +19098,7 @@ wildcat_vbuf_push_color(struct pipe_context *pipe,
    wildcat_cs_set_primitive_raster(&wvr->cs, NULL);
    wildcat_cs_set_polygon_offset(&wvr->cs, false, 0.0f, 0.0f);
    wildcat_cs_set_polygon_stipple(&wvr->cs, false, wvr->poly_stipple);
+   wildcat_cs_set_polygon_smooth(&wvr->cs, false);
    wildcat_cs_set_transform(&wvr->cs, NULL);
    wildcat_cs_set_modelview(&wvr->cs, NULL);
    wildcat_cs_set_lighting(&wvr->cs, NULL);
