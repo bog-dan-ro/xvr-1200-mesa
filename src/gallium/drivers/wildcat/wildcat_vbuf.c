@@ -22416,7 +22416,35 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
       return;
 
    if (dst_bound) {
+      /* A scissored FBO blit preserves untouched destination pixels.  The
+       * softpipe blitter reads and writes resource memory, so first stage
+       * both hardware-owned surfaces and run its draws with its own backend. */
+      wildcat_sync_blit_source(pipe, wvr, info);
+      if ((info->mask & PIPE_MASK_RGBA) &&
+          wvr->native_color == info->dst.resource) {
+         struct pipe_box box = {0, 0, 0, fb->width, fb->height, 1};
+         struct pipe_transfer *transfer = NULL;
+         void *ptr = pipe->texture_map(pipe, info->dst.resource,
+                                       info->dst.level, PIPE_MAP_READ,
+                                       &box, &transfer);
+
+         if (ptr) {
+            pipe->texture_unmap(pipe, transfer);
+            wildcat_vbuf_mark_software_color(wvr, info->dst.resource);
+         }
+      }
+      wvr->software_render = true;
+      wildcat_software_render_wvr = wvr;
+      draw_set_rasterize_stage(wvr->softpipe->draw, wvr->fallback_stage);
+      draw_set_render(wvr->softpipe->draw, wvr->softpipe->vbuf_backend);
       wvr->fallback_blit(pipe, info);
+      draw_set_rasterize_stage(wvr->softpipe->draw, wvr->native_stage);
+      draw_set_render(wvr->softpipe->draw, &wvr->base);
+      wildcat_software_render_wvr = NULL;
+      wvr->software_render = false;
+      if ((info->mask & PIPE_MASK_RGBA) &&
+          fb->nr_cbufs && fb->cbufs[0].texture == info->dst.resource)
+         wildcat_vbuf_mark_software_color(wvr, info->dst.resource);
       if ((info->mask & PIPE_MASK_Z) &&
           fb->zsbuf.texture == info->dst.resource)
          wildcat_vbuf_mark_software_depth(wvr, info->dst.resource);
