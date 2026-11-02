@@ -84,6 +84,7 @@ st_wildcat_retract_extension(const char *name)
    static const char *const retracted[] = {
       "GL_ARB_point_parameters",
       "GL_EXT_point_parameters",
+      "GL_ARB_color_buffer_float",
       /* Shader object/language entry points are visible through Mesa's
        * dummy_true gate even though Wildcat has GLSL feature level zero. */
       "GL_AMD_shader_trinary_minmax",
@@ -126,6 +127,9 @@ st_filter_wildcat_native_extensions(struct gl_context *ctx,
    /* ARB_occlusion_query is enabled by _mesa_init_extensions regardless of
     * Gallium caps, so the screen override alone cannot retract its string. */
    ctx->Extensions.ARB_occlusion_query = GL_FALSE;
+   /* Keep softpipe's unclamped-color machinery for fixed-function fog:
+    * clearing either the Gallium cap or this internal flag fails GL 1.0/1.1
+    * fog tests.  The public float-color string is filtered above. */
 
    all = (char *)_mesa_make_extension_string(ctx);
    if (!all)
