@@ -73,11 +73,41 @@
 #include "compiler/glsl/glsl_parser_extras.h"
 #include "nir.h"
 
-/* Mesa's dummy_true gate shares one flag among many extension names, so the
- * point-parameter strings cannot be cleared through gl_extensions without
- * also hiding core 1.3 features such as ARB_multitexture.  This GL 1.3-only
- * driver override filters the public string after Mesa computes the version.
+/* Mesa's dummy_true gate shares one flag among many extension names, so
+ * these strings cannot be cleared through gl_extensions without also hiding
+ * core 1.3 features such as ARB_multitexture.  This GL 1.3-only driver
+ * override filters the public string after Mesa computes the version.
  * glGetStringi is unavailable on this context. */
+static bool
+st_wildcat_retract_extension(const char *name)
+{
+   static const char *const retracted[] = {
+      "GL_ARB_point_parameters",
+      "GL_EXT_point_parameters",
+      /* Shader object/language entry points are visible through Mesa's
+       * dummy_true gate even though Wildcat has GLSL feature level zero. */
+      "GL_AMD_shader_trinary_minmax",
+      "GL_ARB_derivative_control",
+      "GL_ARB_explicit_attrib_location",
+      "GL_ARB_explicit_uniform_location",
+      "GL_ARB_fragment_coord_conventions",
+      "GL_ARB_get_program_binary",
+      "GL_ARB_parallel_shader_compile",
+      "GL_ARB_program_interface_query",
+      "GL_ARB_separate_shader_objects",
+      "GL_ARB_shader_objects",
+      "GL_ARB_shading_language_100",
+      "GL_ARB_shading_language_include",
+      "GL_ARB_uniform_buffer_object",
+      "GL_KHR_parallel_shader_compile",
+   };
+
+   for (unsigned i = 0; i < ARRAY_SIZE(retracted); i++)
+      if (!strcmp(name, retracted[i]))
+         return true;
+   return false;
+}
+
 static void
 st_filter_wildcat_native_extensions(struct gl_context *ctx,
                                     struct pipe_screen *screen)
@@ -103,8 +133,7 @@ st_filter_wildcat_native_extensions(struct gl_context *ctx,
    }
    for (part = strtok_r(all, " ", &save); part;
         part = strtok_r(NULL, " ", &save)) {
-      if (!strcmp(part, "GL_ARB_point_parameters") ||
-          !strcmp(part, "GL_EXT_point_parameters"))
+      if (st_wildcat_retract_extension(part))
          continue;
       size_t size = strlen(part);
 
