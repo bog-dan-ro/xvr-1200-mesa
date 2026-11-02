@@ -19868,7 +19868,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * the one reason that depends on whether the geometry path takes the
        * draw.
        */
-      other_divert = hidden_unavailable || logicop || stencil ||
+      /* Native submission writes exactly one colour target.  A depth-only
+       * FBO or independent draw buffers must stay in softpipe rather than
+       * reaching target selection and dropping the batch. */
+      other_divert = fb->nr_cbufs != 1 || hidden_unavailable ||
+                     logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || texture_program ||
                      bitmap_fragment || cube_mipmap ||
