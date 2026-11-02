@@ -19693,10 +19693,6 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool writes_stencil = wildcat_vbuf_draw_writes_stencil(wvr);
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
-      bool offscreen_flat_unknown =
-         wildcat_vbuf_fb_is_offscreen(wvr, fb) &&
-         draw_find_shader_output(sp->draw, TGSI_SEMANTIC_COLOR, 0) < 0 &&
-         !sp->mapped_constants[MESA_SHADER_FRAGMENT][0].ptr;
       bool hidden_unavailable =
          wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
          !wvr->cs.hidden_draw;
@@ -19875,8 +19871,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /* Native submission writes exactly one colour target.  A depth-only
        * FBO or independent draw buffers must stay in softpipe rather than
        * reaching target selection and dropping the batch. */
-      other_divert = fb->nr_cbufs != 1 || offscreen_flat_unknown ||
-                     hidden_unavailable ||
+      other_divert = fb->nr_cbufs != 1 || hidden_unavailable ||
                      logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || texture_program ||
