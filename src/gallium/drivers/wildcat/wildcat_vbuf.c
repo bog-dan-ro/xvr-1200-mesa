@@ -19683,7 +19683,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool samples_depth;
       bool shader_writes_depth;
       bool stencil_depth_equal;
-      bool counting_query;
+      bool counting_query, depth_clamp;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
       /* The separate-specular program: native only on the lit engine path. */
       bool sepspec_engine_only = false;
@@ -19708,6 +19708,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /* The native rasterizer never reaches softpipe's sample counter. */
       counting_query = sp->active_query_count ||
                        sp->active_statistics_queries;
+      /* Native clipping cannot clamp fragments outside the near/far planes.
+       * The draw module and softpipe together implement this rasterizer state. */
+      depth_clamp = sp->rasterizer &&
+                    (!sp->rasterizer->depth_clip_near ||
+                     !sp->rasterizer->depth_clip_far);
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       /* Native CLEAR rounds its depth to the geometry pipeline's float32
        * precision, so EQUAL after a clear can use the hardware stencil path. */
@@ -19869,7 +19874,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      shader_writes_depth || samples_depth ||
-                     stencil_depth_equal || counting_query ||
+                     stencil_depth_equal || counting_query || depth_clamp ||
                      software_color || software_depth;
 
       /*
