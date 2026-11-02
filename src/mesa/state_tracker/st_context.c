@@ -85,6 +85,12 @@ st_wildcat_retract_extension(const char *name)
       "GL_ARB_point_parameters",
       "GL_EXT_point_parameters",
       "GL_ARB_color_buffer_float",
+      /* Native float-texture mipmap generation and framebuffer sRGB
+       * conversion fail the extension-specific conformance probes. */
+      "GL_ARB_texture_float",
+      "GL_ATI_texture_float",
+      "GL_ARB_framebuffer_sRGB",
+      "GL_EXT_framebuffer_sRGB",
       /* Shader object/language entry points are visible through Mesa's
        * dummy_true gate even though Wildcat has GLSL feature level zero. */
       "GL_AMD_shader_trinary_minmax",
