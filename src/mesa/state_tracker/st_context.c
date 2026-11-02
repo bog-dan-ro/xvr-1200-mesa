@@ -94,6 +94,11 @@ st_wildcat_retract_extension(const char *name)
       /* BPTC float-mode readback fails even with the explicit softpipe
        * control, and native float/sRGB sampling also misses its values. */
       "GL_ARB_texture_compression_bptc",
+      /* These contracts fail focused probes in both native and explicit
+       * softpipe modes; no complete software route is available here. */
+      "GL_ARB_depth_buffer_float",
+      "GL_KHR_texture_compression_astc_ldr",
+      "GL_KHR_texture_compression_astc_sliced_3d",
       /* Shader object/language entry points are visible through Mesa's
        * dummy_true gate even though Wildcat has GLSL feature level zero. */
       "GL_AMD_shader_trinary_minmax",
