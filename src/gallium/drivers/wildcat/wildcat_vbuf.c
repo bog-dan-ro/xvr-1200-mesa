@@ -19749,7 +19749,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       bool cube_mipmap = false, two_unit_mipmap = false, mipmap_3d = false;
       bool cube_mirror = false, lod_bias = false;
-      bool signed_compressed_sampler = false;
+      bool snorm_sampler = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
          const struct pipe_sampler_view *cv =
@@ -19759,12 +19759,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                sp->samplers[MESA_SHADER_FRAGMENT][ci] : NULL;
 
          /* The native upload expands to unsigned RGBA8 and loses the
-          * negative half of signed compressed texels. */
-         if (cv && (cv->format == PIPE_FORMAT_RGTC1_SNORM ||
-                    cv->format == PIPE_FORMAT_RGTC2_SNORM ||
-                    cv->format == PIPE_FORMAT_LATC1_SNORM ||
-                    cv->format == PIPE_FORMAT_LATC2_SNORM))
-            signed_compressed_sampler = true;
+          * negative half of every SNORM format, compressed or plain. */
+         if (cv && util_format_is_snorm(cv->format))
+            snorm_sampler = true;
 
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
              cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
@@ -19886,7 +19883,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      blend_equation_split || texture_program ||
                      bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
-                     signed_compressed_sampler ||
+                     snorm_sampler ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || counting_query || depth_clamp ||
                      software_color || software_depth;
