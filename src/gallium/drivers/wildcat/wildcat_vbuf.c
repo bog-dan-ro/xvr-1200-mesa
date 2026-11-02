@@ -827,11 +827,6 @@ struct wildcat_vbuf_render {
     * until a successful native clear re-establishes hardware ownership. */
    struct pipe_resource *software_color;
 
-   /* Releasing the window's store for an FBO destroys its per-sample image.
-    * Its resolved shadow remains usable, but a new store cannot resume the
-    * same frame.  A recycled back buffer at a frame boundary may start one. */
-   bool msaa_wait_for_frame_boundary;
-
    /*
     * A frame has just ended and no framebuffer has been bound since.
     *
@@ -21386,17 +21381,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    (void)wildcat_cs_flush(&wvr->cs);
 
    if (wvr->cs.msaa_active &&
-       wvr->cs.msaa_samples != new_msaa_samples) {
-      /* The release resolves the store but its next acquisition initialises
-       * every sample anew.  Save the old window's resolved image while its
-       * target is still bound, before that image can be replaced by the FBO.
-       * Subsequent draws use this shadow for the rest of the frame. */
-      if (wvr->native_color && old_fb->nr_cbufs &&
-          old_fb->cbufs[0].texture == wvr->native_color)
-         wildcat_vbuf_freshen_resource(pipe, wvr, wvr->native_color, 0, 0);
-      wvr->msaa_wait_for_frame_boundary = true;
+       wvr->cs.msaa_samples != new_msaa_samples)
       (void)wildcat_cs_set_msaa(&wvr->cs, 0);
-   }
 
    /*
     * `wvr->cs.offscreen_target` is the third condition, and it is the one that
@@ -21478,11 +21464,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    /* Unlike ordinary windows, the resolver must target a hidden image from
     * the first draw.  Acquire double buffering and the native store before
     * exposing the private four-sample attachment to the state tracker. */
-   if (new_msaa && !wvr->cs.msaa_active &&
-       (!wvr->msaa_wait_for_frame_boundary || wvr->frame_boundary)) {
+   if (new_msaa && !wvr->cs.msaa_active) {
       if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
           !wildcat_cs_set_msaa(&wvr->cs, new_msaa_samples)) {
-         wvr->msaa_wait_for_frame_boundary = false;
          if (wildcat_trace_enabled())
             mesa_logw("wildcat: native %ux MSAA framebuffer acquired\n",
                       new_msaa_samples);
