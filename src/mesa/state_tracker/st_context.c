@@ -29,6 +29,7 @@
 #include "main/accum.h"
 #include "main/context.h"
 #include "main/debug_output.h"
+#include "main/extensions.h"
 #include "main/framebuffer.h"
 #include "main/glthread.h"
 #include "main/shaderobj.h"
@@ -71,6 +72,50 @@
 #include "cso_cache/cso_context.h"
 #include "compiler/glsl/glsl_parser_extras.h"
 #include "nir.h"
+
+/* Mesa's dummy_true gate shares one flag among many extension names, so the
+ * point-parameter strings cannot be cleared through gl_extensions without
+ * also hiding core 1.3 features such as ARB_multitexture.  This GL 1.3-only
+ * driver override filters the public string after Mesa computes the version.
+ * glGetStringi is unavailable on this context. */
+static void
+st_filter_wildcat_native_extensions(struct gl_context *ctx,
+                                    struct pipe_screen *screen)
+{
+   const char *name;
+   char *all, *filtered, *save, *part;
+   size_t length = 0;
+
+   if (!screen->caps.accelerated || !screen->get_name || ctx->Version != 13)
+      return;
+   name = screen->get_name(screen);
+   if (!name || strncmp(name, "Wildcat 4 / XVR-1200",
+                        sizeof("Wildcat 4 / XVR-1200") - 1))
+      return;
+
+   all = (char *)_mesa_make_extension_string(ctx);
+   if (!all)
+      return;
+   filtered = malloc(strlen(all) + 1);
+   if (!filtered) {
+      ctx->Extensions.String = (GLubyte *)all;
+      return;
+   }
+   for (part = strtok_r(all, " ", &save); part;
+        part = strtok_r(NULL, " ", &save)) {
+      if (!strcmp(part, "GL_ARB_point_parameters") ||
+          !strcmp(part, "GL_EXT_point_parameters"))
+         continue;
+      size_t size = strlen(part);
+
+      memcpy(filtered + length, part, size);
+      length += size;
+      filtered[length++] = ' ';
+   }
+   filtered[length] = '\0';
+   free(all);
+   ctx->Extensions.String = (GLubyte *)filtered;
+}
 
 void
 st_invalidate_buffers(struct st_context *st)
@@ -683,6 +728,7 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
 
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
+   st_filter_wildcat_native_extensions(ctx, screen);
 
    if (ctx->Version == 0 ||
        !_mesa_initialize_dispatch_tables(ctx)) {
