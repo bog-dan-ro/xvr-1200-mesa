@@ -19552,6 +19552,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
    }
 
+   /* Softpipe checks this in its draw entry, but both native paths bypass it.
+    * A false predicate must suppress the draw before either path submits. */
+   if (wvr && !softpipe_check_render_cond(wvr->softpipe))
+      return;
+
    if (wvr)
       wildcat_vbuf_recheck_scanout_before_render(wvr);
 
@@ -19678,6 +19683,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool samples_depth;
       bool shader_writes_depth;
       bool stencil_depth_equal;
+      bool counting_query;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
       /* The separate-specular program: native only on the lit engine path. */
       bool sepspec_engine_only = false;
@@ -19699,6 +19705,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       wildcat_sp_update_derived_native(wvr, sp, u_reduced_prim(info->mode));
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
+      /* The native rasterizer never reaches softpipe's sample counter. */
+      counting_query = sp->active_query_count ||
+                       sp->active_statistics_queries;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       /* Native CLEAR rounds its depth to the geometry pipeline's float32
        * precision, so EQUAL after a clear can use the hardware stencil path. */
@@ -19860,7 +19869,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      shader_writes_depth || samples_depth ||
-                     stencil_depth_equal || software_color || software_depth;
+                     stencil_depth_equal || counting_query ||
+                     software_color || software_depth;
 
       /*
        * The geometry path is attempted HERE, before the divert decision rather
