@@ -91,6 +91,9 @@ st_wildcat_retract_extension(const char *name)
       "GL_ATI_texture_float",
       "GL_ARB_framebuffer_sRGB",
       "GL_EXT_framebuffer_sRGB",
+      /* BPTC float-mode readback fails even with the explicit softpipe
+       * control, and native float/sRGB sampling also misses its values. */
+      "GL_ARB_texture_compression_bptc",
       /* Shader object/language entry points are visible through Mesa's
        * dummy_true gate even though Wildcat has GLSL feature level zero. */
       "GL_AMD_shader_trinary_minmax",
