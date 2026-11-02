@@ -123,6 +123,10 @@ st_filter_wildcat_native_extensions(struct gl_context *ctx,
                         sizeof("Wildcat 4 / XVR-1200") - 1))
       return;
 
+   /* ARB_occlusion_query is enabled by _mesa_init_extensions regardless of
+    * Gallium caps, so the screen override alone cannot retract its string. */
+   ctx->Extensions.ARB_occlusion_query = GL_FALSE;
+
    all = (char *)_mesa_make_extension_string(ctx);
    if (!all)
       return;
