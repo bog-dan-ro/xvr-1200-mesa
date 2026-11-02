@@ -966,6 +966,8 @@ struct wildcat_vbuf_render {
    bool bounds_only;
    bool bounds_hit;
    float bounds_min[2], bounds_max[2];
+   bool bounds_psize_emitted;
+   float bounds_psize_max;
 
    /*
     * True while softpipe is installing its tile caches from inside
@@ -2179,6 +2181,16 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
       vinfo->num_attribs = 0;
       slot = draw_find_shader_output(draw, TGSI_SEMANTIC_POSITION, 0);
       draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+      wvr->bounds_psize_emitted = false;
+      if (wvr->prim == MESA_PRIM_POINTS &&
+          wvr->softpipe->rasterizer &&
+          wvr->softpipe->rasterizer->point_size_per_vertex) {
+         slot = draw_find_shader_output(draw, TGSI_SEMANTIC_PSIZE, 0);
+         if (slot >= 0) {
+            draw_emit_vertex_attr(vinfo, EMIT_4F, slot);
+            wvr->bounds_psize_emitted = true;
+         }
+      }
       draw_compute_vertex_size(vinfo);
       return vinfo;
    }
@@ -10959,6 +10971,14 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
             if (v[c] > wvr->bounds_max[c])
                wvr->bounds_max[c] = v[c];
          }
+         if (wvr->bounds_psize_emitted) {
+            const float size = v[4];
+
+            if (!isfinite(size))
+               wvr->bounds_psize_max = wvr->softpipe->pipe.screen->caps.max_point_size;
+            else if (size > wvr->bounds_psize_max)
+               wvr->bounds_psize_max = size;
+         }
       }
       wvr->bounds_hit |= nr_indices != 0;
       return;
@@ -18905,6 +18925,7 @@ wildcat_vbuf_draw_bounds(struct pipe_context *pipe,
    draw_flush(sp->draw);
    wvr->bounds_only = true;
    wvr->bounds_hit = false;
+   wvr->bounds_psize_max = 0.0f;
    wvr->bounds_min[0] = wvr->bounds_min[1] = FLT_MAX;
    wvr->bounds_max[0] = wvr->bounds_max[1] = -FLT_MAX;
    wildcat_sp_restore_deferred(wvr);
@@ -18922,8 +18943,12 @@ wildcat_vbuf_draw_bounds(struct pipe_context *pipe,
    }
    /* Rasterisation rules and point/line extents, conservatively. */
    margin = 1.0f;
+   if (rast && rast->point_size_per_vertex &&
+       !wvr->bounds_psize_emitted && wvr->prim == MESA_PRIM_POINTS)
+      wvr->bounds_psize_max = sp->pipe.screen->caps.max_point_size;
    if (rast)
-      margin += MAX2(rast->point_size, rast->line_width) * 0.5f + 1.0f;
+      margin += MAX3(rast->point_size, rast->line_width,
+                     wvr->bounds_psize_max) * 0.5f + 1.0f;
    x0 = (int)floorf(MAX2(wvr->bounds_min[0] - margin, 0.0f));
    y0 = (int)floorf(MAX2(wvr->bounds_min[1] - margin, 0.0f));
    x1 = (int)ceilf(MIN2(wvr->bounds_max[0] + margin, (float)fb->width));
@@ -19683,7 +19708,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool samples_depth;
       bool shader_writes_depth;
       bool stencil_depth_equal;
-      bool counting_query, depth_clamp;
+      bool counting_query, depth_clamp, vertex_point_size;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
       /* The separate-specular program: native only on the lit engine path. */
       bool sepspec_engine_only = false;
@@ -19713,6 +19738,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       depth_clamp = sp->rasterizer &&
                     (!sp->rasterizer->depth_clip_near ||
                      !sp->rasterizer->depth_clip_far);
+      /* The native point packet carries one fixed size for the whole draw.
+       * Distance attenuation and shader point size need each vertex's PSIZE. */
+      vertex_point_size = info->mode == MESA_PRIM_POINTS &&
+                          sp->rasterizer &&
+                          sp->rasterizer->point_size_per_vertex;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       /* Native CLEAR rounds its depth to the geometry pipeline's float32
        * precision, so EQUAL after a clear can use the hardware stencil path. */
@@ -19875,6 +19905,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      shader_writes_depth || samples_depth ||
                      stencil_depth_equal || counting_query || depth_clamp ||
+                     vertex_point_size ||
                      software_color || software_depth;
 
       /*
