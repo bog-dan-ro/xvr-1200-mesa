@@ -216,6 +216,17 @@ wildcat_screen_create(struct sw_winsys *winsys,
     * capability must not be exposed while native sampling is enabled. */
    caps->anisotropic_filter = false;
    caps->max_texture_anisotropy = 1.0f;
+   /* Counted queries in the inherited softpipe path still include samples
+    * from GL meta operations (clear, blit, mipmap) that must not contribute.
+    * The native path can only divert ordinary draws, so decline the query
+    * and conditional-render contracts until those meta cases are fixed. */
+   if (caps->accelerated) {
+      caps->occlusion_query = false;
+      caps->conditional_render = false;
+      caps->conditional_render_inverted = false;
+      caps->query_pipeline_statistics = false;
+      caps->query_pipeline_statistics_single = false;
+   }
    caps->generate_mipmap = drm_info && drm_info->abi_major == 1 &&
                            drm_info->abi_minor >= 99 &&
                            wildcat_native_mode() != WILDCAT_NATIVE_OFF;
