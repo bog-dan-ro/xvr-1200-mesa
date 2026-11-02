@@ -216,11 +216,6 @@ wildcat_screen_create(struct sw_winsys *winsys,
     * capability must not be exposed while native sampling is enabled. */
    caps->anisotropic_filter = false;
    caps->max_texture_anisotropy = 1.0f;
-   /* The inherited ARB_color_buffer_float claim fails its own SNORM render
-    * tests with unclamped vertex/fragment colors even in softpipe mode.
-    * Native 8-bit color has no independent unclamped buffer route. */
-   if (caps->accelerated)
-      caps->vertex_color_unclamped = false;
    /* Counted queries in the inherited softpipe path still include samples
     * from GL meta operations (clear, blit, mipmap) that must not contribute.
     * The native path can only divert ordinary draws, so decline the query
