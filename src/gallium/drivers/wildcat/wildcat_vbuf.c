@@ -19769,9 +19769,11 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             ci < sp->num_samplers[MESA_SHADER_FRAGMENT] ?
                sp->samplers[MESA_SHADER_FRAGMENT][ci] : NULL;
 
-         /* The native upload expands to unsigned RGBA8 and loses the
-          * negative half of every SNORM format, compressed or plain. */
-         if (cv && util_format_is_snorm(cv->format))
+         /* The native upload loses negative SNORM values. A disabled GL
+          * texture may leave its old view bound; only sampled units matter. */
+         if (cv && util_format_is_snorm(cv->format) &&
+             (!sp->fs_variant ||
+              (sp->fs_variant->info.samplers_declared & (1u << ci))))
             snorm_sampler = true;
 
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
