@@ -848,6 +848,8 @@ struct wildcat_vbuf_render {
     * swapped.
     */
    uint64_t frame_serial;
+   uint64_t x11_policy_frame;
+   bool x11_policy_valid;
 
    /*
     * The canonical-ARGB rows a colour readback returns, kept between reads.  A
@@ -2523,7 +2525,8 @@ wildcat_vbuf_fb_is_windowed_display(struct wildcat_vbuf_render *wvr,
       return false;
    if (!wildcat_screen_scanout(wvr->screen, &sw, &sh))
       return false;
-   return fb->width != sw || fb->height != sh;
+   return fb->width != sw || fb->height != sh ||
+          (wvr->cs.x11_client && !wvr->cs.double_buffered);
 }
 
 static bool
@@ -18747,6 +18750,14 @@ wildcat_vbuf_invalidate_mismatched_scanout(
 static void
 wildcat_vbuf_recheck_scanout_before_render(struct wildcat_vbuf_render *wvr)
 {
+   if (wvr->cs.x11_client && (!wvr->x11_policy_valid ||
+                             wvr->x11_policy_frame != wvr->frame_serial)) {
+      wildcat_cs_x11_update(&wvr->cs);
+      wvr->x11_policy_valid = true;
+      wvr->x11_policy_frame = wvr->frame_serial;
+      if (wildcat_vbuf_fb_is_windowed_display(wvr, &wvr->softpipe->framebuffer))
+         (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
+   }
    if (!wvr->scanout_recheck_before_render)
       return;
    wvr->scanout_recheck_before_render = false;
@@ -21236,7 +21247,7 @@ wildcat_vbuf_snapshot_upload(struct pipe_context *pipe,
  */
 static bool
 wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
-                              struct wildcat_vbuf_render *wvr)
+                              struct wildcat_vbuf_render *wvr, bool discard)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    struct wildcat_snapshot_slot slot;
@@ -21244,7 +21255,8 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
    uint32_t gem, grants = 0;
    bool native, staged;
 
-   if (!wvr->cs.snapshot_supported || !wvr->cs.render_node ||
+   if (!wvr->cs.snapshot_supported ||
+       (!wvr->cs.render_node && !wvr->cs.x11_client) ||
        wvr->cs.target_copied || fb->nr_cbufs != 1)
       return false;
    res = fb->cbufs[0].texture;
@@ -21256,13 +21268,19 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
       return false;
    /* The engine copy is this buffer's frame only while the hardware target
     * is its truth -- the same test the staging makes. */
-   native = wvr->cs.offscreen_target && wvr->native_color == res;
+   native = (wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+             wvr->cs.double_buffered) && wvr->native_color == res;
    if (!wildcat_cs_snapshot_get(&wvr->cs, res, gem, fb->width, fb->height,
                                 native, &slot))
       return false;
 
    if (native) {
-      if (!wildcat_cs_snapshot_copy(&wvr->cs, gem, &grants)) {
+      /* An exclusive X client presents the IMAGE itself. The association
+       * still identifies the producer to the DDX, without copying its frame. */
+      if (wvr->cs.x11_client && wvr->cs.double_buffered)
+         return true;
+      if (!wildcat_cs_snapshot_copy(&wvr->cs, gem, fb->width, fb->height,
+                                    &grants)) {
          wildcat_drops.snapshot_copies++;
          if (!grants)
             return false;
@@ -21273,8 +21291,10 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
           * be the next buffer's, so it is not this one's truth either.  Drop
           * both claims rather than let a later read believe either.
           */
-         wildcat_shadow_clear_forget(wvr, res);
-         wildcat_vbuf_invalidate_native_color(wvr, res);
+         if (discard) {
+            wildcat_shadow_clear_forget(wvr, res);
+            wildcat_vbuf_invalidate_native_color(wvr, res);
+         }
          wildcat_drops.snapshot_unstaged++;
          return true;
       }
@@ -21339,6 +21359,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    old_fb = &wvr->softpipe->framebuffer;
+   wildcat_cs_x11_update(&wvr->cs);
+   wvr->x11_policy_valid = false;
    if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
        (fb->cbufs[0].texture->bind &
         (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
@@ -22608,9 +22630,18 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * readback stops once it does (wildcat_vbuf_present_snapshot).
     */
    if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
-       !wvr->cs.target_copied && !wildcat_vbuf_present_snapshot(pipe, wvr) &&
+       !wvr->cs.target_copied && !wildcat_vbuf_present_snapshot(pipe, wvr, true) &&
        wvr->cs.offscreen_target)
       (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
+
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.x11_client &&
+       !wvr->cs.offscreen_target && wvr->softpipe->framebuffer.nr_cbufs &&
+       !wildcat_vbuf_present_snapshot(pipe, wvr, true)) {
+      struct pipe_resource *res = wvr->softpipe->framebuffer.cbufs[0].texture;
+
+      if (res && res == wvr->native_color)
+         wildcat_vbuf_freshen_resource(pipe, wvr, res, 0, 0);
+   }
 
    /* The next window-system colour buffer to be bound is a recycled back
     * buffer with no defined content; see the adoption site in
@@ -22705,8 +22736,13 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
        * fullscreen-exclusive case the kernel can alternate images for.
        * The call is idempotent, so this costs an ioctl once, not per frame.
        */
-      if (wildcat_vbuf_fb_is_scanout(wvr))
-         wildcat_cs_set_double_buffer(&wvr->cs, true);
+      if (wildcat_vbuf_fb_is_scanout(wvr)) {
+         const bool was_hidden = wvr->cs.hidden_draw;
+
+         if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
+             wvr->cs.x11_client && was_hidden && wvr->cs.double_buffered)
+            wildcat_cs_swap(&wvr->cs);
+      }
       else if (wildcat_vbuf_fb_is_windowed_display(wvr,
                                                   &wvr->softpipe->framebuffer))
          (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
@@ -22897,8 +22933,12 @@ wildcat_flush_resource(struct pipe_context *pipe,
        resource == wvr->native_color) {
       unsigned sw, sh;
 
-      if (wildcat_screen_scanout(wvr->screen, &sw, &sh) &&
-          (resource->width0 != sw || resource->height0 != sh))
+      if (wvr->cs.x11_client &&
+          wildcat_vbuf_present_snapshot(pipe, wvr, false)) {
+         /* The DDX consumes the texture attached to this shared buffer. */
+      } else if (wildcat_screen_scanout(wvr->screen, &sw, &sh) &&
+          (resource->width0 != sw || resource->height0 != sh ||
+           wvr->cs.x11_client))
          wildcat_vbuf_freshen_resource(pipe, wvr, resource, 0, 0);
    }
    if (wvr)

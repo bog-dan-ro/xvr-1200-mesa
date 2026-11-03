@@ -425,6 +425,8 @@ struct wildcat_cs {
    /* Per-client double buffering (ABI 1.14). */
    bool double_buffer_supported;
    bool double_buffered;
+   bool x11_client;
+   bool x11_granted;
    bool warned_double_buffer;
    /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
     * image (double-buffered at the kernel, IMAGE0 displayed and never
@@ -740,7 +742,8 @@ bool wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
                              uint32_t height, bool create,
                              struct wildcat_snapshot_slot *out);
 int wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
-                             uint32_t *grants);
+                             uint32_t width, uint32_t height, uint32_t *grants);
+void wildcat_cs_x11_update(struct wildcat_cs *cs);
 int wildcat_cs_snapshot_invalidate(struct wildcat_cs *cs, uint32_t gem_handle);
 /* Consumer side: the snapshot of an imported buffer, granted to this file.
  * -1 with ENOENT (no snapshot) or ENODATA (no frame in it yet) is the ordinary
