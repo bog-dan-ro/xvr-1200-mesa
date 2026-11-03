@@ -21260,6 +21260,9 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
        wvr->cs.target_copied || fb->nr_cbufs != 1)
       return false;
    res = fb->cbufs[0].texture;
+   if (wvr->cs.x11_client && wvr->cs.double_buffered &&
+       wvr->cs.msaa_active && res && wvr->native_color == res)
+      return true; /* The resolve blit associates the shared single-sample BO. */
    if (!res || !softpipe_resource(res)->dt || res->target != PIPE_TEXTURE_2D ||
        fb->cbufs[0].level || fb->cbufs[0].first_layer)
       return false;
@@ -22409,10 +22412,13 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
          /* X receives the single-sample resolve buffer, not the bound
           * multisample resource. Identify its producer before Present so
           * X can retain the already-resolved exclusive display image. */
-         if (gem)
-            (void)wildcat_cs_snapshot_get(&wvr->cs, res, gem,
-                                          res->width0, res->height0,
-                                          true, &slot);
+         bool associated = gem &&
+            wildcat_cs_snapshot_get(&wvr->cs, res, gem,
+                                     res->width0, res->height0, true, &slot);
+
+         if (wildcat_trace_enabled())
+            mesa_logw("wildcat: X resolve gem %u associated %u\n",
+                      gem, associated);
       }
       if (wildcat_trace_enabled())
          mesa_logw("wildcat: native 4x resolve already completed by hardware\n");
