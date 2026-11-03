@@ -337,7 +337,12 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     * The first emitted texture block replaces this sentinel with the real
     * value; an initially untextured block replaces it with zero. */
    cs->texture.prev_wrap = ~0u;
+   cs->texture.prev_texgen_codes = ~0u;
+   cs->texture.prev_texture_matrix_live = 1;
    cs->poly_stipple.prev_enabled = 1;
+   cs->poly_stipple.prev_smooth = 1;
+   cs->poly_offset.prev_armed = 1;
+   cs->lighting.prev_enabled = 1;
    cs->logicop_prev = true;
    cs->hwtl_supported = features & DRM_WILDCAT_FEATURE_HW_TNL;
    cs->readback_supported = features & DRM_WILDCAT_FEATURE_READBACK;
@@ -2243,7 +2248,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
          cs->texture.prev_enabled = 1;
          cs->texture.prev_wrap = ~0u;
          cs->texture.prev_texgen_codes = ~0u;
+         cs->texture.prev_texture_matrix_live = 1;
          cs->poly_stipple.prev_enabled = 1;
+         cs->poly_stipple.prev_smooth = 1;
          cs->poly_offset.prev_armed = 1;
          cs->lighting.prev_enabled = 1;
          cs->logicop_prev = true;
