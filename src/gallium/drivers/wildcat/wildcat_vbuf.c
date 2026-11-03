@@ -22280,6 +22280,8 @@ wildcat_copy_stencil_pixels(struct pipe_context *pipe,
  * texture.  Its row zero is the GL bottom row; ZS_WRITE takes top rows first.
  * This first arm is limited to the fullscreen 1:1 target and a native-owned
  * depth plane, so a partial write cannot overwrite unrelated software depth.
+ * A full-size X client can hold hidden membership before its first color
+ * draw; the depth store and the complete 1:1 mapping below are unchanged.
  */
 bool
 wildcat_draw_depth_pixels(struct pipe_context *pipe,
@@ -22299,7 +22301,7 @@ wildcat_draw_depth_pixels(struct pipe_context *pipe,
 
    if (!wvr || !pixels || !width || !height || x < 0 || y < 0 ||
        !wvr->cs.zs_write_supported ||
-       wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+       wvr->cs.offscreen_target ||
        wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr) ||
        pixels->width0 != width || pixels->height0 != height ||
        !desc || !util_format_has_depth(desc))
@@ -22367,7 +22369,7 @@ wildcat_draw_stencil_pixels(struct pipe_context *pipe,
 
    if (!wvr || !pixels || !width || !height || x < 0 || y < 0 ||
        !wvr->cs.stencil_write_supported ||
-       wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+       wvr->cs.offscreen_target ||
        wvr->cs.msaa_active || wildcat_vbuf_framebuffer_multisampled(wvr))
       return false;
    fb = &wvr->softpipe->framebuffer;
