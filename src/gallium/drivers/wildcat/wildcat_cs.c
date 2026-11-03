@@ -461,6 +461,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       info->abi_major == 1 && info->abi_minor >= 34;
    cs->double_buffer_supported =
       info->abi_major == 1 && info->abi_minor >= 14;
+   cs->x11_client = !!(features & DRM_WILDCAT_FEATURE_X11_CLIENT);
    cs->msaa_supported =
       !cs->render_node && info->abi_major == 1 && info->abi_minor >= 39 &&
       (features & DRM_WILDCAT_FEATURE_MSAA4);
@@ -897,16 +898,21 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
 
 int
 wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
-                         uint32_t *grants)
+                         uint32_t width, uint32_t height, uint32_t *grants)
 {
-   struct drm_wildcat_snapshot out;
+   struct drm_wildcat_snapshot out = {
+      .size = sizeof(out),
+      .op = DRM_WILDCAT_SNAPSHOT_COPY,
+      .gem_handle = gem_handle,
+      .width = cs->x11_client ? width : 0,
+      .height = cs->x11_client ? height : 0,
+   };
 
    /* The copy reads the target, so every draw of this frame must be in the
     * ring first; the kernel queues the copy behind them on the ring (or, with
     * texcopy_ring=0, drains and finishes them before copying). */
    if (wildcat_cs_flush(cs) ||
-       wildcat_snapshot_ioctl(cs->drm_fd, DRM_WILDCAT_SNAPSHOT_COPY,
-                              gem_handle, 0, &out))
+       drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SNAPSHOT, &out))
       return -1;
    *grants = out.grants;
    return 0;
@@ -3517,12 +3523,39 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
  * Best effort: -EOPNOTSUPP simply means this kernel or this target cannot do
  * it, and single-buffered rendering is still correct, just uglier.
  */
+void
+wildcat_cs_x11_update(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_x11 req = {
+      .size = sizeof(req), .op = DRM_WILDCAT_X11_QUERY,
+   };
+
+   if (!cs->x11_client)
+      return;
+   cs->x11_granted = !drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_X11, &req) &&
+      (req.flags & DRM_WILDCAT_X11_GRANTED);
+   if (cs->double_buffered && !(req.flags & DRM_WILDCAT_X11_EXCLUSIVE)) {
+      /* The server has already retired the old routing. Never keep using
+       * a userspace ownership cache after its master revoked permission. */
+      cs->double_buffered = false;
+      cs->msaa_active = false;
+      cs->msaa_samples = 0;
+      simple_mtx_lock(&cs->hidden_lease->mutex);
+      cs->hidden_lease->exclusive = false;
+      simple_mtx_unlock(&cs->hidden_lease->mutex);
+   }
+}
+
 int
 wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable)
 {
    struct drm_wildcat_submit submit = {0};
    int ret;
 
+   if (enable && cs->x11_client && !cs->x11_granted) {
+      errno = EACCES;
+      return -1;
+   }
    if (cs->hidden_draw) {
       if (wildcat_cs_set_hidden_draw(cs, false))
          return -1;
