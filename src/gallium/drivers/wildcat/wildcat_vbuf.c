@@ -22401,6 +22401,19 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    (void)wildcat_cs_flush(&wvr->cs);
 
    if (wildcat_native_msaa_resolve(wvr, info)) {
+      if (wvr->cs.x11_client && wvr->cs.double_buffered) {
+         struct wildcat_snapshot_slot slot;
+         struct pipe_resource *res = info->dst.resource;
+         uint32_t gem = wildcat_vbuf_resource_gem_handle(wvr, res);
+
+         /* X receives the single-sample resolve buffer, not the bound
+          * multisample resource. Identify its producer before Present so
+          * X can retain the already-resolved exclusive display image. */
+         if (gem)
+            (void)wildcat_cs_snapshot_get(&wvr->cs, res, gem,
+                                          res->width0, res->height0,
+                                          true, &slot);
+      }
       if (wildcat_trace_enabled())
          mesa_logw("wildcat: native 4x resolve already completed by hardware\n");
       return;
