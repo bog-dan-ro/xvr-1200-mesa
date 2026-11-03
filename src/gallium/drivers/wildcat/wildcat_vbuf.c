@@ -22024,8 +22024,8 @@ wildcat_native_msaa_resolve(const struct wildcat_vbuf_render *wvr,
    const struct pipe_resource *dst = info->dst.resource;
 
    if (!wvr->cs.msaa_active || !src || !dst || fb->nr_cbufs != 1 ||
-       fb->cbufs[0].texture != src || src->nr_samples != 4 ||
-       src->nr_storage_samples != 4 || dst->nr_samples > 1 ||
+       fb->cbufs[0].texture != src || src->nr_samples != wvr->cs.msaa_samples ||
+       src->nr_storage_samples != src->nr_samples || dst->nr_samples > 1 ||
        dst->nr_storage_samples > 1 || src->format != dst->format ||
        info->src.format != info->dst.format || info->src.level ||
        info->dst.level || info->src.box.x || info->src.box.y ||
@@ -22421,7 +22421,7 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
                       gem, associated);
       }
       if (wildcat_trace_enabled())
-         mesa_logw("wildcat: native 4x resolve already completed by hardware\n");
+         mesa_logw("wildcat: native multisample resolve already completed by hardware\n");
       return;
    }
 
