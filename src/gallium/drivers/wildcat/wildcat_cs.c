@@ -2236,6 +2236,18 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        * batch carries the whole state block. */
       cs->memo_valid = false;
       cs->memo_full_streak = 0;
+      if (cs->x11_client && !cs->double_buffered) {
+         /* X's snapshot quad and other windows share these registers.
+          * A new batch must claim the persistent defaults just as a fresh
+          * context does; its previous emission is no longer hardware state. */
+         cs->texture.prev_enabled = 1;
+         cs->texture.prev_wrap = ~0u;
+         cs->texture.prev_texgen_codes = ~0u;
+         cs->poly_stipple.prev_enabled = 1;
+         cs->poly_offset.prev_armed = 1;
+         cs->lighting.prev_enabled = 1;
+         cs->logicop_prev = true;
+      }
    }
    /*
     * The state delta (struct wildcat_cs_core_key): Quake III re-sent ~170
