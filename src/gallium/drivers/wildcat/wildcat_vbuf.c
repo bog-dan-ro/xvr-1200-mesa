@@ -19373,6 +19373,19 @@ wildcat_vbuf_push_back(struct pipe_context *pipe,
  * anything is emitted.
  */
 static bool
+wildcat_fog_modelview_invertible(const float *m)
+{
+   float det = m[0] * (m[5] * m[10] - m[6] * m[9]) -
+               m[1] * (m[4] * m[10] - m[6] * m[8]) +
+               m[2] * (m[4] * m[9] - m[5] * m[8]);
+
+   /* Singular fixed-function transforms can leave unused shader outputs
+    * undefined. A successful numerical probe is not proof that native fog
+    * handles them: the straddling-floor test must retain per-fragment fog. */
+   return isfinite(det) && det != 0.0f;
+}
+
+static bool
 wildcat_vbuf_fog_modelview(struct wildcat_vbuf_render *wvr,
                            struct softpipe_context *sp)
 {
@@ -19850,6 +19863,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          else if (!wildcat_vbuf_fog_modelview(wvr, sp))
             wvr->fog_decline = "no modelview readable from the vertex "
                                "program";
+         else if (!wildcat_fog_modelview_invertible(wvr->fog_modelview))
+            wvr->fog_decline = "singular modelview has no proved native fog route";
          else
             wvr->fog_ok = true;
       }
