@@ -505,10 +505,11 @@ util_fill_zs_rect(uint8_t *dst_map,
       else {
          uint64_t src_mask;
 
-         if (clear_flags & PIPE_CLEAR_DEPTH)
-            src_mask = 0x00000000ffffffffull;
-         else
-            src_mask = 0x000000ff00000000ull;
+         /* Use the same host-word ordering as zstencil, including on
+          * big-endian hosts where depth occupies the high 32 bits. */
+         src_mask = util_pack64_mask_z_stencil(
+            format, clear_flags & PIPE_CLEAR_DEPTH ? 0xffffffffu : 0,
+            clear_flags & PIPE_CLEAR_STENCIL ? 0xff : 0);
 
          for (i = 0; i < height; i++) {
             uint64_t *row = (uint64_t *)dst_map;
