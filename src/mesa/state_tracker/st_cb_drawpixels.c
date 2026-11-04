@@ -1258,8 +1258,13 @@ st_wildcat_simple_stencil_draw(struct gl_context *ctx,
    uint32_t *words;
    const void *mapped;
    bool drawn;
+   const char *name = st->screen->get_name ?
+      st->screen->get_name(st->screen) : NULL;
 
-   if (!wildcat_draw_stencil_pixels || format != GL_STENCIL_INDEX ||
+   if (!wildcat_draw_stencil_pixels || !name ||
+       strncmp(name, "Wildcat 4 / XVR-1200",
+               sizeof("Wildcat 4 / XVR-1200") - 1) ||
+       format != GL_STENCIL_INDEX ||
        (type != GL_UNSIGNED_BYTE && type != GL_UNSIGNED_INT) ||
        width <= 0 || height <= 0 || x < 0 || y < 0 ||
        (uint64_t)width * height > SIZE_MAX / sizeof(*words) ||
@@ -1368,10 +1373,12 @@ st_DrawPixels(struct gl_context *ctx, GLint x, GLint y,
       write_depth = GL_TRUE;
 
    if (write_stencil &&
+       st_wildcat_simple_stencil_draw(ctx, x, y, width, height,
+                                      format, type, unpack, pixels))
+      return;
+
+   if (write_stencil &&
        !st->screen->caps.shader_stencil_export) {
-      if (st_wildcat_simple_stencil_draw(ctx, x, y, width, height,
-                                         format, type, unpack, pixels))
-         return;
       /* software fallback */
       draw_stencil_pixels(ctx, x, y, width, height, format, type,
                           unpack, pixels);

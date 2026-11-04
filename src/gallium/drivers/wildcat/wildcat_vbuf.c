@@ -19692,7 +19692,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                                   blend->rt[0].rgb_func !=
                                      blend->rt[0].alpha_func;
       bool samples_depth;
-      bool shader_writes_depth;
+      bool shader_writes_depth, shader_writes_stencil;
       bool stencil_depth_equal;
       bool counting_query, depth_clamp;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
@@ -19709,6 +19709,12 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          !wvr->cs.hidden_draw;
       bool software_depth = uses_depth && fb->zsbuf.texture &&
                             wvr->software_depth == fb->zsbuf.texture;
+      /* The native stores cannot preserve floating-point colour or depth.
+       * Keep these attachments in softpipe even before a software clear. */
+      bool float_target = (fb->nr_cbufs && fb->cbufs[0].texture &&
+                           util_format_is_float(fb->cbufs[0].format)) ||
+                          (fb->zsbuf.texture &&
+                           util_format_is_float(fb->zsbuf.format));
 
       /* The shader variant owns the authoritative writes_z bit.  Validate it
        * before deciding whether st/mesa's depth DrawPixels quad can stay on
@@ -19716,6 +19722,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       wildcat_sp_update_derived_native(wvr, sp, u_reduced_prim(info->mode));
       shader_writes_depth =
          sp->fs_variant && sp->fs_variant->info.writes_z;
+      shader_writes_stencil =
+         sp->fs_variant && sp->fs_variant->info.writes_stencil;
       /* The native rasterizer never reaches softpipe's sample counter. */
       counting_query = sp->active_query_count ||
                        sp->active_statistics_queries;
@@ -19760,7 +19768,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        */
       bool cube_mipmap = false, two_unit_mipmap = false, mipmap_3d = false;
       bool cube_mirror = false, lod_bias = false;
-      bool snorm_sampler = false;
+      bool wide_sampler = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
          const struct pipe_sampler_view *cv =
@@ -19769,12 +19777,14 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             ci < sp->num_samplers[MESA_SHADER_FRAGMENT] ?
                sp->samplers[MESA_SHADER_FRAGMENT][ci] : NULL;
 
-         /* The native upload loses negative SNORM values. A disabled GL
-          * texture may leave its old view bound; only sampled units matter. */
-         if (cv && util_format_is_snorm(cv->format) &&
+         /* The native upload quantizes float and signed-normalized values
+          * to UNORM. A disabled GL texture may leave its old view bound;
+          * only sampled units matter. */
+         if (cv && (util_format_is_snorm(cv->format) ||
+                    util_format_is_float(cv->format)) &&
              (!sp->fs_variant ||
               (sp->fs_variant->info.samplers_declared & (1u << ci))))
-            snorm_sampler = true;
+            wide_sampler = true;
 
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
              cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
@@ -19896,8 +19906,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      blend_equation_split || texture_program ||
                      bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
-                     snorm_sampler ||
-                     shader_writes_depth || samples_depth ||
+                     wide_sampler || float_target ||
+                     shader_writes_depth || shader_writes_stencil ||
+                     samples_depth ||
                      stencil_depth_equal || counting_query || depth_clamp ||
                      software_color || software_depth;
 
@@ -20297,6 +20308,10 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if ((buffers & PIPE_CLEAR_DEPTH) &&
        !wvr->softpipe->framebuffer.zsbuf.texture)
       WILDCAT_CLEAR_SKIP("depth requested but the framebuffer has no zsbuf");
+   if ((buffers & PIPE_CLEAR_DEPTHSTENCIL) &&
+       wvr->softpipe->framebuffer.zsbuf.texture &&
+       util_format_is_float(wvr->softpipe->framebuffer.zsbuf.format))
+      WILDCAT_CLEAR_SKIP("floating-point depth/stencil stays in softpipe");
    if (!wildcat_vbuf_target(wvr, &map))
       WILDCAT_CLEAR_SKIP("no usable render target");
    target_width = map.target_width;
