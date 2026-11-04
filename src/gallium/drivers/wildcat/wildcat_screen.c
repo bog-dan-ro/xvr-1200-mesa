@@ -231,14 +231,9 @@ wildcat_screen_create(struct sw_winsys *winsys,
                            drm_info->abi_minor >= 99 &&
                            wildcat_native_mode() != WILDCAT_NATIVE_OFF;
 
-   /*
-    * The native fragment path does not consume Gallium's shader stencil
-    * output.  Advertising softpipe's implementation makes st/mesa lower
-    * glDrawPixels(GL_STENCIL_INDEX) to a sampled stencil-export shader; the
-    * backend then ignores that output and incorrectly draws the quad's colour.
-    * Declining the capability selects st/mesa's exact mapped stencil path.
-    */
-   caps->shader_stencil_export = false;
+   /* Keep softpipe's stencil export for software blits. The native draw
+    * dispatcher diverts shaders that write stencil; simple stencil
+    * DrawPixels still gets its explicit native write before shader lowering. */
 
    /*
     * Do not let softpipe's hidden shader stages inflate Mesa's combined
