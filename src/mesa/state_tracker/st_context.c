@@ -85,10 +85,8 @@ st_wildcat_retract_extension(const char *name)
       "GL_ARB_point_parameters",
       "GL_EXT_point_parameters",
       "GL_ARB_color_buffer_float",
-      /* Native float-texture mipmap generation and framebuffer sRGB
-       * conversion fail the extension-specific conformance probes. */
-      "GL_ARB_texture_float",
-      "GL_ATI_texture_float",
+      /* Native framebuffer sRGB conversion fails the extension-specific
+       * conformance probes. Float samplers and targets divert to softpipe. */
       "GL_ARB_framebuffer_sRGB",
       "GL_EXT_framebuffer_sRGB",
       /* BPTC float-mode readback fails even with the explicit softpipe
@@ -96,7 +94,6 @@ st_wildcat_retract_extension(const char *name)
       "GL_ARB_texture_compression_bptc",
       /* These contracts fail focused probes in both native and explicit
        * softpipe modes; no complete software route is available here. */
-      "GL_ARB_depth_buffer_float",
       "GL_KHR_texture_compression_astc_ldr",
       "GL_KHR_texture_compression_astc_sliced_3d",
       /* Shader object/language entry points are visible through Mesa's
