@@ -115,8 +115,13 @@ get_depth_stencil_values( struct depth_data *data,
       for (j = 0; j < TGSI_QUAD_SIZE; j++) {
          int x = quad->input.x0 % TILE_SIZE + (j & 1);
          int y = quad->input.y0 % TILE_SIZE + (j >> 1);
-         data->bzzzz[j] = tile->data.depth64[y][x] & 0xffffffff;
-         data->stencilVals[j] = (tile->data.depth64[y][x] >> 32) & 0xff;
+         uint32_t zs[2];
+
+         /* The format is two host-order words: float depth, then stencil.
+          * Its first word is the high half of a uint64_t on big endian. */
+         memcpy(zs, &tile->data.depth64[y][x], sizeof(zs));
+         data->bzzzz[j] = zs[0];
+         data->stencilVals[j] = zs[1] & 0xff;
       }
       break;
    default:
@@ -324,7 +329,9 @@ write_depth_stencil_values( struct depth_data *data,
       for (j = 0; j < TGSI_QUAD_SIZE; j++) {
          int x = quad->input.x0 % TILE_SIZE + (j & 1);
          int y = quad->input.y0 % TILE_SIZE + (j >> 1);
-         tile->data.depth64[y][x] = (uint64_t)data->bzzzz[j] | ((uint64_t)data->stencilVals[j] << 32);
+         const uint32_t zs[2] = { data->bzzzz[j], data->stencilVals[j] };
+
+         memcpy(&tile->data.depth64[y][x], zs, sizeof(zs));
       }
       break;
    default:
