@@ -1,3 +1,10 @@
+mesa (26.2.6+xvr1-1) unstable; urgency=medium
+
+  * Rebase Wildcat driver onto Mesa 26.2.6 and Debian 26.2.6-1
+    packaging.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 05 Nov 2026 15:00:21 +0200
+
 mesa (26.2.4+xvr3-1) unstable; urgency=medium
 
   * wildcat: filled quads and quad strips under their own begin headers.
