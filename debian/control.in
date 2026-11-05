@@ -19,7 +19,7 @@ Build-Depends:
  libclc-@LLVM_VERSION@-dev [@LLVM_ARCHS@],
  libdisplay-info-dev [@LLVM_ARCHS@],
  libdrm-dev (>= 2.4.134-3~),
- xvr-1200-drm-dev (>= 1.55) [sparc64],
+ xvr-1200-drm-dev (>= 1.107) [sparc64],
  libelf-dev [@LLVM_ARCHS@],
  libexpat1-dev,
  libflatbuffers-dev [linux-arm64],
