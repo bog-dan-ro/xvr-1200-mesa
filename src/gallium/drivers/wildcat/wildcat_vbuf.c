@@ -4745,8 +4745,8 @@ wildcat_vbuf_scissor(struct wildcat_vbuf_render *wvr,
    }
 
    state->scissor = 1;
-   state->scissor_min = (y0 << 16) | (x0 & 0xffff);
-   state->scissor_max = (y1 << 16) | (x1 & 0xffff);
+   state->scissor_min = (y0 << 16) | (x0 & WC_CG_COORD_MASK);
+   state->scissor_max = (y1 << 16) | (x1 & WC_CG_COORD_MASK);
    return true;
 }
 
@@ -4766,15 +4766,15 @@ wildcat_vbuf_fragment_write_mask(unsigned mask, bool alpha_buffer)
    uint32_t native = 0;
 
    if (mask & PIPE_MASK_R)
-      native |= 0x000000ff;
+      native |= WC_RGBA8_R_MASK;
    if (mask & PIPE_MASK_G)
-      native |= 0x0000ff00;
+      native |= WC_RGBA8_G_MASK;
    if (mask & PIPE_MASK_B)
-      native |= 0x00ff0000;
+      native |= WC_RGBA8_B_MASK;
    if ((mask & PIPE_MASK_A) && alpha_buffer)
-      native |= 0xff000000;
+      native |= WC_RGBA8_A_MASK;
    if (!alpha_buffer)
-      native |= 0xff000000;
+      native |= WC_RGBA8_A_MASK;
    return native;
 }
 
@@ -4785,15 +4785,15 @@ wildcat_vbuf_clear_write_mask(unsigned mask, bool alpha_buffer)
    uint32_t canonical = 0;
 
    if (mask & PIPE_MASK_R)
-      canonical |= 0x00ff0000;
+      canonical |= WC_ARGB8_R_MASK;
    if (mask & PIPE_MASK_G)
-      canonical |= 0x0000ff00;
+      canonical |= WC_ARGB8_G_MASK;
    if (mask & PIPE_MASK_B)
-      canonical |= 0x000000ff;
+      canonical |= WC_ARGB8_B_MASK;
    if ((mask & PIPE_MASK_A) && alpha_buffer)
-      canonical |= 0xff000000;
+      canonical |= WC_ARGB8_A_MASK;
    if (!alpha_buffer)
-      canonical |= 0xff000000;
+      canonical |= WC_ARGB8_A_MASK;
    return canonical;
 }
 
@@ -6590,12 +6590,12 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
 
 #if UTIL_ARCH_BIG_ENDIAN
                /* B,G,R,X in memory is 0xBBGGRRXX; R,G,B,255 is 0xRRGGBBff. */
-               d32[x] = ((v << 16) & 0xff000000u) | (v & 0x00ff0000u) |
-                        ((v >> 16) & 0x0000ff00u) | 0x000000ffu;
+               d32[x] = ((v << 16) & WC_BYTE_MASK(3)) | (v & WC_BYTE_MASK(2)) |
+                        ((v >> 16) & WC_BYTE_MASK(1)) | WC_BYTE_MASK(0);
 #else
                /* B,G,R,X in memory is 0xXXRRGGBB; R,G,B,255 is 0xffBBGGRR. */
-               d32[x] = ((v >> 16) & 0x000000ffu) | (v & 0x0000ff00u) |
-                        ((v << 16) & 0x00ff0000u) | 0xff000000u;
+               d32[x] = ((v >> 16) & WC_BYTE_MASK(0)) | (v & WC_BYTE_MASK(1)) |
+                        ((v << 16) & WC_BYTE_MASK(2)) | WC_BYTE_MASK(3);
 #endif
             }
             continue;
@@ -9928,7 +9928,7 @@ unsupported:
       WC3C_TEXFILTER_LINEAR : WC3C_TEXFILTER_NEAREST;
    border_color = wildcat_vbuf_border_color(view, samp);
    if (mode == WILDCAT_TEX_MODE_BITMAP_MASK)
-      border_color = 0x00ffffff;
+      border_color = WC_RGBA8_RGB_MASK;
 
    /*
     * The sampler's configuration register carries only log2 of each extent,
@@ -11039,7 +11039,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       primitive.line_stipple_pattern = rast->line_stipple_pattern;
    } else {
       primitive.line_stipple_factor = 1u;
-      primitive.line_stipple_pattern = 0xffffu;
+      primitive.line_stipple_pattern = UINT16_MAX;
    }
    wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
 
@@ -17775,7 +17775,7 @@ probed:
          primitive.line_stipple_pattern = rast->line_stipple_pattern;
       } else {
          primitive.line_stipple_factor = 1u;
-         primitive.line_stipple_pattern = 0xffffu;
+         primitive.line_stipple_pattern = UINT16_MAX;
       }
       wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
    } else if (hw_flat) {
@@ -19017,7 +19017,7 @@ wildcat_vbuf_push_depth(struct pipe_context *pipe,
          ptr + (size_t)wildcat_vbuf_box_row(wvr, &box, k) * transfer->stride,
          w);
       for (unsigned x = 0; x < w; x++)
-         dst[x] &= 0xffffff00u;
+         dst[x] &= ~WC_BYTE_MASK(0);
    }
    pipe->texture_unmap(pipe, transfer);
    ret = wildcat_cs_zs_write(&wvr->cs, (uint32_t)box.x,
@@ -20230,7 +20230,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    uint32_t clear_buffers = 0;
    uint32_t depth_unorm = 0;
    uint32_t argb = 0;
-   uint32_t color_mask = 0xffffffff;
+   uint32_t color_mask = UINT32_MAX;
    bool alpha_buffer;
 
    if (!wvr)
@@ -20474,7 +20474,7 @@ software_clear:
        * The integer round trip preserves the quantized native word exactly. */
       native = (uint32_t)(float)(clamped * 4294967040.0);
       depth_unorm = (uint32_t)(((uint64_t)native * UINT32_MAX +
-                                0x7fffff80ULL) / 0xffffff00ULL);
+                                ((unsigned long long)WC_CG_DEPTH_MAX_VALUE / 2u)) / (unsigned long long)WC_CG_DEPTH_MAX_VALUE);
       clear_buffers |= DRM_WILDCAT_CLEAR_DEPTH;
    }
    if (buffers & PIPE_CLEAR_STENCIL)
@@ -20847,7 +20847,7 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
       if (bgra_bytes && !((uintptr_t)dst & 3u)) {
          uint32_t *d32 = (uint32_t *)dst;
          /* Canonical alpha is the top byte; the store puts it at byte 3. */
-         const uint32_t opaque = fmt_has_alpha ? 0 : 0xff000000u;
+         const uint32_t opaque = fmt_has_alpha ? 0 : WC_RGBA8_A_MASK;
 
          for (x = 0; x < box->width; x++)
             wildcat_vbuf_store_le32(&d32[x], line[x] | opaque);
@@ -20954,7 +20954,7 @@ wildcat_depth_readback_fill(struct wildcat_vbuf_render *wvr,
             uint32_t *words = (uint32_t *)dst;
 
             for (unsigned x = 0; x < (unsigned)box->width; x++)
-               words[x] = (words[x] & 0x00ffffffu) |
+               words[x] = (words[x] & WC_WORD_LOW24_MASK) |
                           ((uint32_t)bytes[x] << 24);
          } else {
             util_format_pack_s_8uint(format, dst, bytes, box->width);
@@ -22137,12 +22137,12 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
       /* Only ratios exact in s12.19 reproduce GL's coverage on the
        * engine; anything else stays on the CPU blit. */
       if (!wvr->cs.copy_zoom_supported ||
-          rx == 0 || ry == 0 || rx > (0xfffull << 19) ||
-          ry > (0xfffull << 19) ||
+          rx == 0 || ry == 0 || rx > ((unsigned long long)WC_CG_ZOOM_INTEGER_MAX << 19) ||
+          ry > ((unsigned long long)WC_CG_ZOOM_INTEGER_MAX << 19) ||
           (rx * (uint32_t)s->width) >> 19 != (uint32_t)d->width ||
-          (rx * (uint32_t)s->width) & 0x7ffffu ||
+          (rx * (uint32_t)s->width) & WC_CG_ZOOM_FRACTION_MASK ||
           (ry * (uint32_t)s->height) >> 19 != (uint32_t)d->height ||
-          (ry * (uint32_t)s->height) & 0x7ffffu)
+          (ry * (uint32_t)s->height) & WC_CG_ZOOM_FRACTION_MASK)
          return false;
       zx = (uint32_t)rx;
       zy = (uint32_t)ry;
@@ -22150,8 +22150,8 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
    if (flip_x || flip_y) {
       /* The offscreen full-frame oracle proves X=-2 with Y=1 or -2.
        * The GL hook below admits the two-axis case only. */
-      if (!flip_x || zx != 0x00100000u ||
-          zy != (flip_y ? 0x00100000u : WC_COPY_ZOOM_ONE))
+      if (!flip_x || zx != WC_CG_ZOOM_TWO ||
+          zy != (flip_y ? WC_CG_ZOOM_TWO : WC_COPY_ZOOM_ONE))
          return false;
       zx = (uint32_t)-(int32_t)zx;
       if (flip_y)
@@ -22367,7 +22367,7 @@ wildcat_draw_depth_pixels(struct pipe_context *pipe,
 
       util_format_unpack_z_32unorm(pixels->format, dst, src, width);
       for (unsigned col = 0; col < width; col++)
-         dst[col] &= 0xffffff00u;
+         dst[col] &= ~WC_BYTE_MASK(0);
    }
    pipe->texture_unmap(pipe, transfer);
    written = !wildcat_cs_zs_write(&wvr->cs, (unsigned)x,
