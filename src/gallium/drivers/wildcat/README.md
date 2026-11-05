@@ -1,163 +1,82 @@
 # Mesa Wildcat Gallium driver
 
-This directory contains the Gallium driver for the 3Dlabs Wildcat 4 used by
-the Sun XVR-1200.  The current bootstrap uses softpipe for rendering and the
-generic KMS dumb-buffer winsys for presentation.  It does not use LLVM.  The
-Wildcat screen, context, resource, draw, transfer, state, and fence boundaries
-are separate so that native command submission can replace the software paths
-incrementally.
+This driver supports the 3Dlabs Wildcat 4 in the Sun XVR-1200. Native
+fixed-function rendering is enabled by default. Gallium's draw module and
+softpipe handle states the hardware path cannot represent; LLVM is not
+required. The advertised desktop API is OpenGL 1.3 compatibility.
 
-## The native draw path
+The hardware reference repository describes the implementation in
+`docs/13-linux-reference-drivers.md` section 13.6 and the feature ladder in
+`docs/14-porting-guide.md` sections 14.9–14.11.
 
-`WILDCAT_NATIVE=1` replaces softpipe's rasterize stage with
-`wildcat_vbuf.c`, a draw-module `vbuf_render` backend, and emits Wildcat
-command streams through `wildcat_cs.c` and the vendored
-`wildcat_3d_client.h` emitter.  `WILDCAT_NATIVE` unset leaves the softpipe
-bootstrap completely untouched.
+## Rendering and ownership
 
-`draw_vbo` itself is not intercepted.  Gallium hands a driver pre-transform
-vertex buffers plus a vertex shader, and the hardware needs finished
-positions; the draw module's `vbuf_render` interface is exactly that hand-off
-point, and softpipe already feeds it.  So the whole change is *where* the draw
-module sends its output.
+`wildcat_vbuf.c` recognizes supported fixed-function programs and state.
+Hardware transform and lighting is available with `FEATURE_HW_TNL`
+(ABI 1.16+). The draw-module backend can also submit transformed vertices
+for native rasterization. Points and lines use `FEATURE_POINTS_LINES`;
+they are not dropped. Triangles, quads, quad strips and bounded polygons
+have native paths. Unsupported primitive/state combinations use the draw
+module or softpipe.
 
-Consequences worth knowing:
+`wildcat_cs.c` batches typed command entries and manages textures, targets,
+fences and coherence. `wildcat_3d_client.h` is the portable command emitter;
+it and `wildcat_cougar_regs.h` are vendored byte-identically from drm-wildcat
+and checked by that tree's `make oracle`.
 
-- `need_pipeline()` returns true unconditionally, which forces every primitive
-  through the draw pipeline.  Fans, strips and quads are therefore decomposed
-  into triangle lists by the draw module at no driver cost, and only
-  TRIANGLES/LINES/POINTS reach the backend.  Lines and points are dropped for
-  now, with one warning.
-- Immediate mode, vertex arrays and `glDrawElements` all arrive in the same
-  shape, so indexed drawing needs no separate path: indices are expanded when
-  packing the primitive packet, which is what the hardware's packed-vertex mode
-  wants anyway.
-- The kernel's render target is whatever the CRTC is displaying, and it
-  validates the client viewport's window-extent word against it, so the target
-  is not the driver's to choose.  `WILDCAT_NATIVE=1` refuses to draw when the
-  bound framebuffer is a different size; `WILDCAT_NATIVE=2` renders to the
-  screen anyway, which is a bring-up override, not a supported mode.
-- `DRM_IOCTL_WILDCAT_SUBMIT` is DRM master only, so the process that draws must
-  be the process that set the mode.
+A directly displayed drawable needs the kernel's display-write permission.
+Offscreen drawables and render-node clients use owned explicit targets.
+Render-node targets are available from ABI 1.56, and render submission from
+ABI 1.58. Rendering does not require DRM master; the display server or
+compositor retains mode-setting authority. The kernel validates each
+command and resource association. See the hardware reference's
+`docs/12-buffers-and-presentation.md` section 12.12.1.
 
-Debug knobs: `WILDCAT_DUMP_STREAM=1` prints each submission in host word
-order, and `WILDCAT_NO_SUBMIT=1` stops short of the ioctl so the whole draw
-path can be exercised without touching the engine.  The dump is checked by
-`drm-wildcat/tests/check_mesa_draw_stream.py`.
+Fallback synchronizes native colour/depth/stencil with software resources
+as needed. Texture, lighting, fog, clipping, fragment and multisample
+support is negotiated from `GET_INFO` feature bits and the active state;
+an ABI version alone does not enable every combination.
 
-## Supported desktop OpenGL build
+## Runtime controls
 
-Use a dedicated build directory so an existing Mesa configuration is not
-overwritten.  The only user-visible 3D API currently claimed by Wildcat is
-desktop OpenGL 1.x compatibility; the bootstrap is capped at OpenGL 1.3.
-This preset enables X11/GLX plus EGL/GBM for desktop-GL and direct DRM/KMS
-testing, while excluding shader, GLES, compute, video, Wayland, and Vulkan
-frontends:
+- `WILDCAT_NATIVE=1` is the default native mode, with target and ownership
+  checks. `WILDCAT_NATIVE=0` selects the software rendering control.
+- `WILDCAT_NATIVE=2` retains a laboratory scanout/stretch override.
+- `WILDCAT_HWTL=0` selects CPU transforms while retaining native rasterization.
+- `WILDCAT_DUMP_STREAM=1` prints submissions in host word order.
+- `WILDCAT_NO_SUBMIT=1` exercises command construction without issuing the
+  draw ioctl. drm-wildcat's `tests/check_mesa_draw_stream.py` checks dumps.
+
+The remaining controls are listed in the hardware reference's
+`docs/13-linux-reference-drivers.md` section 13.6.8.
+
+## Desktop OpenGL development build
+
+Use a separate build directory. This is the Blade development preset from
+the hardware reference's section 13.6.10. GLVND is enabled so GLX and
+EGL/OpenGL clients resolve the same development Mesa libraries:
 
 ```sh
 meson setup b-wildcat/ \
-  --buildtype=debug \
-  -Dauto_features=disabled \
-  -Dllvm=disabled \
-  -Ddraw-use-llvm=false \
-  -Dgallium-drivers=wildcat \
-  -Dvulkan-drivers=[] \
-  -Dplatforms=x11 \
-  -Dopengl=true \
-  -Dglx=dri \
-  -Degl=enabled \
-  -Dgbm=enabled \
-  -Dgles1=disabled \
-  -Dgles2=disabled \
-  -Dvideo-codecs=[] \
-  -Dgallium-va=disabled \
-  -Dgallium-mediafoundation=disabled \
-  -Dgallium-rusticl=false \
-  -Dgallium-extra-hud=false \
-  -Dshader-cache=disabled \
-  -Dxmlconfig=disabled \
-  -Dglvnd=disabled \
-  -Dperfetto=false \
-  -Dtools=[] \
-  -Dbuild-tests=false
-```
-
-`wildcat` builds the required softpipe library internally.  Do not add
-`softpipe` to `-Dgallium-drivers` unless a separately selectable softpipe DRI
-driver is also wanted.  Softpipe's internal shaders implement Mesa's
-fixed-function lowering; they are not exposed as Wildcat GLSL, ARB program,
-or GLES2 support.  The Wildcat sources are C: the Gallium draw and softpipe
-headers a `vbuf_render` backend includes cannot be compiled as C++.
-
-Build with a conservative job count on the Blade:
-
-```sh
+  -Dbuildtype=debugoptimized -Db_ndebug=true \
+  -Dgallium-drivers=softpipe,wildcat -Dvulkan-drivers= -Dvulkan-layers= \
+  -Dplatforms=x11,wayland -Dglx=dri -Dglvnd=enabled \
+  -Degl=enabled -Dgbm=enabled -Dopengl=true \
+  -Dgles1=disabled -Dgles2=disabled \
+  -Dllvm=disabled -Dgallium-va=disabled -Dvideo-codecs= \
+  -Dbuild-tests=false -Dtools= -Dvalgrind=disabled -Dlibunwind=disabled
 meson compile -C b-wildcat/ -j2
 ```
 
-After changing setup options, use the same command with `--reconfigure`:
+Wildcat links its required softpipe fallback internally. Listing `softpipe`
+also builds a separately selectable software driver. Run clients with
+`meson devenv -C b-wildcat/` to select the development libraries. In the
+Blade workspace, `bench/mesa-run.sh` selects this tree; pass an absolute
+client path because the wrapper changes directory. Keep experimental
+installs in a staging prefix.
 
-```sh
-meson setup --reconfigure b-wildcat/ \
-  -Dgallium-drivers=wildcat
-```
-
-## Smallest Blade iteration build
-
-For the fastest edit/build loop, use the full setup command but disable EGL
-and GBM.  This retains only X11 desktop OpenGL through GLX/DRI:
-
-```sh
-  -Degl=disabled \
-  -Dgbm=disabled
-```
-
-The EGL/GBM path is useful for direct DRM/KMS tests with a desktop OpenGL
-context.  Wayland is not enabled because the normal Wayland renderer path
-requires a programmable API.  It can be reconsidered only after the firmware
-ISA has been checked and a shader strategy exists.
-
-## Why each non-default option is present
-
-- `auto_features=disabled` prevents optional host libraries from silently
-  increasing the dependency set.
-- `llvm=disabled` and `draw-use-llvm=false` keep all JIT/LLVM code out.
-- `gallium-drivers=wildcat` builds Wildcat plus its private softpipe fallback.
-- `vulkan-drivers=[]` and `video-codecs=[]` exclude unrelated GPU stacks.
-- `platforms=x11`, `opengl=true`, and `glx=dri` provide the target desktop
-  OpenGL 1.x DRI path.
-- `egl=enabled` and `gbm=enabled` retain a small direct DRM/KMS test path;
-  they do not imply GLES support.
-- `gles1=disabled` and `gles2=disabled` keep the advertised API and build
-  outputs aligned with the desktop OpenGL 1.x goal.
-- The VA, Media Foundation, Rusticl, HUD, shader cache, driconf, GLVND,
-  Perfetto, tools, and tests switches remove facilities that are not required
-  for Wildcat graphics bring-up.
-
-Do not enable GLES2, GLSL, ARB vertex/fragment programs, or Vulkan merely
-because the bootstrap renderer can execute Mesa's internal shaders.  Wildcat
-is treated as fixed-function hardware until firmware analysis demonstrates
-that its ISA is programmable enough to support a real shader implementation.
-
-## Why NIR and libglsl still build
-
-NIR is required even though applications cannot submit shaders.  Modern Mesa
-generates internal vertex and fragment programs for lighting, texture
-combiners, fog, and the other fixed-function state, converts those programs to
-NIR, applies NIR lowering, and lets softpipe translate the result to TGSI.
-
-Mesa's `libglsl` currently also contains shared `gl_nir_*` helpers used by
-that internal path, including NIR optimization, image lowering, point-size
-insertion, and built-in uniform handling.  Mesa 26.1 has no supported Meson
-switch that separates those helpers from the GLSL parser and linker, so
-removing `libglsl` wholesale breaks `libmesa`.  The user-visible GLSL API is
-still disabled by the Wildcat capability mask.  Trimming the unused parser
-would require a separately tested Mesa library split and is intentionally not
-part of the Blade build preset.
-
-Keep experimental installs outside the system Mesa prefix.  For example, a
-staged install can be produced without touching `/usr`:
-
-```sh
-DESTDIR="$PWD/wildcat-stage" meson install -C b-wildcat/
-```
+The sources are C. The draw and softpipe interfaces used by the backend
+cannot be compiled as C++. NIR and shared `libglsl` helpers still build
+because Mesa lowers fixed-function lighting, texture combiners and fog to
+internal programs for recognition or software execution. These dependencies
+do not expose application GLSL, ARB programs, GLES2 or Vulkan support.
