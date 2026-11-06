@@ -301,6 +301,9 @@ struct wildcat_cs {
    /* ABI 1.109: line strips and loops under their own begin headers, with
     * the lines' routine (DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP). */
    bool line_strip_loop_supported;
+   /* ABI 1.110: the edge-flagged non-FILL polygon
+    * (DRM_WILDCAT_FEATURE2_POLYGON_EDGE). */
+   bool polygon_edge_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -659,6 +662,19 @@ uint32_t *wildcat_cs_primitive_payload(struct wildcat_cs *cs,
                                        uint32_t n_vertices);
 int wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
                                         uint32_t n_vertices);
+
+/*
+ * ABI 1.110: one packet of the edge-flagged polygon -- the native n-gon state
+ * wildcat_cs_begin opened for WC3C_CMD_PRIM_POLYGON, with an edge flag per
+ * vertex (DRM_WILDCAT_CMD_PRIM_POLYGON_EDGE).  `vertices` is the plain
+ * untextured float layout in HOST order (r g b [a] x y z, the alpha present
+ * when cs->rgba_vertices), `flags` one byte a vertex; 3..511 vertices.  The
+ * caller splits a longer polygon (wc3c_polygon_edge_split).
+ */
+bool wildcat_cs_room_for_polygon_edge(const struct wildcat_cs *cs,
+                                      uint32_t n_vertices);
+int wildcat_cs_polygon_edge(struct wildcat_cs *cs, const float *vertices,
+                            const uint8_t *flags, uint32_t n_vertices);
 
 /*
  * Texture memory.  ABI 1.21 extends the original 2D allocation with native 3D

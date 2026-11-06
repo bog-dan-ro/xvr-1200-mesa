@@ -316,6 +316,10 @@ struct wc_hwtl_cache {
    int pos_slot, col_slot, tex_slot[2];
    /* The recovered maps live in the entry, so one way is self-contained. */
    struct wc_hwtl_slot pos, col, tex[2];
+   /* ABI 1.110: the edge-flag output's map, when the program has one
+    * (copied on a hit only for a shader with an edge-flag output). */
+   int edge_slot;
+   struct wc_hwtl_slot edge;
    /* The second input's matrix of a two-input texcoord (tex[i].two). */
    float tex_a2[2][4][4];
    /*
@@ -1159,6 +1163,11 @@ struct wildcat_vbuf_render {
     * after it and glwcscene, which never looks a texture up, ran 4-8% more
     * cycles for the same instructions. */
    uint16_t tex_hint[256];
+   /* ABI 1.110: one packet of an edge-flagged polygon in host order
+    * (r g b [a] x y z) and its flags.  After tex_hint for the same reason
+    * tex_hint is last: nothing hot may move. */
+   float edge_packet[WC3C_MAX_PRIM_VERTICES * 7];
+   uint8_t edge_packet_flags[WC3C_MAX_PRIM_VERTICES];
 };
 
 /*
@@ -1350,6 +1359,11 @@ static struct {
    /* ABI 1.108: triangle strips and fans the same way. */
    unsigned native_strip_fan_draws;
    uint64_t native_strip_fan_verts_saved;
+   /* ABI 1.110: unfilled polygons sent as the edge-flagged class, the
+    * packets they took, and how many of them carried GL edge flags. */
+   unsigned native_edge_polygon_draws;
+   unsigned native_edge_polygon_packets;
+   unsigned native_edge_flag_draws;
    /* Handoff 02 task 4: GL_POINTS and the line classes on the geometry
     * engine (object-space vertices), and the line strips and loops among
     * them that went under their own begin headers (ABI 1.109). */
@@ -1575,6 +1589,12 @@ static void wildcat_report_drops(void)
                    "lists\n",
                    wildcat_drops.native_strip_fan_draws,
                    (unsigned long long)wildcat_drops.native_strip_fan_verts_saved);
+      if (wildcat_drops.native_edge_polygon_draws)
+         mesa_logw("wildcat: %u unfilled polygon draws native as edge-flagged "
+                   "polygons (%u packets), %u of them with GL edge flags\n",
+                   wildcat_drops.native_edge_polygon_draws,
+                   wildcat_drops.native_edge_polygon_packets,
+                   wildcat_drops.native_edge_flag_draws);
       if (wildcat_drops.hwtl_point_draws || wildcat_drops.hwtl_line_draws)
          mesa_logw("wildcat: %u point and %u line draws on the geometry "
                    "engine, %u of them line strips/loops under their own "
@@ -13109,6 +13129,19 @@ wildcat_native_strips_enabled(void)
    return cached != 0;
 }
 
+/* ABI 1.110: an unfilled GL_POLYGON with GL edge flags, or longer than one
+ * packet, as the edge-flagged polygon class; WILDCAT_NATIVE_EDGES=0 hands
+ * both back to the draw module's unfilled stage. */
+static bool
+wildcat_native_edges_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NATIVE_EDGES", true);
+   return cached != 0;
+}
+
 /* Handoff 02 task 4: GL_POINTS and the line classes on the geometry engine
  * from object-space vertices; WILDCAT_HWTL_POINTS_LINES=0 leaves them to the
  * draw module, which transforms them on the CPU. */
@@ -16594,6 +16627,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    struct wc_hwtl_slot pos = {0}, col = {0}, tex[2] = { {0}, {0} };
    struct wc_hwtl_attr pos_attr, col_attr, tex_attr[2], tex_attr2[2];
    struct wc_hwtl_attr nrm_attr;
+   /* ABI 1.110: the GL edge flag (a vertex-shader output copied from an
+    * input) and the attribute it is read from. */
+   struct wc_hwtl_slot edge = {0};
+   struct wc_hwtl_attr edge_attr;
+   int edge_slot = -1;
+   bool edge_flags;		/* the program carries GL edge flags */
    /* The second-input matrices live in the cache entry (hit or fill); this
     * only points at them, so an ordinary draw carries nothing extra. */
    const float (*tex_a2)[4][4] = NULL;
@@ -16642,6 +16681,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    bool clip_hw;
    bool poly_hw;
    bool ngon_hw;
+   /* ABI 1.110: the n-gon goes out as the edge-flagged polygon class. */
+   bool ngon_edge = false;
    /* A filled quad list or quad strip packed natively (WC3C_CMD_PRIM_*). */
    uint32_t nat_class = 0;
    /* ABI 1.84: the general packer's native quad class (lit quads). */
@@ -16694,14 +16735,12 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
              wildcat_user_clip_enabled() &&
              !(rast->clip_plane_enable & ~0x3fu) && !wvr->cs.msaa_active;
    /* The draw module preserves each GL edge flag while decomposing an
-    * unfilled polygon.  The HWTL packer has no edge-flag attribute, so its
-    * polygon-mode path would draw suppressed boundary edges. */
-   if (!pl_class && draw->vs.edgeflag_output &&
-       (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
-        rast->fill_back != PIPE_POLYGON_MODE_FILL)) {
-      wildcat_hwtl_fallback(wvr, "an unfilled polygon has edge flags");
-      return false;
-   }
+    * unfilled polygon.  ABI 1.110 carries them for one class only -- the
+    * native GL_POLYGON (ngon_edge below); every other unfilled primitive with
+    * edge flags is refused there, once the n-gon decision is made. */
+   edge_flags = !pl_class && draw->vs.edgeflag_output &&
+                (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
+                 rast->fill_back != PIPE_POLYGON_MODE_FILL);
    /*
     * ABI 1.43: an unfilled polygon mode stays on the geometry engine when the
     * primitive is a triangle list/strip/fan (every edge of every triangle is
@@ -16761,7 +16800,28 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
               (draw_one->count >= 4u && draw_one->count % 2u == 0 &&
                draw_one->count <= 510u) :
               info->mode == MESA_PRIM_POLYGON ?
-              (draw_one->count >= 3u && draw_one->count <= 511u) : false);
+              (draw_one->count >= 3u &&
+               (draw_one->count <= 511u ||
+                /* ABI 1.110: split by the vendor's rule */
+                (wvr->cs.polygon_edge_supported &&
+                 wildcat_native_edges_enabled()))) : false);
+   /*
+    * ABI 1.110: GL edge flags, or a polygon longer than one packet, take the
+    * edge-flagged class (wc3dedge: the engine hides the edge from vertex i
+    * to i + 1 for a cleared flag i, under LINE and POINT faces alike, and
+    * the vendor's split is pixel-identical to one packet).  Edge flags on
+    * anything else -- unfilled triangles, quads, a refused n-gon -- stay
+    * with the draw module, which honours them.
+    */
+   ngon_edge = ngon_hw && info->mode == MESA_PRIM_POLYGON &&
+               (edge_flags || draw_one->count > 511u);
+   if (ngon_edge && (!wvr->cs.polygon_edge_supported ||
+                     !wildcat_native_edges_enabled()))
+      ngon_hw = ngon_edge = false;
+   if (edge_flags && !ngon_edge) {
+      wildcat_hwtl_fallback(wvr, "an unfilled polygon has edge flags");
+      return false;
+   }
    poly_hw = poly_hw || ngon_hw;
    /*
     * GL_POLYGON_OFFSET_LINE / _POINT on an unfilled face.  The engine's
@@ -16949,6 +17009,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             col_slot = c->col_slot;
             tex_slot[0] = c->tex_slot[0];
             tex_slot[1] = c->tex_slot[1];
+            /* ABI 1.110: only a program that has the output pays for it. */
+            if (draw->vs.edgeflag_output) {
+               edge_slot = c->edge_slot;
+               edge = c->edge;
+            }
             /* ABI 1.50: the texgen verdict and matrices are read from the
              * entry after `probed:`, so the fill pointer must name the HIT
              * entry too, not the last miss's. */
@@ -17042,6 +17107,9 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             tex_slot[i] = draw_find_shader_output(draw, TGSI_SEMANTIC_GENERIC,
                                                   index);
       }
+      /* ABI 1.110: st's passthrough copies the edge-flag input to it. */
+      if (draw->vs.edgeflag_output)
+         edge_slot = draw_find_shader_output(draw, TGSI_SEMANTIC_EDGEFLAG, 0);
 
       if (!read || verify) {
          if (pos_slot >= 0 && (unsigned)pos_slot < WC_HWTL_MAX_OUT)
@@ -17054,6 +17122,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
                wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i],
                                wvr->hwtl_fill->tex_a2[i]);
+         if (edge_slot >= 0 && (unsigned)edge_slot < WC_HWTL_MAX_OUT)
+            wc_hwtl_extract(wvr, nin, (unsigned)edge_slot, 0, &edge, NULL);
       }
 
       if (verify) {
@@ -17071,7 +17141,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
                       wc_hwtl_agrees(&prog, pos_slot, &pos) &&
                       (prog.lit || wc_hwtl_agrees(&prog, col_slot, &col)) &&
                       wc_hwtl_agrees(&prog, tex_slot[0], &tex[0]) &&
-                      wc_hwtl_agrees(&prog, tex_slot[1], &tex[1]);
+                      wc_hwtl_agrees(&prog, tex_slot[1], &tex[1]) &&
+                      wc_hwtl_agrees(&prog, edge_slot, &edge);
 
          wc_hwtl_checked_add(wvr, wvr->hwtl_fill->key.vs_tokens,
                              wvr->hwtl_fill->key.vs_shape, agree, &prog);
@@ -17088,6 +17159,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
          wc_hwtl_prog_slot(&prog, col_slot, &col);
          wc_hwtl_prog_slot(&prog, tex_slot[0], &tex[0]);
          wc_hwtl_prog_slot(&prog, tex_slot[1], &tex[1]);
+         wc_hwtl_prog_slot(&prog, edge_slot, &edge);
       }
    }
 
@@ -17110,6 +17182,15 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_hwtl_fallback(wvr, "the colour output is not affine");
       return false;
    }
+   /* ABI 1.110: the flag is read per vertex as the map of ONE input (st's
+    * passthrough copy); anything else is the draw module's. */
+   if (ngon_edge && edge_flags &&
+       (edge_slot < 0 || (unsigned)edge_slot >= WC_HWTL_MAX_OUT ||
+        !edge.present || edge.two)) {
+      wildcat_hwtl_fallback(wvr, "the edge flag is not a function of one "
+                            "vertex attribute");
+      return false;
+   }
 
    {
       struct wc_hwtl_cache *e = wvr->hwtl_fill;
@@ -17124,6 +17205,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       e->col_slot = col_slot;
       e->tex_slot[0] = tex_slot[0];
       e->tex_slot[1] = tex_slot[1];
+      e->edge_slot = edge_slot;
+      e->edge = edge;
       /*
        * ABI 1.50: the texgen verdict is part of the entry -- the key hashes
        * the constant buffer, so a hit serves these exact matrices.  Zero
@@ -17427,7 +17510,11 @@ probed:
    /* Resolve each attribute to a base pointer and a stride. */
    {
       const struct sp_velems_state *ve = sp->velems;
-      const unsigned needed[7] = {
+      /* ABI 1.110: the eighth is the edge flag's input, bound only for an
+       * edge-flagged polygon whose flag varies (n-gons are unlit and have no
+       * second texcoord input, so slots 4..6 bind harmlessly to pos.src). */
+      const bool edge_attr_needed = ngon_edge && edge_flags && edge.linear;
+      const unsigned needed[8] = {
          pos.src,
          lit ? (sem->in_color >= 0 ? (unsigned)sem->in_color : pos.src) :
          col.present && col.linear ? col.src : pos.src,
@@ -17435,14 +17522,16 @@ probed:
          tex[1].present && tex[1].linear ? tex[1].src : pos.src,
          tex[0].present && tex[0].two ? tex[0].src2 : pos.src,
          tex[1].present && tex[1].two ? tex[1].src2 : pos.src,
-         lit_attr ? (unsigned)sem->in_normal : pos.src };
-      struct wc_hwtl_attr *dst[7] = { &pos_attr, &col_attr, &tex_attr[0],
+         lit_attr ? (unsigned)sem->in_normal : pos.src,
+         edge_attr_needed ? edge.src : pos.src };
+      struct wc_hwtl_attr *dst[8] = { &pos_attr, &col_attr, &tex_attr[0],
                                       &tex_attr[1], &tex_attr2[0],
-                                      &tex_attr2[1], &nrm_attr };
+                                      &tex_attr2[1], &nrm_attr, &edge_attr };
       /* The second texcoord input exists only for the texgen shape and the
        * normal only for a lit draw (one test per draw here; the ordinary
        * draw's loop is the four it always was). */
-      const unsigned nattr = lit_attr ? 7u : any_two ? 6u : 4u;
+      const unsigned nattr = edge_attr_needed ? 8u : lit_attr ? 7u :
+                             any_two ? 6u : 4u;
 
       for (i = 0; i < nattr; i++) {
          const struct pipe_vertex_element *e;
@@ -17522,6 +17611,8 @@ probed:
                           tex_attr2[1].max_index);
       if (lit_attr)
          max_index = MIN2(max_index, nrm_attr.max_index);
+      if (edge_attr_needed)
+         max_index = MIN2(max_index, edge_attr.max_index);
    }
    if (!wc_hwtl_position_components(pos_attr.format)) {
       wildcat_hwtl_fallback(wvr, "a position format the packer cannot "
@@ -18338,6 +18429,107 @@ probed:
     * accepted class is untextured and smooth, so a vertex is just the
     * colour and the position.
     */
+   /*
+    * ABI 1.110: the edge-flagged polygon, in packets of at most 511 split by
+    * the vendor's rule (wc3c_polygon_edge_split): each later packet repeats
+    * vertex 0 and continues from the previous packet's last vertex, and the
+    * repeated vertex and every closing vertex but the polygon's own carry
+    * flag 0.  A vertex's flag is that AND its GL edge flag.  The payload is
+    * host order: the class is per-attribute, so submit swaps all of it.
+    */
+   if (ngon_edge) {
+      const unsigned nv = draw_one->count;
+      uint32_t index[WC3C_MAX_PRIM_VERTICES];
+      uint8_t split_flag[WC3C_MAX_PRIM_VERTICES];
+      float *const pkt = wvr->edge_packet;
+      uint8_t *const pkt_flags = wvr->edge_packet_flags;
+      const bool edge_const = edge_flags && !edge.linear;
+      const uint8_t edge_bias = edge.bias[0] != 0.0f;
+      unsigned k, m, c, cn, vs;
+      int64_t pack_t0;
+
+      rgba = wvr->cs.rgba_vertices;
+      cn = rgba ? 4u : 3u;
+      vs = cn + 3u;
+      for (k = 0; (m = wc3c_polygon_edge_split(nv, WC3C_MAX_PRIM_VERTICES,
+                                               k, NULL, index,
+                                               split_flag)); k++) {
+         pack_t0 = os_time_get_nano();
+         for (c = 0; c < m; c++) {
+            float *o = &pkt[c * vs];
+            unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
+                                               draw_one->index_bias,
+                                               index[c]),
+                               max_index);
+            float in[4], v[4];
+
+            if (col_is_constant) {
+               v[0] = flat[0]; v[1] = flat[1];
+               v[2] = flat[2]; v[3] = flat[3];
+            } else {
+               if (!wc_hwtl_fetch(&col_attr, vi, in))
+                  goto unsupported_format;
+               if (col_is_passthrough) {
+                  v[0] = in[0]; v[1] = in[1];
+                  v[2] = in[2]; v[3] = in[3];
+               } else {
+                  wc_hwtl_apply(&col, in, v);
+               }
+               if (col_needs_clamp)
+                  for (i = 0; i < 4; i++) {
+                     float cv = v[i];
+
+                     cv = cv < 0.0f ? 0.0f : cv;
+                     cv = cv > 1.0f ? 1.0f : cv;
+                     v[i] = cv;
+                  }
+            }
+            for (i = 0; i < cn; i++)
+               o[i] = v[i];
+            if (!wc_hwtl_fetch(&pos_attr, vi, in))
+               goto unsupported_format;
+            o[cn] = in[0];
+            o[cn + 1] = in[1];
+            o[cn + 2] = pos_is_2d ? 0.0f : in[2];
+            if (!split_flag[c] || !edge_flags) {
+               pkt_flags[c] = split_flag[c];
+            } else if (edge_const) {
+               pkt_flags[c] = edge_bias;
+            } else {
+               if (!wc_hwtl_fetch(&edge_attr, vi, in))
+                  goto unsupported_format;
+               wc_hwtl_apply(&edge, in, v);
+               pkt_flags[c] = v[0] != 0.0f;
+            }
+         }
+         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+         if (!wildcat_cs_room_for_polygon_edge(&wvr->cs, m)) {
+            if (wildcat_cs_submit(&wvr->cs))
+               return true;
+            wildcat_vbuf_mark_native_outputs(wvr);
+            if (wildcat_cs_begin(&wvr->cs, target_width, target_height,
+                                 &fragment))
+               return true;
+         }
+         if (wildcat_cs_polygon_edge(&wvr->cs, pkt, pkt_flags, m)) {
+            wildcat_drops.hwtl_commit_failed++;
+            return true;
+         }
+         wildcat_drops.native_edge_polygon_packets++;
+      }
+      wildcat_drops.native_edge_polygon_draws++;
+      if (edge_flags)
+         wildcat_drops.native_edge_flag_draws++;
+      wildcat_drops.draws_submitted++;
+      wildcat_drops.hwtl_triangles += ntris;
+      if (wvr->cs.batching)
+         wildcat_vbuf_mark_native_outputs(wvr);
+      else if (!wildcat_cs_submit(&wvr->cs))
+         wildcat_vbuf_mark_native_outputs(wvr);
+      wildcat_drops.hwtl_draws++;
+      return true;
+   }
+
    if (ngon_hw) {
       unsigned nv = draw_one->count;
       int64_t pack_t0;
