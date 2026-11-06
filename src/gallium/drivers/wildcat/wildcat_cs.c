@@ -419,6 +419,9 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       cs->points_lines_supported &&
       info->abi_major == 1 && info->abi_minor >= 109 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP) != 0;
+   cs->polygon_edge_supported =
+      info->abi_major == 1 && info->abi_minor >= 110 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_POLYGON_EDGE) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -3083,6 +3086,45 @@ wildcat_cs_commit_primitive_payload(struct wildcat_cs *cs,
    if (!ret && cs->batching)
       cs->stream_open = true;
    return ret;
+}
+
+bool
+wildcat_cs_room_for_polygon_edge(const struct wildcat_cs *cs,
+                                 uint32_t n_vertices)
+{
+   uint32_t need = wc3c_polygon_edge_words(n_vertices, cs->rgba_vertices) +
+                   7 /* flush trailer */;
+
+   if (cs->stream.failed)
+      return false;
+   if (cs->stream.entry_count + WC3C_TRAILER_ENTRIES >=
+       cs->stream.entry_capacity)
+      return false;
+   return cs->stream.count + need <= cs->stream.capacity;
+}
+
+/*
+ * ABI 1.110.  The state is the native n-gon's: wildcat_cs_begin admitted the
+ * polygon class (a non-FILL face, untextured, unlit, unfogged, no texgen,
+ * clipping or multisampling) and made routine 0x25 the table image, which is
+ * also everything the kernel holds this class to.  The entry is per-attribute,
+ * so it stays out of wildcat_cs_entry_carries_payload: the emitter writes
+ * host-order words and submit swaps all of them.
+ */
+int
+wildcat_cs_polygon_edge(struct wildcat_cs *cs, const float *vertices,
+                        const uint8_t *flags, uint32_t n_vertices)
+{
+   if (!cs->polygon_edge_supported || cs->ngon != WC3C_CMD_PRIM_POLYGON ||
+       !wildcat_cs_room_for_polygon_edge(cs, n_vertices))
+      return -1;
+   wc3c_emit_polygon_edge(&cs->stream, vertices, flags, n_vertices,
+                          cs->rgba_vertices);
+   if (cs->stream.failed)
+      return -1;
+   if (cs->batching)
+      cs->stream_open = true;
+   return 0;
 }
 
 int
