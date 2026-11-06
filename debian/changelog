@@ -1,3 +1,11 @@
+mesa (26.2.6+xvr2-1) unstable; urgency=medium
+
+  * wildcat: send triangle strips and fans natively under their own begin
+    headers (xvr-1200-drm ABI 1.108, FEATURE2_TRI_STRIP_FAN); falls back to
+    triangle lists on an older module.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 06 Nov 2026 13:05:52 +0200
+
 mesa (26.2.6+xvr1-1) unstable; urgency=medium
 
   * Rebase Wildcat driver onto Mesa 26.2.6 and Debian 26.2.6-1
