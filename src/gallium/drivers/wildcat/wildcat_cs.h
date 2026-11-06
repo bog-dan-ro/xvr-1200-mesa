@@ -298,6 +298,9 @@ struct wildcat_cs {
    /* ABI 1.108: triangle strips and fans under their own begin headers on
     * the plain layout (DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN). */
    bool strip_fan_supported;
+   /* ABI 1.109: line strips and loops under their own begin headers, with
+    * the lines' routine (DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP). */
+   bool line_strip_loop_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -329,7 +332,8 @@ struct wildcat_cs {
     * layout.  ABI 1.108 adds WC3C_CMD_PRIM_TRIANGLE_STRIP / _FAN, which
     * the same table also gives the triangles' word; those are held to the
     * plain unlit layout without texgen, two units, clipping or
-    * multisampling.
+    * multisampling.  ABI 1.109: WC3C_CMD_PRIM_LINE_STRIP / _LINE_LOOP on a
+    * lines draw (primitive_raster.primitive LINES), single-sampled.
     */
    uint32_t prim_class;
    /* The state memo (struct wildcat_cs_core_key above). */
@@ -911,6 +915,14 @@ wildcat_cs_strip_fan_class(uint32_t prim)
 {
    return prim == WC3C_CMD_PRIM_TRIANGLE_STRIP ||
           prim == WC3C_CMD_PRIM_TRIANGLE_FAN;
+}
+
+/* ABI 1.109: whether a native class is a line strip or loop. */
+static inline bool
+wildcat_cs_line_strip_class(uint32_t prim)
+{
+   return prim == WC3C_CMD_PRIM_LINE_STRIP ||
+          prim == WC3C_CMD_PRIM_LINE_LOOP;
 }
 
 /*

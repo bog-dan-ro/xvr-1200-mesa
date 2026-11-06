@@ -1350,6 +1350,12 @@ static struct {
    /* ABI 1.108: triangle strips and fans the same way. */
    unsigned native_strip_fan_draws;
    uint64_t native_strip_fan_verts_saved;
+   /* Handoff 02 task 4: GL_POINTS and the line classes on the geometry
+    * engine (object-space vertices), and the line strips and loops among
+    * them that went under their own begin headers (ABI 1.109). */
+   unsigned hwtl_point_draws;
+   unsigned hwtl_line_draws;
+   unsigned native_line_strip_draws;
    /* GL calls the engine took as several draws (wildcat_hwtl_draw_multi):
     * the calls, the draws they became, and the ranges of them handed back
     * after the first had been taken. */
@@ -1569,6 +1575,13 @@ static void wildcat_report_drops(void)
                    "lists\n",
                    wildcat_drops.native_strip_fan_draws,
                    (unsigned long long)wildcat_drops.native_strip_fan_verts_saved);
+      if (wildcat_drops.hwtl_point_draws || wildcat_drops.hwtl_line_draws)
+         mesa_logw("wildcat: %u point and %u line draws on the geometry "
+                   "engine, %u of them line strips/loops under their own "
+                   "begin headers\n",
+                   wildcat_drops.hwtl_point_draws,
+                   wildcat_drops.hwtl_line_draws,
+                   wildcat_drops.native_line_strip_draws);
       if (wildcat_drops.lines_stipple_hw)
          mesa_logw("wildcat: %u stippled line batches drawn with the "
                    "Cougar's own stipple\n", wildcat_drops.lines_stipple_hw);
@@ -13096,6 +13109,106 @@ wildcat_native_strips_enabled(void)
    return cached != 0;
 }
 
+/* Handoff 02 task 4: GL_POINTS and the line classes on the geometry engine
+ * from object-space vertices; WILDCAT_HWTL_POINTS_LINES=0 leaves them to the
+ * draw module, which transforms them on the CPU. */
+static bool
+wildcat_hwtl_points_lines_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_HWTL_POINTS_LINES", true);
+   return cached != 0;
+}
+
+/* ABI 1.109: line strips and loops under their own begin headers;
+ * WILDCAT_NATIVE_LINE_STRIPS=0 leaves them to the draw module. */
+static bool
+wildcat_native_line_strips_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NATIVE_LINE_STRIPS", true);
+   return cached != 0;
+}
+
+/*
+ * Handoff 02 task 4: the begin class a point or line draw takes on the
+ * geometry engine -- WC3C_CMD_PRIM_POINTS, _LINES, _LINE_STRIP or
+ * _LINE_LOOP in *cls -- or 0 for a draw of any other mode, which the
+ * triangle path judges.  A point or line draw the engine path does not take
+ * returns the reason, and *cls is 0.
+ *
+ * __TC3FillVertexExecAddressTable@001399ba indexes the point and line
+ * routines with the triangles' vertex-state mask less its cull (0x08), 0x10
+ * and polygon-mode (0x20) bits (findings/final_push/
+ * 02_points_lines_vendor_2026-11-06.md), so the unlit rows this envelope
+ * admits run exactly the routines the draw module's path already sends:
+ * 0x10, or 0x20 beside a three-coordinate texture.  What the engine path
+ * adds is the transform, the near-plane clip and the fog distance.  Held
+ * out, each for the reason given: user clip planes and multisampling (the
+ * vendor's 0x24 and 0x40 rows, unmeasured here), point smoothing (the draw
+ * module's path serves it today, and the native smooth point has not been
+ * compared with it), sprites and per-vertex sizes (no routine carries
+ * them), and the stipple cases the Cougar cannot phase.  Its own function
+ * so its locals stay out of wildcat_hwtl_draw's frame
+ * (hwtl-draw-locals-not-free).
+ */
+static ATTRIBUTE_NOINLINE const char *
+wc_hwtl_point_line_class(const struct wildcat_vbuf_render *wvr,
+                         const struct pipe_rasterizer_state *rast,
+                         enum mesa_prim mode, unsigned count, uint32_t *cls)
+{
+   *cls = 0;
+   switch (mode) {
+   case MESA_PRIM_POINTS:
+   case MESA_PRIM_LINES:
+   case MESA_PRIM_LINE_STRIP:
+   case MESA_PRIM_LINE_LOOP:
+      break;
+   default:
+      return NULL;
+   }
+   if (!wvr->cs.points_lines_supported || !wildcat_hwtl_points_lines_enabled())
+      return "a point or line draw (FEATURE_POINTS_LINES absent, or "
+             "WILDCAT_HWTL_POINTS_LINES=0)";
+   if ((mode == MESA_PRIM_LINE_STRIP || mode == MESA_PRIM_LINE_LOOP) &&
+       (!wvr->cs.line_strip_loop_supported ||
+        !wildcat_native_line_strips_enabled()))
+      return "a line strip or loop without its native begin header (ABI "
+             "1.109, or WILDCAT_NATIVE_LINE_STRIPS=0)";
+   if (count < (mode == MESA_PRIM_POINTS ? 1u : 2u))
+      return "a point or line draw with too few vertices";
+   if (wvr->cs.msaa_active)
+      return "a point or line draw beside multisampling";
+   if (rast->clip_plane_enable)
+      return "a point or line draw beside user clip planes";
+   if (mode == MESA_PRIM_POINTS) {
+      if (rast->point_size_per_vertex)
+         return "a per-vertex point size";
+      if (rast->sprite_coord_enable || rast->point_quad_rasterization)
+         return "point sprites";
+      if (rast->point_smooth)
+         return "a smooth point (the draw module's coverage stage)";
+      *cls = WC3C_CMD_PRIM_POINTS;
+      return NULL;
+   }
+   if (rast->line_stipple_enable) {
+      /* The Cougar restarts its counter at every segment of a packet it
+       * knows as GL_LINES; GL carries the phase across a strip's joints. */
+      if (mode != MESA_PRIM_LINES)
+         return "a stippled line strip or loop";
+      if (rast->line_smooth || !wildcat_line_stipple_hw_enabled())
+         return "a stippled smooth line (the draw module's stipple stage)";
+   }
+   *cls = mode == MESA_PRIM_LINES ? WC3C_CMD_PRIM_LINES :
+          mode == MESA_PRIM_LINE_STRIP ? WC3C_CMD_PRIM_LINE_STRIP :
+                                         WC3C_CMD_PRIM_LINE_LOOP;
+   return NULL;
+}
+
 /*
  * Two-sided lighting beyond the single directional light: several lights
  * through the per-face ratio, and positional, attenuated or spot lights
@@ -16420,6 +16533,55 @@ wildcat_hwtl_fallback(struct wildcat_vbuf_render *wvr, const char *reason)
  * draw was emitted; false means nothing was submitted and the caller must run
  * the draw module.
  */
+/* Whether the viewport leaves part of the framebuffer uncovered: the case in
+ * which wildcat_vbuf_scissor cuts at the viewport (the same rounding). */
+static bool
+wc_hwtl_viewport_partial(const struct pipe_viewport_state *vp,
+                         const struct wildcat_vbuf_map *map)
+{
+   const float ax = fabsf(vp->scale[0]), ay = fabsf(vp->scale[1]);
+
+   return floorf(vp->translate[0] - ax) > 0.0f ||
+          floorf(vp->translate[1] - ay) > 0.0f ||
+          ceilf(vp->translate[0] + ax) < (float)map->fb_width ||
+          ceilf(vp->translate[1] + ay) < (float)map->fb_height;
+}
+
+/*
+ * The general packer's per-class packet bounds: the fewest vertices a packet
+ * may carry and the most (the count field's limit, held to each class's
+ * quantum -- docs/08-command-stream.md section 8.9.3).
+ */
+static inline unsigned
+wc_gen_class_min(uint32_t cls)
+{
+   switch (cls) {
+   case WC3C_CMD_PRIM_POINTS:
+      return 1u;
+   case WC3C_CMD_PRIM_LINES:
+   case WC3C_CMD_PRIM_LINE_STRIP:
+   case WC3C_CMD_PRIM_LINE_LOOP:
+      return 2u;
+   default:				/* quads and quad strips */
+      return 4u;
+   }
+}
+
+static inline unsigned
+wc_gen_class_max(uint32_t cls)
+{
+   switch (cls) {
+   case WC3C_CMD_PRIM_QUADS:
+      return 508u;
+   case WC3C_CMD_PRIM_POINTS:
+   case WC3C_CMD_PRIM_LINE_STRIP:
+   case WC3C_CMD_PRIM_LINE_LOOP:
+      return WC3C_MAX_PRIM_VERTICES;
+   default:				/* lines and quad strips: even */
+      return 510u;
+   }
+}
+
 static bool
 wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
                   const struct pipe_draw_info *info,
@@ -16485,6 +16647,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    /* ABI 1.84: the general packer's native quad class (lit quads). */
    uint32_t gen_class = 0;
    unsigned gen_unit = 3, gen_total = 0, gen_first = 0;
+   /* Handoff 02 task 4: the point/line begin class (0 = a triangle draw). */
+   uint32_t pl_class = 0;
 
    if (!wvr->cs.hwtl_supported) {
       wildcat_hwtl_fallback(wvr, "the kernel has no ABI 1.16 HW_TNL feature");
@@ -16504,6 +16668,15 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_hwtl_fallback(wvr, "a query is counting this draw");
       return false;
    }
+   {
+      const char *why = wc_hwtl_point_line_class(wvr, rast, info->mode,
+                                                 draw_one->count, &pl_class);
+
+      if (why) {
+         wildcat_hwtl_fallback(wvr, why);
+         return false;
+      }
+   }
    /*
     * State the geometry engine either cannot do or that the draw module is
     * still doing for us.  Flat shading in particular needs draw's primitive
@@ -16516,13 +16689,14 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * re-expressed below once the transform is known.  Anything else keeps the
     * draw module's clipper.
     */
-   clip_hw = rast->clip_plane_enable != 0 && wvr->cs.user_clip_supported &&
+   clip_hw = !pl_class &&
+             rast->clip_plane_enable != 0 && wvr->cs.user_clip_supported &&
              wildcat_user_clip_enabled() &&
              !(rast->clip_plane_enable & ~0x3fu) && !wvr->cs.msaa_active;
    /* The draw module preserves each GL edge flag while decomposing an
     * unfilled polygon.  The HWTL packer has no edge-flag attribute, so its
     * polygon-mode path would draw suppressed boundary edges. */
-   if (draw->vs.edgeflag_output &&
+   if (!pl_class && draw->vs.edgeflag_output &&
        (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
         rast->fill_back != PIPE_POLYGON_MODE_FILL)) {
       wildcat_hwtl_fallback(wvr, "an unfilled polygon has edge flags");
@@ -16610,8 +16784,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    }
    if (rast->rasterizer_discard || rast->clip_halfz ||
        (rast->clip_plane_enable && !clip_hw) ||
+       /* The polygon modes do not apply to points and lines. */
        ((rast->fill_front != PIPE_POLYGON_MODE_FILL ||
-         rast->fill_back != PIPE_POLYGON_MODE_FILL) && !poly_hw)) {
+         rast->fill_back != PIPE_POLYGON_MODE_FILL) && !poly_hw &&
+        !pl_class)) {
       wildcat_hwtl_fallback(wvr, "polygon mode, user clip planes "
                             "or rasterizer discard");
       return false;
@@ -16623,13 +16799,14 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    /* The bit is measured on filled faces only: an unfilled face's edges and
     * points come from the engine, whose choice of colour under the bit is
     * unmeasured. */
-   hw_flat_ok = rast->flatshade && wvr->cs.flat_shade_supported &&
+   hw_flat_ok = !pl_class &&
+                rast->flatshade && wvr->cs.flat_shade_supported &&
                 wildcat_hw_flat_mode() != 0 && !poly_hw &&
                 rast->fill_front == PIPE_POLYGON_MODE_FILL &&
                 rast->fill_back == PIPE_POLYGON_MODE_FILL;
    hw_flat = hw_flat_ok && wildcat_hw_flat_mode() == 2;
    ntris = wc_hwtl_triangle_count(info->mode, draw_one->count);
-   if (!ntris) {
+   if (!ntris && !pl_class) {
       wildcat_hwtl_fallback(wvr, "not a triangle-producing primitive");
       return false;
    }
@@ -16641,8 +16818,11 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
 
       /* wvr->prim belongs to the draw module's last batch; this path never goes
        * through set_primitive, and wc_hwtl_triangle_count above has already
-       * established that this draw becomes a triangle list. */
-      wildcat_vbuf_sync_texture(wvr, MESA_PRIM_TRIANGLES);
+       * established that this draw becomes a triangle list -- or a point or
+       * line draw, which syncs as the reduced class it is. */
+      wildcat_vbuf_sync_texture(wvr, !pl_class ? MESA_PRIM_TRIANGLES :
+                                pl_class == WC3C_CMD_PRIM_POINTS ?
+                                MESA_PRIM_POINTS : MESA_PRIM_LINES);
       wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
    }
    /* A draw-module batch may have left the projective layout chosen. */
@@ -16650,6 +16830,13 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    textured = wildcat_cs_textured(&wvr->cs);
    texcoords = wildcat_vbuf_texcoord_count(wvr);
    units = wildcat_cs_units(&wvr->cs);
+   /* The point and line routines were derived for one and three texture
+    * coordinates; the kernel takes two units on triangle classes only. */
+   if (pl_class && units > 1u) {
+      wildcat_hwtl_fallback(wvr, "a point or line draw with two texture "
+                            "units");
+      return false;
+   }
    /*
     * Differing polygon modes beside a 3D/cube target or two units would run
     * the complex class's culled routine 0x22, which draws them
@@ -16988,11 +17175,16 @@ probed:
     * before the lighting is read because ABI 1.77 reads a lit draw's lights
     * in eye space when texgen will run beside them.
     */
+   /* The kernel's lit routines take triangle classes only. */
+   if (pl_class && lit) {
+      wildcat_hwtl_fallback(wvr, "lighting on a point or line draw");
+      return false;
+   }
    /* ABI 1.91: beside a second unit, either unit may be the generated one. */
    if (units == 2u && sem && sem->texgen_codes &&
        (int)wvr->coord_index[1] == sem->texgen_out)
       texgen_unit = 1;
-   texgen_state_ok = sem && sem->texgen_codes &&
+   texgen_state_ok = !pl_class && sem && sem->texgen_codes &&
        wvr->hwtl_fill->texgen_codes && wvr->cs.texgen_supported &&
        wildcat_texgen_enabled() &&
        textured &&
@@ -17216,7 +17408,7 @@ probed:
           * (s, t, r, q) and the rasterizer divides per fragment; the kernel
           * takes it on triangle lists beside nothing it has not measured.
           */
-         if (tex[i].present && i == 0 &&
+         if (tex[i].present && i == 0 && !pl_class &&
              wildcat_hwtl_projective_ok(wvr, units, lit, texgen_codes,
                                         clip_hw, poly_hw)) {
             wildcat_cs_set_projective(&wvr->cs, true);
@@ -17340,11 +17532,19 @@ probed:
     * (glTexCoord4) is projective too, though its map looks affine. */
    if (!wvr->cs.projective && textured && tex_slot[0] >= 0 &&
        tex[0].linear && tex[0].a[3][3] != 0.0f &&
-       util_format_get_nr_components(tex_attr[0].format) == 4 &&
-       wildcat_hwtl_projective_ok(wvr, units, lit, texgen_codes, clip_hw,
-                                  poly_hw)) {
-      wildcat_cs_set_projective(&wvr->cs, true);
-      texcoords = wildcat_vbuf_texcoord_count(wvr);
+       util_format_get_nr_components(tex_attr[0].format) == 4) {
+      if (pl_class) {
+         /* The packer divides by q only when it is 1 on every vertex, which
+          * nothing here has proved; the four-word layout is triangles-only. */
+         wildcat_hwtl_fallback(wvr, "a four-component texture coordinate "
+                               "on a point or line draw");
+         return false;
+      }
+      if (wildcat_hwtl_projective_ok(wvr, units, lit, texgen_codes, clip_hw,
+                                     poly_hw)) {
+         wildcat_cs_set_projective(&wvr->cs, true);
+         texcoords = wildcat_vbuf_texcoord_count(wvr);
+      }
    }
    /*
     * ABI 1.80: the engine's own linear texture-coordinate machinery.  The
@@ -17369,13 +17569,15 @@ probed:
     */
    /* ABI 1.91: beside a second 2D unit, the unit whose map reads the
     * position (planes only -- a two-unit matrix stays on the packer). */
-   if (!texgen_codes && !lit && textured && units == 2u &&
+   if (!pl_class && !texgen_codes && !lit && textured && units == 2u &&
        wvr->cs.two_unit_texgen_supported && !wvr->fog_ok && !clip_hw &&
        !wvr->cs.msaa_active && tex_slot[0] >= 0 && tex_slot[1] >= 0 &&
        tex[1].present && tex[1].linear && tex[1].src == pos.src &&
        tex[0].src != pos.src)
       texgen_unit = 1;
-   if (!texgen_codes && !lit && textured &&
+   /* Points and lines keep the packer's affine map: the kernel takes texgen
+    * on triangle classes only. */
+   if (!pl_class && !texgen_codes && !lit && textured &&
        (units == 1 ||
         (units == 2u && wvr->cs.two_unit_texgen_supported &&
          !wvr->fog_ok && !clip_hw && !wvr->cs.msaa_active &&
@@ -17504,7 +17706,19 @@ probed:
     * only way it can differ from a value comparison is by declaring two equal
     * colours unequal, which costs a fallback and never correctness.
     */
-   if (rast->flatshade && !hw_flat &&
+   /*
+    * A point is one vertex, so GL_FLAT cannot change it.  A line takes its
+    * provoking vertex's colour; the draw module replicates it into both
+    * ends, and a line strip or loop shares the ends replication would
+    * rewrite, so only a colour that does not vary is taken here.
+    */
+   if (pl_class && pl_class != WC3C_CMD_PRIM_POINTS && rast->flatshade &&
+       col_slot >= 0 && col.linear) {
+      wildcat_hwtl_fallback(wvr, "a flat-shaded line with a per-vertex "
+                            "colour");
+      return false;
+   }
+   if (!pl_class && rast->flatshade && !hw_flat &&
        ((lit && (lit_attr || sem->in_color >= 0)) ||
         (!lit && col_slot >= 0 && col.linear))) {
       /*
@@ -17633,6 +17847,22 @@ probed:
    vp = &draw->viewports[0];
    flip_y = vp->scale[1] < 0.0f;
    wvr->last_flip_y = flip_y;
+   /*
+    * The engine clips to its guard band and wildcat_vbuf_scissor cuts at the
+    * viewport.  GL clips a point by its centre and a line by its segment, so
+    * a wide point or line may draw past a viewport smaller than the
+    * framebuffer -- which the draw module's path does and the viewport cut
+    * would not.  Those keep the draw module.
+    */
+   if (pl_class &&
+       (pl_class == WC3C_CMD_PRIM_POINTS ? rast->point_size > 1.0f :
+                                           rast->line_width > 1.0f ||
+                                           rast->line_smooth) &&
+       wc_hwtl_viewport_partial(vp, &map)) {
+      wildcat_hwtl_fallback(wvr, "a wide point or line in a viewport "
+                            "smaller than the framebuffer");
+      return false;
+   }
 
    /*
     * Fold the client viewport, the depth range and the framebuffer's placement
@@ -17716,8 +17946,10 @@ probed:
     * that makes the viewport y scale positive.  Undoing that recovers
     * glFrontFace, which is what the hardware wants.
     */
-   cull_on = rast->cull_face != PIPE_FACE_NONE;
-   if (rast->cull_face == PIPE_FACE_FRONT_AND_BACK)
+   /* Culling applies to polygons only: GL draws points and lines whatever
+    * glCullFace says. */
+   cull_on = !pl_class && rast->cull_face != PIPE_FACE_NONE;
+   if (!pl_class && rast->cull_face == PIPE_FACE_FRONT_AND_BACK)
       return true;		/* GL draws nothing at all */
    cull_front = rast->cull_face == PIPE_FACE_FRONT;
    front_ccw = flip_y ? rast->front_ccw : !rast->front_ccw;
@@ -17777,13 +18009,44 @@ probed:
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y, vp))
       return true;
    fragment.flat_shade = hw_flat;
-   wildcat_cs_set_polygon_offset(&wvr->cs, rast->offset_tri,
+   /* The polygon offset and smoothing are polygon state; the stipple
+    * register is the polygon raster mode, inert for points and lines, and
+    * set exactly as the draw module's path sets it. */
+   wildcat_cs_set_polygon_offset(&wvr->cs, !pl_class && rast->offset_tri,
                                  rast->offset_scale, rast->offset_units);
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast->poly_stipple_enable,
       wvr->poly_stipple);
-   wildcat_cs_set_polygon_smooth(&wvr->cs, rast->poly_smooth);
-   if (poly_hw) {
+   wildcat_cs_set_polygon_smooth(&wvr->cs, !pl_class && rast->poly_smooth);
+   if (pl_class) {
+      /*
+       * Handoff 02 task 4: the point/line raster state, field for field
+       * what wildcat_vbuf_draw_elements sends for the same draw.  GL_LINES
+       * reach here stippled only where the Cougar's per-segment counter is
+       * GL's (wc_hwtl_point_line_class); Gallium stores factor - 1.
+       */
+      struct wc3c_primitive_raster_state primitive;
+
+      memset(&primitive, 0, sizeof(primitive));
+      primitive.primitive = pl_class == WC3C_CMD_PRIM_POINTS ?
+                            WC3C_PRIMITIVE_POINTS : WC3C_PRIMITIVE_LINES;
+      primitive.point_size = rast->point_size;
+      primitive.line_width = rast->line_width;
+      primitive.flatshade = rast->flatshade;
+      primitive.point_smooth = rast->point_smooth;
+      primitive.line_smooth = rast->line_smooth;
+      primitive.line_stipple = pl_class == WC3C_CMD_PRIM_LINES &&
+                               rast->line_stipple_enable;
+      if (primitive.line_stipple) {
+         wildcat_drops.lines_stipple_hw++;
+         primitive.line_stipple_factor = rast->line_stipple_factor + 1u;
+         primitive.line_stipple_pattern = rast->line_stipple_pattern;
+      } else {
+         primitive.line_stipple_factor = 1u;
+         primitive.line_stipple_pattern = UINT16_MAX;
+      }
+      wildcat_cs_set_primitive_raster(&wvr->cs, &primitive);
+   } else if (poly_hw) {
       /*
        * ABI 1.43.  The edges / vertices a LINE / POINT face produces rasterize
        * with the Cougar line / point registers, so the triangle stream carries
@@ -17938,8 +18201,10 @@ probed:
       !(col_is_passthrough && wc_hwtl_format_is_unorm8(col_attr.format)) &&
       (wildcat_color_clamp_mode() == 1 ||
        (wildcat_color_clamp_mode() == 2 &&
+        /* points and lines: the routines' clamp was measured on
+         * triangle classes only */
         (wvr->cs.msaa_active || poly_hw || ngon_hw || texgen_codes ||
-         linear_texgen)));
+         linear_texgen || pl_class)));
    for (i = 0; i < 2; i++) {
       tex_is_passthrough[i] = tex_slot[i] < 0 ||
          (tex[i].linear && !tex[i].two && wc_hwtl_is_identity(&tex[i]));
@@ -18278,8 +18543,29 @@ probed:
       gen_unit = gen_class == WC3C_CMD_PRIM_QUADS ? 4u : 2u;
       gen_total = draw_one->count - draw_one->count % gen_unit;
    }
+   /*
+    * Handoff 02 task 4: points and lines leave the packer in draw order too,
+    * one or two vertices a unit, in packets of at most 511 points, 510 line
+    * vertices or 511 strip vertices; a strip's next packet restarts on the
+    * previous one's last vertex.  A loop that fits one packet is closed by
+    * the engine; a longer one goes out as strips, the last carrying the
+    * first vertex again -- sequence position `count` wraps to 0 below --
+    * which is how __glim_DrawArrays@000a1422 splits a loop.
+    */
+   if (pl_class) {
+      gen_class = pl_class;
+      gen_unit = pl_class == WC3C_CMD_PRIM_LINES ? 2u : 1u;
+      gen_total = pl_class == WC3C_CMD_PRIM_LINES ? draw_one->count & ~1u :
+                                                    draw_one->count;
+      if (pl_class == WC3C_CMD_PRIM_LINE_LOOP &&
+          gen_total > WC3C_MAX_PRIM_VERTICES) {
+         gen_class = WC3C_CMD_PRIM_LINE_STRIP;
+         gen_total++;
+      }
+   }
 
-   while (gen_class ? gen_first + 4u <= gen_total : emitted < ntris) {
+   while (gen_class ? gen_first + wc_gen_class_min(gen_class) <= gen_total :
+                      emitted < ntris) {
       unsigned chunk = MIN2(ntris - emitted, WC3C_MAX_PRIM_TRI_VERTICES / 3u);
       /* The vertices this packet carries, and its units (triangles, or the
        * quad class's vertex runs). */
@@ -18288,8 +18574,7 @@ probed:
       unsigned t, c, n = 0;
 
       if (gen_class) {
-         nverts = MIN2(gen_total - gen_first,
-                       gen_class == WC3C_CMD_PRIM_QUADS ? 508u : 510u);
+         nverts = MIN2(gen_total - gen_first, wc_gen_class_max(gen_class));
          upv = gen_unit;
          nunits = nverts / upv;
       }
@@ -18318,15 +18603,31 @@ probed:
       if (pack_fast) {
          pf->stride = stride;
          pf->rgba = rgba;
-         wc_pack_fast_dispatch(pf, info->mode, packed, emitted, chunk);
-         wildcat_drops.pack_fast_triangles += chunk;
+         if (gen_class) {
+            /* Points and lines (the only general classes the fast shape
+             * reaches): a run in draw order, and a split loop's closing
+             * vertex after it. */
+            const unsigned run = MIN2(nverts, draw_one->count - gen_first);
+
+            wc_pack_fast_run(pf, packed, gen_first, run);
+            if (run < nverts)
+               wc_pack_fast_run(pf, packed + run * stride, 0, nverts - run);
+         } else {
+            wc_pack_fast_dispatch(pf, info->mode, packed, emitted, chunk);
+            wildcat_drops.pack_fast_triangles += chunk;
+         }
       } else
       for (t = 0; t < nunits; t++) {
          unsigned seq[4], vi_prov = 0;
 
          if (gen_class) {
-            for (c = 0; c < upv; c++)
+            /* A split loop's last strip ends on sequence position `count`,
+             * which is the first vertex again; no other class reaches it. */
+            for (c = 0; c < upv; c++) {
                seq[c] = gen_first + t * upv + c;
+               if (seq[c] >= draw_one->count)
+                  seq[c] -= draw_one->count;
+            }
          } else
             wc_hwtl_triangle(info->mode, emitted + t, seq);
          if (hw_flat)
@@ -18573,7 +18874,11 @@ probed:
          unsigned quads = gen_class == WC3C_CMD_PRIM_QUADS ? nverts / 4u :
                                                             nverts / 2u - 1u;
 
-         wildcat_cs_set_prim_class(&wvr->cs, gen_class);
+         /* A point or line list is its plain class; only the line strip and
+          * loop carry a native class (ABI 1.109). */
+         wildcat_cs_set_prim_class(&wvr->cs,
+            pl_class && !wildcat_cs_line_strip_class(gen_class) ? 0u :
+            gen_class);
          if (wildcat_cs_commit_triangle_payload(&wvr->cs, nverts)) {
             wildcat_cs_set_prim_class(&wvr->cs, 0);
             wildcat_drops.hwtl_commit_failed++;
@@ -18581,6 +18886,11 @@ probed:
          }
          wildcat_cs_set_prim_class(&wvr->cs, 0);
          wildcat_drops.draws_submitted++;
+         if (pl_class) {
+            gen_first += gen_class == WC3C_CMD_PRIM_LINE_STRIP ? nverts - 1u :
+                                                                nverts;
+            continue;
+         }
          wildcat_drops.hwtl_triangles += 2u * quads;
          wildcat_drops.native_quad_verts_saved += 6ull * quads - nverts;
          gen_first += gen_class == WC3C_CMD_PRIM_QUADS ? nverts : nverts - 2u;
@@ -18594,7 +18904,13 @@ probed:
       wildcat_drops.hwtl_triangles += chunk;
       emitted += chunk;
    }
-   if (gen_class)
+   if (pl_class == WC3C_CMD_PRIM_POINTS)
+      wildcat_drops.hwtl_point_draws++;
+   else if (pl_class) {
+      wildcat_drops.hwtl_line_draws++;
+      if (pl_class != WC3C_CMD_PRIM_LINES)
+         wildcat_drops.native_line_strip_draws++;
+   } else if (gen_class)
       wildcat_drops.native_quad_draws++;
 
    /*

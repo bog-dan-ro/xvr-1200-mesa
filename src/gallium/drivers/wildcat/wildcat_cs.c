@@ -415,6 +415,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->strip_fan_supported =
       info->abi_major == 1 && info->abi_minor >= 108 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN) != 0;
+   cs->line_strip_loop_supported =
+      cs->points_lines_supported &&
+      info->abi_major == 1 && info->abi_minor >= 109 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_LINE_STRIP_LOOP) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -3030,7 +3034,18 @@ wildcat_cs_primitives(struct wildcat_cs *cs, const float *vertices,
                                  &cs->primitive_raster);
       break;
    case WC3C_PRIMITIVE_LINES:
-      if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))
+      /* ABI 1.109: a line strip or loop under its own begin header, with
+       * the lines' routine; single-sampled only (the kernel's envelope). */
+      if (wildcat_cs_line_strip_class(cs->prim_class)) {
+         if (!cs->line_strip_loop_supported ||
+             (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE)))
+            return -1;
+         wc3c_emit_line_strip_layout_exec(
+            &cs->stream, vertices, n_vertices, wildcat_cs_texcoords(cs),
+            cs->rgba_vertices, cs->prim_class == WC3C_CMD_PRIM_LINE_LOOP,
+            wildcat_cs_texcoords(cs) == 3 ? WC3C_EXEC_FUNCTION_STR :
+                                            WC3C_EXEC_FUNCTION);
+      } else if (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))
          wc3c_emit_lines_layout_exec(&cs->stream, vertices, n_vertices,
                                      wildcat_cs_texcoords(cs),
                                      cs->rgba_vertices,
@@ -3149,7 +3164,10 @@ wildcat_cs_entry_carries_payload(uint32_t type)
           type == WC3C_CMD_PRIM_POLYGON ||
           /* ABI 1.108: the same shape again */
           type == WC3C_CMD_PRIM_TRIANGLE_STRIP ||
-          type == WC3C_CMD_PRIM_TRIANGLE_FAN;
+          type == WC3C_CMD_PRIM_TRIANGLE_FAN ||
+          /* ABI 1.109: and for line strips and loops */
+          type == WC3C_CMD_PRIM_LINE_STRIP ||
+          type == WC3C_CMD_PRIM_LINE_LOOP;
 }
 
 /*
