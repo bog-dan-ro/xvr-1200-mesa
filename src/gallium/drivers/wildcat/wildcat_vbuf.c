@@ -14318,18 +14318,26 @@ wc_hwtl_check_value(unsigned set, unsigned v, unsigned k, unsigned j)
  * affine map from the inputs.  Returns false when the output is not affine in
  * at most one input, or when the recovered map does not reproduce the shader on
  * the check vertices.
+ *
+ * `written` is the mask of output channels the map covers.  A channel outside
+ * it reads 0 in the map and is not verified: the interpreter copies all four
+ * channels of an output out of the shared exec machine, so a channel the shader
+ * never writes holds whatever an earlier shader left in that register (ABI
+ * 1.110: the edge flag is OUT[n].x alone).  wc_hwtl_extract checks all four,
+ * as every map recovered before it did.
  */
 static bool
-wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
-                unsigned slot, unsigned check_set, struct wc_hwtl_slot *out,
-                float a2[4][4])
+wc_hwtl_extract_mask(const struct wildcat_vbuf_render *wvr, unsigned nin,
+                     unsigned slot, unsigned check_set,
+                     struct wc_hwtl_slot *out, float a2[4][4],
+                     unsigned written)
 {
    float ak[WC_HWTL_MAX_IN][4][4];
    const float *bias = wvr->hwtl_out[0][slot];
    unsigned k, i, j, v, nonzero = 0, first = 0, last = 0;
 
    for (i = 0; i < 4; i++)
-      out->bias[i] = bias[i];
+      out->bias[i] = (written & (1u << i)) ? bias[i] : 0.0f;
 
    for (k = 0; k < nin; k++) {
       bool any = false;
@@ -14338,7 +14346,7 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
          const float *o = wvr->hwtl_out[1u + k * 4u + j][slot];
 
          for (i = 0; i < 4; i++) {
-            ak[k][i][j] = o[i] - bias[i];
+            ak[k][i][j] = (written & (1u << i)) ? o[i] - bias[i] : 0.0f;
             if (ak[k][i][j] != 0.0f)
                any = true;
          }
@@ -14366,6 +14374,9 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
 
       for (i = 0; i < 4; i++) {
          float pred = bias[i], scale = fabsf(bias[i]);
+
+         if (!(written & (1u << i)))
+            continue;
 
          for (k = 0; k < nin; k++)
             for (j = 0; j < 4; j++) {
@@ -14395,6 +14406,14 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
          memset(a2, 0, sizeof(ak[last]));
    }
    return true;
+}
+
+static bool
+wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
+                unsigned slot, unsigned check_set, struct wc_hwtl_slot *out,
+                float a2[4][4])
+{
+   return wc_hwtl_extract_mask(wvr, nin, slot, check_set, out, a2, 0xfu);
 }
 
 /* FNV-1a over the constant buffer.  Bounded: a fixed-function vertex program's
@@ -17122,8 +17141,10 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
             if (tex_slot[i] >= 0 && (unsigned)tex_slot[i] < WC_HWTL_MAX_OUT)
                wc_hwtl_extract(wvr, nin, (unsigned)tex_slot[i], 0, &tex[i],
                                wvr->hwtl_fill->tex_a2[i]);
+         /* ABI 1.110: st's passthrough writes the flag to .x alone. */
          if (edge_slot >= 0 && (unsigned)edge_slot < WC_HWTL_MAX_OUT)
-            wc_hwtl_extract(wvr, nin, (unsigned)edge_slot, 0, &edge, NULL);
+            wc_hwtl_extract_mask(wvr, nin, (unsigned)edge_slot, 0, &edge,
+                                 NULL, 0x1u);
       }
 
       if (verify) {
