@@ -412,6 +412,9 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       info->abi_major == 1 && info->abi_minor >= 98;
    cs->mipmap_generate_supported =
       cs->texture_supported && info->abi_major == 1 && info->abi_minor >= 99;
+   cs->strip_fan_supported =
+      info->abi_major == 1 && info->abi_minor >= 108 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -2751,6 +2754,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
        * held to filled faces without clipping or multisampling. */
       if (cs->prim_class &&
           (!cs->two_unit_ngon_supported || cs->clip.enabled ||
+           wildcat_cs_strip_fan_class(cs->prim_class) ||
            (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE))))
          return -1;
       /*
@@ -2827,6 +2831,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
        * normal-carrying layout under the class's own begin header. */
       if (cs->prim_class) {
          if (!cs->lit_ngon_supported ||
+             wildcat_cs_strip_fan_class(cs->prim_class) ||
              !wc3c_vertex_layout_normal(wildcat_cs_texcoords(cs),
                                         cs->rgba_vertices, &floats, &iva))
             return -1;
@@ -2894,6 +2899,12 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       if ((cs->clip.enabled && !cs->clip_ngon_supported) ||
           cs->texgen.enabled ||
           (msaa_on && !cs->msaa_ngon_supported) ||
+          /* ABI 1.108: the strip/fan envelope has no clip or msaa
+           * routine and no 3D/cube target */
+          (wildcat_cs_strip_fan_class(cs->prim_class) &&
+           (!cs->strip_fan_supported || cs->clip.enabled || msaa_on ||
+            (cs->texture.enabled &&
+             cs->texture.target != WC3C_TEX_TARGET_2D))) ||
           !wc3c_vertex_layout(wildcat_cs_texcoords(cs), cs->rgba_vertices,
                               &floats, &iva))
          return -1;
@@ -2902,12 +2913,24 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
              wc3c_target_exec_function(&cs->cull,
                                        cs->texture.enabled || cs->fog_active,
                                        cs->texture.target);
-      if (cs->prim_class == WC3C_CMD_PRIM_QUADS)
+      switch (cs->prim_class) {
+      case WC3C_CMD_PRIM_QUADS:
          wc3c_emit_quads_iva(&cs->stream, vertices, n_vertices, floats, iva,
                              exec);
-      else
+         break;
+      case WC3C_CMD_PRIM_TRIANGLE_STRIP:
+         wc3c_emit_triangle_strip_iva(&cs->stream, vertices, n_vertices,
+                                      floats, iva, exec);
+         break;
+      case WC3C_CMD_PRIM_TRIANGLE_FAN:
+         wc3c_emit_triangle_fan_iva(&cs->stream, vertices, n_vertices,
+                                    floats, iva, exec);
+         break;
+      default:
          wc3c_emit_quad_strip_iva(&cs->stream, vertices, n_vertices, floats,
                                   iva, exec);
+         break;
+      }
       return cs->stream.failed ? -1 : 0;
    }
 
@@ -2930,6 +2953,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
        * and layout under the class's own begin header. */
       if (cs->prim_class) {
          if (!cs->texgen_ngon_supported ||
+             wildcat_cs_strip_fan_class(cs->prim_class) ||
              (cs->clip.enabled && !cs->clip_ngon_supported) ||
              (cs->msaa_active && (cs->msctrl & WC3C_MSAA_ENABLE) &&
               !cs->msaa_ngon_supported) ||
@@ -3122,7 +3146,10 @@ wildcat_cs_entry_carries_payload(uint32_t type)
            */
           type == WC3C_CMD_PRIM_QUADS ||
           type == WC3C_CMD_PRIM_QUAD_STRIP ||
-          type == WC3C_CMD_PRIM_POLYGON;
+          type == WC3C_CMD_PRIM_POLYGON ||
+          /* ABI 1.108: the same shape again */
+          type == WC3C_CMD_PRIM_TRIANGLE_STRIP ||
+          type == WC3C_CMD_PRIM_TRIANGLE_FAN;
 }
 
 /*

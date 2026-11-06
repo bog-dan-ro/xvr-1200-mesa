@@ -1347,6 +1347,9 @@ static struct {
     * and the vertices that saved against the triangle lists. */
    unsigned native_quad_draws;
    uint64_t native_quad_verts_saved;
+   /* ABI 1.108: triangle strips and fans the same way. */
+   unsigned native_strip_fan_draws;
+   uint64_t native_strip_fan_verts_saved;
    /* GL calls the engine took as several draws (wildcat_hwtl_draw_multi):
     * the calls, the draws they became, and the ranges of them handed back
     * after the first had been taken. */
@@ -1560,6 +1563,12 @@ static void wildcat_report_drops(void)
                    "headers, %llu vertices fewer than triangle lists\n",
                    wildcat_drops.native_quad_draws,
                    (unsigned long long)wildcat_drops.native_quad_verts_saved);
+      if (wildcat_drops.native_strip_fan_draws)
+         mesa_logw("wildcat: %u triangle strip/fan draws native under their "
+                   "own begin headers, %llu vertices fewer than triangle "
+                   "lists\n",
+                   wildcat_drops.native_strip_fan_draws,
+                   (unsigned long long)wildcat_drops.native_strip_fan_verts_saved);
       if (wildcat_drops.lines_stipple_hw)
          mesa_logw("wildcat: %u stippled line batches drawn with the "
                    "Cougar's own stipple\n", wildcat_drops.lines_stipple_hw);
@@ -13075,6 +13084,18 @@ wildcat_native_quads_enabled(void)
    return cached != 0;
 }
 
+/* ABI 1.108: triangle strips and fans under their own begin headers;
+ * WILDCAT_NATIVE_STRIPS=0 decomposes them into triangle lists again. */
+static bool
+wildcat_native_strips_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_NATIVE_STRIPS", true);
+   return cached != 0;
+}
+
 /*
  * Two-sided lighting beyond the single directional light: several lights
  * through the per-face ratio, and positional, attenuated or spot lights
@@ -16173,6 +16194,10 @@ wc_pack_fast_triangles_flat(const struct wc_pack_fast *f, enum mesa_prim mode,
    }
 }
 
+static uint32_t
+wc_pack_fast_packed_layout(const struct wildcat_vbuf_render *wvr,
+                           const struct wc_pack_fast *f);
+
 /*
  * A native quad list or quad strip packs its vertices in draw order:
  * `nv` of them from sequence position `first`.  Under GL_FLAT (quads only;
@@ -18002,6 +18027,28 @@ probed:
          else if (info->mode == MESA_PRIM_QUAD_STRIP && !pf->flat_shade)
             nat_class = WC3C_CMD_PRIM_QUAD_STRIP;
       }
+      /*
+       * ABI 1.108: a triangle strip or fan under its own begin header, in
+       * draw order -- N vertices instead of 3(N - 2).  The kernel's
+       * envelope: smooth (the strip shares the vertices a replication
+       * would rewrite), no clip or multisample routine, at most one 2D
+       * unit.  A draw the packed colour layout would take (four words a
+       * vertex instead of seven) stays a list below five vertices, where
+       * the packed list is the smaller payload; otherwise a strip wins
+       * from four vertices on.
+       */
+      if (!nat_class &&
+          (info->mode == MESA_PRIM_TRIANGLE_STRIP ||
+           info->mode == MESA_PRIM_TRIANGLE_FAN) &&
+          wildcat_native_strips_enabled() && wvr->cs.strip_fan_supported &&
+          !clip_hw && !wvr->cs.msaa_active && !poly_hw && !hw_flat &&
+          !pf->flat_shade && units <= 1u &&
+          (!textured || wvr->cs.texture.target == WC3C_TEX_TARGET_2D) &&
+          draw_one->count >=
+             (wc_pack_fast_packed_layout(wvr, pf) ? 5u : 4u))
+         nat_class = info->mode == MESA_PRIM_TRIANGLE_STRIP ?
+                     WC3C_CMD_PRIM_TRIANGLE_STRIP :
+                     WC3C_CMD_PRIM_TRIANGLE_FAN;
    }
    if (wvr->bitmap_mask && wildcat_trace_enabled())
       mesa_logw("wildcat: bitmap HWTL colour %.3f %.3f %.3f %.3f, "
@@ -18101,14 +18148,32 @@ probed:
     */
    if (nat_class) {
       const bool quads = nat_class == WC3C_CMD_PRIM_QUADS;
-      const unsigned maxv = quads ? 508u : 510u;
+      const bool strip_fan = wildcat_cs_strip_fan_class(nat_class);
+      const bool fan = nat_class == WC3C_CMD_PRIM_TRIANGLE_FAN;
+      /*
+       * A strip restarts on its last two vertices like a quad strip.  The
+       * packets hold an EVEN 510, so every restart begins on an even
+       * vertex and its first triangle keeps the strip's winding parity --
+       * __glim_DrawArrays@000a1422 restarts its strips the same way, at
+       * multiples of twelve.  A fan restarts on its hub and the previous
+       * packet's last vertex, as the same function does (511 a packet: the
+       * hub costs one each).
+       */
+      const unsigned maxv = quads ? 508u : fan ? 511u : 510u;
       const unsigned overlap = quads ? 0u : 2u;
-      const unsigned total = draw_one->count -
+      const unsigned total = strip_fan ? draw_one->count :
+                             draw_one->count -
                              draw_one->count % (quads ? 4u : 2u);
+      const unsigned min_first = strip_fan ? 3u : 4u;
       unsigned first = 0, sent = 0;
 
-      while (first + 4u <= total) {
-         const unsigned nv = MIN2(total - first, maxv);
+      while (first + min_first <= total ||
+             (fan && first && first + 2u <= total)) {
+         /* A fan's later packets carry the hub in front of the run that
+          * starts on the previous packet's last vertex. */
+         const bool hub = fan && first;
+         const unsigned nv = hub ? MIN2(total - first + 1u, maxv) :
+                                   MIN2(total - first, maxv);
          int64_t pack_t0;
          uint32_t *packed;
 
@@ -18129,7 +18194,12 @@ probed:
          pack_t0 = os_time_get_nano();
          pf->stride = stride;
          pf->rgba = rgba;
-         wc_pack_fast_run(pf, packed, first, nv);
+         if (hub) {
+            wc_pack_fast_run(pf, packed, 0, 1);
+            wc_pack_fast_run(pf, packed + stride, first, nv - 1u);
+         } else {
+            wc_pack_fast_run(pf, packed, first, nv);
+         }
          wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
          wildcat_cs_set_prim_class(&wvr->cs, nat_class);
          if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
@@ -18140,12 +18210,20 @@ probed:
          wildcat_cs_set_prim_class(&wvr->cs, 0);
          wildcat_drops.draws_submitted++;
          sent += nv;
-         first += nv - overlap;
+         if (fan)
+            first += hub ? nv - 2u : nv - 1u;
+         else
+            first += nv - overlap;
       }
       wildcat_drops.hwtl_triangles += ntris;
       wildcat_drops.pack_fast_triangles += ntris;
-      wildcat_drops.native_quad_draws++;
-      wildcat_drops.native_quad_verts_saved += 3ull * ntris - sent;
+      if (strip_fan) {
+         wildcat_drops.native_strip_fan_draws++;
+         wildcat_drops.native_strip_fan_verts_saved += 3ull * ntris - sent;
+      } else {
+         wildcat_drops.native_quad_draws++;
+         wildcat_drops.native_quad_verts_saved += 3ull * ntris - sent;
+      }
       if (wvr->cs.batching)
          wildcat_vbuf_mark_native_outputs(wvr);
       else if (!wildcat_cs_submit(&wvr->cs))

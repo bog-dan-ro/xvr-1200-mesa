@@ -295,6 +295,9 @@ struct wildcat_cs {
    bool tex_readback_large_supported;
    /* ABI 1.99: mirrored RGBA8 level-chain generation by opcode 0x57. */
    bool mipmap_generate_supported;
+   /* ABI 1.108: triangle strips and fans under their own begin headers on
+    * the plain layout (DRM_WILDCAT_FEATURE2_TRI_STRIP_FAN). */
+   bool strip_fan_supported;
    struct {
       bool enabled;
       bool matrix_live;
@@ -322,9 +325,11 @@ struct wildcat_cs {
     * a triangle list): the vendor's begin header for the plain layout, with
     * the triangles' routine -- __TC3FillVertexExecAddressTable@001399ba
     * gives quads and quad strips the triangles' execution word in every
-    * state.  Set around the commit of one payload; never under the lit,
-    * texgen, two-unit, clip or multisample layouts (the kernel's n-gon
-    * family), and never in the packed layout.
+    * state.  Set around the commit of one payload; never in the packed
+    * layout.  ABI 1.108 adds WC3C_CMD_PRIM_TRIANGLE_STRIP / _FAN, which
+    * the same table also gives the triangles' word; those are held to the
+    * plain unlit layout without texgen, two units, clipping or
+    * multisampling.
     */
    uint32_t prim_class;
    /* The state memo (struct wildcat_cs_core_key above). */
@@ -899,6 +904,14 @@ void wildcat_cs_set_ngon(struct wildcat_cs *cs, uint32_t prim);
 void wildcat_cs_set_projective(struct wildcat_cs *cs, bool projective);
 /* The filled native class for the next committed payload (0 = triangles). */
 void wildcat_cs_set_prim_class(struct wildcat_cs *cs, uint32_t prim);
+
+/* ABI 1.108: whether a native class is a triangle strip or fan. */
+static inline bool
+wildcat_cs_strip_fan_class(uint32_t prim)
+{
+   return prim == WC3C_CMD_PRIM_TRIANGLE_STRIP ||
+          prim == WC3C_CMD_PRIM_TRIANGLE_FAN;
+}
 
 /*
  * Copy a rectangle of the render target into `dst`, `stride` bytes per row,
