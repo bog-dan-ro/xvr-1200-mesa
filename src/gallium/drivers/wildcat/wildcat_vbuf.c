@@ -372,6 +372,7 @@ struct wc_hwtl_skel {
    uint16_t mvp_base, mv_base;	/* unlit: the chains' constant bases */
    uint32_t computed;		/* lit: outputs written by anything but a copy */
    int8_t copy_in[WC_HWTL_MAX_OUT];
+   int8_t edge_out, edge_in;	/* ABI 1.110: the edge-flag copy, or -1 */
 };
 
 struct wc_hwtl_checked {
@@ -14748,7 +14749,44 @@ struct wc_hwtl_prog {
     * bases, and the lit program's non-copy outputs. */
    unsigned mvp_base, mv_base;
    uint32_t computed;
+   /*
+    * ABI 1.110: st's edge-flag passthrough, `MOV OUT[e].x, IN[m].xxxx`
+    * (nir_lower_passthrough_edgeflags) -- one channel, so not a copy_in.
+    * The map it reads is what wc_hwtl_extract_mask(.., 0x1) recovers.
+    */
+   int edge_out, edge_in;
 };
+
+/*
+ * ABI 1.110: is `inst` the edge-flag passthrough?  `MOV OUT[e].x, IN[m].x...`
+ * into an EDGEFLAG output, no modifier, writing x alone.  It is the first
+ * instruction st emits, ahead of the transform chain.
+ */
+static bool
+wc_hwtl_edge_copy(const struct tgsi_full_instruction *inst,
+                  const struct tgsi_shader_info *info, int *out, int *in)
+{
+   const struct tgsi_full_dst_register *d = &inst->Dst[0];
+   const struct tgsi_full_src_register *r = &inst->Src[0];
+
+   if (inst->Instruction.Opcode != TGSI_OPCODE_MOV ||
+       inst->Instruction.Saturate || inst->Instruction.NumDstRegs != 1 ||
+       inst->Instruction.NumSrcRegs != 1 ||
+       d->Register.File != TGSI_FILE_OUTPUT || d->Register.Indirect ||
+       d->Register.Dimension || d->Register.Index < 0 ||
+       d->Register.Index >= (int)info->num_outputs ||
+       d->Register.WriteMask != TGSI_WRITEMASK_X ||
+       info->output_semantic_name[d->Register.Index] !=
+          TGSI_SEMANTIC_EDGEFLAG ||
+       r->Register.File != TGSI_FILE_INPUT || r->Register.Indirect ||
+       r->Register.Dimension || r->Register.Absolute || r->Register.Negate ||
+       r->Register.Index < 0 || r->Register.Index >= (int)info->num_inputs ||
+       r->Register.SwizzleX != TGSI_SWIZZLE_X)
+      return false;
+   *out = d->Register.Index;
+   *in = r->Register.Index;
+   return true;
+}
 
 static bool
 wildcat_hwtl_read_enabled(void)
@@ -15003,6 +15041,7 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    const struct tgsi_shader_info *info;
    struct tgsi_parse_context parse;
    unsigned instruction = 0, mvp_len = 0, mvp_base = 0;
+   unsigned skipped = 0, idx = 0;	/* ABI 1.110: the edge-flag copy */
    unsigned fog_start = 0, fog_len = 0, mv_base = 0;
    int temp = -1, fog_temp = -1, psize_out = -1;
    bool match = true, ended = false, fog_output = false, psize_tail;
@@ -15036,6 +15075,7 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
    prog->modelview = NULL;
    prog->lit = false;
    prog->nin = info->num_inputs;
+   prog->edge_out = prog->edge_in = -1;
    for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = -1;
 
@@ -15072,11 +15112,20 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
          match = false;
          break;
       }
+      /* ABI 1.110: the edge-flag passthrough, once, anywhere; the chains'
+       * positions below are counted without it (st puts it first). */
+      if (prog->edge_out < 0 &&
+          wc_hwtl_edge_copy(inst, info, &prog->edge_out, &prog->edge_in)) {
+         instruction++;
+         skipped++;
+         continue;
+      }
+      idx = instruction - skipped;
       /* The chain, if there is one, is the first thing in the program: it is
        * the only construct that writes the temporary. */
-      if (instruction == 0)
+      if (idx == 0)
          mvp_len = op->Opcode == TGSI_OPCODE_MUL ? 4u : 0u;
-      if (psize_tail && mvp_len && instruction >= mvp_len &&
+      if (psize_tail && mvp_len && idx >= mvp_len &&
           wc_hwtl_writes_scratch(inst, psize_out)) {
          instruction++;
          continue;
@@ -15088,14 +15137,14 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
        * window is not the same as believing it -- if the chain's instructions
        * do not check out the whole program is refused, not partly trusted.
        */
-      if (!fog_len && !psize_tail && mvp_len && instruction >= mvp_len &&
+      if (!fog_len && !psize_tail && mvp_len && idx >= mvp_len &&
           op->Opcode == TGSI_OPCODE_MUL) {
-         fog_start = instruction;
+         fog_start = idx;
          fog_len = WC_HWTL_FOG_CHAIN;
       }
 
-      if (instruction < mvp_len) {
-         const unsigned k = instruction;	/* also the source component */
+      if (idx < mvp_len) {
+         const unsigned k = idx;	/* also the source component */
          const bool last = k == 3u;
 
          if (k == 0) {
@@ -15137,8 +15186,8 @@ wc_hwtl_recognise(const struct draw_context *draw, struct wc_hwtl_prog *prog)
                   prog->mvp_out = inst->Dst[0].Register.Index;
             }
          }
-      } else if (fog_len && instruction - fog_start < fog_len) {
-         match = wc_hwtl_fog_step(inst, instruction - fog_start, prog->mvp_in,
+      } else if (fog_len && idx - fog_start < fog_len) {
+         match = wc_hwtl_fog_step(inst, idx - fog_start, prog->mvp_in,
                                   info->num_outputs, &fog_temp, &mv_base,
                                   &prog->fog_out);
          if (!match)
@@ -15294,6 +15343,7 @@ wc_hwtl_recognise_lit(const struct draw_context *draw,
    prog->fog_out = -1;
    prog->modelview = NULL;
    prog->lit = true;
+   prog->edge_out = prog->edge_in = -1;
    for (i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = -1;
 
@@ -15307,6 +15357,12 @@ wc_hwtl_recognise_lit(const struct draw_context *draw,
       if (parse.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
          continue;
       inst = &parse.FullToken.FullInstruction;
+      /* ABI 1.110: the edge-flag passthrough is read, not computed. */
+      if (prog->edge_out < 0 &&
+          wc_hwtl_edge_copy(inst, info, &prog->edge_out, &prog->edge_in)) {
+         written[prog->edge_out] = true;
+         continue;
+      }
       for (j = 0; j < inst->Instruction.NumDstRegs; j++) {
          const struct tgsi_full_dst_register *d = &inst->Dst[j];
          int o = d->Register.Index;
@@ -15384,6 +15440,8 @@ wc_hwtl_prog_rebuild(const struct draw_context *draw,
    prog->mvp_base = k->mvp_base;
    prog->mv_base = k->mv_base;
    prog->computed = k->computed;
+   prog->edge_out = k->edge_out;
+   prog->edge_in = k->edge_in;
    for (i = 0; i < WC_HWTL_MAX_OUT; i++)
       prog->copy_in[i] = k->copy_in[i];
 
@@ -15460,6 +15518,12 @@ wc_hwtl_prog_slot(const struct wc_hwtl_prog *prog, int slot,
       for (i = 0; i < 4; i++)
          out->a[i][i] = 1.0f;
       out->src = (unsigned)prog->copy_in[slot];
+      any = true;
+   } else if (slot == prog->edge_out && prog->edge_in >= 0) {
+      /* ABI 1.110: x <- the input's x; the other channels are unwritten,
+       * which the masked probe reports as zero rows. */
+      out->a[0][0] = 1.0f;
+      out->src = (unsigned)prog->edge_in;
       any = true;
    } else {
       return false;
@@ -15561,6 +15625,8 @@ wc_hwtl_checked_add(struct wildcat_vbuf_render *wvr, const void *tokens,
    e->skel.computed = prog->computed;
    for (unsigned i = 0; i < WC_HWTL_MAX_OUT; i++)
       e->skel.copy_in[i] = (int8_t)prog->copy_in[i];
+   e->skel.edge_out = (int8_t)prog->edge_out;
+   e->skel.edge_in = (int8_t)prog->edge_in;
    e->skel.valid = true;
 }
 
