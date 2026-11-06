@@ -14306,6 +14306,13 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
             wvr->hwtl_in[1u + 4u * nin + v][k][j] =
                wc_hwtl_check_value(v / WC_HWTL_CHECKS, v % WC_HWTL_CHECKS, k, j);
 
+   /* The interpreter writes only the components a shader writes, and the
+    * fixed-function fog output is OUT[n].x alone.  Left as they were, the
+    * other three held whatever an earlier probe put there: a stale NaN failed
+    * the finiteness check below, so whether a fogged textured draw reached the
+    * engine depended on leftover memory (glwcquads/glwcstrips texfog,
+    * 2026-11-06).  Zero the rows so every probe starts from the same state. */
+   memset(wvr->hwtl_out, 0, (size_t)np * sizeof(wvr->hwtl_out[0]));
    dvs->prepare(dvs, draw);
    dvs->run_linear(WC_DRAW_RUN_LINEAR_CTX_ARG dvs, (const float (*)[4])wvr->hwtl_in[0],
                    (float (*)[4])wvr->hwtl_out[0],
