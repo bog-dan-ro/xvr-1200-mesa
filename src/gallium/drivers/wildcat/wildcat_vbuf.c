@@ -14306,13 +14306,6 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
             wvr->hwtl_in[1u + 4u * nin + v][k][j] =
                wc_hwtl_check_value(v / WC_HWTL_CHECKS, v % WC_HWTL_CHECKS, k, j);
 
-   /* The interpreter writes only the components a shader writes, and the
-    * fixed-function fog output is OUT[n].x alone.  Left as they were, the
-    * other three held whatever an earlier probe put there: a stale NaN failed
-    * the finiteness check below, so whether a fogged textured draw reached the
-    * engine depended on leftover memory (glwcquads/glwcstrips texfog,
-    * 2026-11-06).  Zero the rows so every probe starts from the same state. */
-   memset(wvr->hwtl_out, 0, (size_t)np * sizeof(wvr->hwtl_out[0]));
    dvs->prepare(dvs, draw);
    dvs->run_linear(WC_DRAW_RUN_LINEAR_CTX_ARG dvs, (const float (*)[4])wvr->hwtl_in[0],
                    (float (*)[4])wvr->hwtl_out[0],
@@ -14323,13 +14316,22 @@ wc_hwtl_run_probe(struct wildcat_vbuf_render *wvr)
     * make every comparison below succeed vacuously.  The one recognized-texgen
     * output is exempt: its NaN on the zero vertex is structural (a divide by
     * |eye| = 0), the affine machinery never believes that slot anyway, and
-    * the texgen verify runs its own finite-aware comparison. */
+    * the texgen verify runs its own finite-aware comparison.
+    *
+    * Only the channels the shader declares are checked.  vs_exec_run_linear()
+    * copies all four channels of every output out of the shared exec
+    * machine's registers, so a channel the shader never writes -- the
+    * fixed-function fog output is OUT[n].x alone -- carries whatever the last
+    * shader to use that register left there, a NaN as often as not.  Checking
+    * it refused fogged programs depending on what ran before them. */
    for (v = 0; v < np; v++)
       for (k = 0; k < nout; k++) {
+         const unsigned written = dvs->info.output_usagemask[k];
+
          if ((int)k == wvr->hwtl_nan_ok_slot)
             continue;
          for (j = 0; j < 4; j++)
-            if (!isfinite(wvr->hwtl_out[v][k][j]))
+            if ((written & (1u << j)) && !isfinite(wvr->hwtl_out[v][k][j]))
                return 0;
       }
    return nin;
