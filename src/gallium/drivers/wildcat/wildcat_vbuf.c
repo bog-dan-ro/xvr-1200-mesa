@@ -16789,8 +16789,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
     * draw module's unfilled stage.  Held to the wc3dngon-measured contract:
     * a LINE or POINT face (ABI 1.89: the faces may differ), untextured
     * (checked below once the texture is synced), unlit, unfogged, smooth,
-    * and the whole primitive in ONE packet (a batch split would need the
-    * vendor's edge flags).
+    * and the whole primitive in ONE packet -- except a polygon, which the
+    * edge-flagged class splits (ABI 1.110, ngon_edge below).
     */
    ngon_hw = (rast->fill_front != PIPE_POLYGON_MODE_FILL ||
               rast->fill_back != PIPE_POLYGON_MODE_FILL) &&
@@ -18444,13 +18444,6 @@ probed:
                 fragment.alpha_func, fragment.alpha_ref);
 
    /*
-    * ABI 1.51: a native n-gon is ONE primitive packet with the vertices in
-    * draw order -- no triangle decomposition, no chunking (a split would
-    * need the vendor's edge flags; the size cap was enforced upfront).  The
-    * accepted class is untextured and smooth, so a vertex is just the
-    * colour and the position.
-    */
-   /*
     * ABI 1.110: the edge-flagged polygon, in packets of at most 511 split by
     * the vendor's rule (wc3c_polygon_edge_split): each later packet repeats
     * vertex 0 and continues from the previous packet's last vertex, and the
@@ -18551,6 +18544,13 @@ probed:
       return true;
    }
 
+   /*
+    * ABI 1.51: a native n-gon is ONE primitive packet with the vertices in
+    * draw order -- no triangle decomposition, no chunking (the size cap was
+    * enforced upfront; a longer polygon took the edge class above).  The
+    * accepted class is untextured and smooth, so a vertex is just the
+    * colour and the position.
+    */
    if (ngon_hw) {
       unsigned nv = draw_one->count;
       int64_t pack_t0;
