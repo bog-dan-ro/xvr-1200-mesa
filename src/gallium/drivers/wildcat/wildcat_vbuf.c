@@ -1424,6 +1424,33 @@ static struct {
    unsigned hwtl_commit_failed;
 } wildcat_drops;
 
+/*
+ * The per-draw timers -- the texture sync, the pack loop, a draw-module
+ * submit -- read the clock four times a native draw, and the Blade boots
+ * vdso=0 (its vDSO clock steps back on a CPU migration), so every read is a
+ * system call: about 3% of planet_asteroid_belt_bench's cycles (perf,
+ * 2026-11-07).  They feed only the atexit report, so they run only under
+ * WILDCAT_DRAW_TIMING=1.  The per-frame, per-submission and texture-upload
+ * timers are unaffected.
+ */
+static bool
+wildcat_draw_timing(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_DRAW_TIMING", false);
+   return cached;
+}
+
+/* os_time_get_nano() under WILDCAT_DRAW_TIMING=1, else 0: an interval taken
+ * between two of these then adds nothing. */
+static inline int64_t
+wildcat_draw_clock(void)
+{
+   return wildcat_draw_timing() ? os_time_get_nano() : 0;
+}
+
 /* The hardware-T&L fallback census: every wildcat_hwtl_fallback() reason is a
  * string literal, keyed here by pointer and counted, so the atexit report can
  * say WHY the fallbacks happened instead of only how many. */
@@ -1497,6 +1524,9 @@ static void wildcat_report_drops(void)
                 (double)wildcat_drops.tex_uploads / wildcat_drops.frames : 0.0,
                 wildcat_drops.tex_upload_ns / 1e9, wall / 1e9,
                 wall ? 100.0 * wildcat_drops.tex_upload_ns / wall : 0.0);
+      if (!wildcat_draw_timing())
+         mesa_logw("wildcat: per-draw timing is off: the pack and texture-sync "
+                   "times below are not measured (WILDCAT_DRAW_TIMING=1)\n");
       mesa_logw("wildcat: of %.1f s wall: pack %.1f s (%.0f%%), DRAW %.1f s "
                 "(%.0f%%), SWAP %.1f s (%.0f%%), FINISH %.1f s (%.0f%%), "
                 "TEX %.1f s (%.0f%%)\n", wall / 1e9,
@@ -2275,10 +2305,10 @@ wildcat_vbuf_get_vertex_info(struct vbuf_render *vbr)
     * texel (0,0), the exact silent trap of the configuration-word bug.
     */
    {
-      int64_t t0 = os_time_get_nano();
+      int64_t t0 = wildcat_draw_clock();
 
       wildcat_vbuf_sync_texture(wvr, wvr->prim);
-      wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
+      wildcat_drops.tex_sync_ns += wildcat_draw_clock() - t0;
    }
 
    /* Position first, then one colour.  That is the whole packed RGB3+XYZ3
@@ -11246,7 +11276,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
       if (!packed)
          return;
 
-      int64_t pack_t0 = os_time_get_nano();
+      int64_t pack_t0 = wildcat_draw_clock();
       for (unsigned i = 0; i < chunk; i++) {
          wildcat_vbuf_pack_vertex(wvr, indices[emitted + i], inv_map_width,
                                   inv_map_height, y_bias, flip_y,
@@ -11276,7 +11306,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
                       color_words * sizeof(*src));
          }
       }
-      wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+      wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
       /*
        * WILDCAT_TRACE_FRAME=N: one line per emitted batch of frame N, in the
        * packed hardware layout.  A fullscreen background quad is unmistakable
@@ -11337,11 +11367,11 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    }
 
    {
-      int64_t t0 = os_time_get_nano();
+      int64_t t0 = wildcat_draw_clock();
       int ret;
 
       ret = wildcat_cs_submit(&wvr->cs);
-      wildcat_drops.draw_ns += os_time_get_nano() - t0;
+      wildcat_drops.draw_ns += wildcat_draw_clock() - t0;
       if (!ret)
          wildcat_vbuf_mark_native_outputs(wvr);
    }
@@ -17007,7 +17037,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    /* Texture state first: it decides the vertex layout, exactly as it does on
     * the draw-module path (see wildcat_vbuf_get_vertex_info). */
    {
-      int64_t t0 = os_time_get_nano();
+      int64_t t0 = wildcat_draw_clock();
 
       /* wvr->prim belongs to the draw module's last batch; this path never goes
        * through set_primitive, and wc_hwtl_triangle_count above has already
@@ -17016,7 +17046,7 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
       wildcat_vbuf_sync_texture(wvr, !pl_class ? MESA_PRIM_TRIANGLES :
                                 pl_class == WC3C_CMD_PRIM_POINTS ?
                                 MESA_PRIM_POINTS : MESA_PRIM_LINES);
-      wildcat_drops.tex_sync_ns += os_time_get_nano() - t0;
+      wildcat_drops.tex_sync_ns += wildcat_draw_clock() - t0;
    }
    /* A draw-module batch may have left the projective layout chosen. */
    wildcat_cs_set_projective(&wvr->cs, false);
@@ -18582,7 +18612,7 @@ probed:
       for (k = 0; (m = wc3c_polygon_edge_split(nv, WC3C_MAX_PRIM_VERTICES,
                                                k, NULL, index,
                                                split_flag)); k++) {
-         pack_t0 = os_time_get_nano();
+         pack_t0 = wildcat_draw_clock();
          for (c = 0; c < m; c++) {
             float *o = &pkt[c * vs];
             unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
@@ -18630,7 +18660,7 @@ probed:
                pkt_flags[c] = v[0] != 0.0f;
             }
          }
-         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+         wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
          if (!wildcat_cs_room_for_polygon_edge(&wvr->cs, m)) {
             if (wildcat_cs_submit(&wvr->cs))
                return true;
@@ -18685,7 +18715,7 @@ probed:
 
          if (!packed)
             return true;
-         pack_t0 = os_time_get_nano();
+         pack_t0 = wildcat_draw_clock();
          for (c = 0; c < nv; c++) {
             uint32_t *o = &packed[c * stride];
             unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
@@ -18725,7 +18755,7 @@ probed:
             wildcat_pack_float(&o[stride - 2], in[1]);
             wildcat_pack_float(&o[stride - 1], pos_is_2d ? 0.0f : in[2]);
          }
-         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+         wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
       }
       if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
          wildcat_drops.hwtl_commit_failed++;
@@ -18792,7 +18822,7 @@ probed:
          packed = wildcat_cs_triangle_payload(&wvr->cs, nv);
          if (!packed)
             return true;
-         pack_t0 = os_time_get_nano();
+         pack_t0 = wildcat_draw_clock();
          pf->stride = stride;
          pf->rgba = rgba;
          if (hub) {
@@ -18801,7 +18831,7 @@ probed:
          } else {
             wc_pack_fast_run(pf, packed, first, nv);
          }
-         wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+         wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
          wildcat_cs_set_prim_class(&wvr->cs, nat_class);
          if (wildcat_cs_commit_triangle_payload(&wvr->cs, nv)) {
             wildcat_cs_set_prim_class(&wvr->cs, 0);
@@ -18926,7 +18956,7 @@ probed:
       if (!packed)
          return true;
 
-      pack_t0 = os_time_get_nano();
+      pack_t0 = wildcat_draw_clock();
       if (pack_fast) {
          pf->stride = stride;
          pf->rgba = rgba;
@@ -19195,7 +19225,7 @@ probed:
             }
          }
       }
-      wildcat_drops.pack_ns += os_time_get_nano() - pack_t0;
+      wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
 
       if (gen_class) {
          unsigned quads = gen_class == WC3C_CMD_PRIM_QUADS ? nverts / 4u :
