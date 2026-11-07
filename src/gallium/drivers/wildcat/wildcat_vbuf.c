@@ -827,6 +827,18 @@ struct wildcat_vbuf_render {
     */
    struct pipe_resource *native_color;
 
+   /*
+    * The window-system buffer whose content the glass holds.  Equal to
+    * native_color while a display buffer is bound, but it SURVIVES an FBO
+    * excursion: the FBO draws into the offscreen target, native_color moves
+    * to the FBO's texture, and the glass still holds the window buffer it
+    * held before.  Set with native_color for a display buffer; dropped
+    * whenever that buffer's shadow becomes newer than the glass (the same
+    * points that drop native_color).  wildcat_vbuf_reload_incoming_window
+    * skips its upload for this buffer.  Referenced.
+    */
+   struct pipe_resource *glass_holder;
+
    /* A true softpipe draw can make the backing store newer than the physical
     * target.  Keep that ownership explicit so later draws stay in softpipe
     * until a successful native clear re-establishes hardware ownership. */
@@ -851,6 +863,16 @@ struct wildcat_vbuf_render {
     * nothing to put back.
     */
    bool display_bound;
+
+   /*
+    * A frame has ended and no WINDOWED DISPLAY framebuffer has been bound
+    * since.  frame_boundary is consumed by any bind, and a client that
+    * renders to an FBO first after the swap (glwcoffdepth: swap, FBO, then
+    * the window) would otherwise reach its window looking mid-frame.  The
+    * buffer it binds is the swap's recycled back buffer, or the front whose
+    * content the glass shows, so nothing has to be reloaded for it.
+    */
+   bool display_frame_boundary;
 
    /*
     * Counts this context's end-of-frame flushes, starting at 1.  A texture
@@ -2848,6 +2870,9 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
 
    if (fb->nr_cbufs && fb->cbufs[0].texture) {
       pipe_resource_reference(&wvr->native_color, fb->cbufs[0].texture);
+      if (fb->cbufs[0].texture->bind &
+          (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))
+         pipe_resource_reference(&wvr->glass_holder, fb->cbufs[0].texture);
       if (wvr->software_color == fb->cbufs[0].texture)
          pipe_resource_reference(&wvr->software_color, NULL);
    }
@@ -2862,6 +2887,8 @@ wildcat_vbuf_mark_software_color(struct wildcat_vbuf_render *wvr,
    pipe_resource_reference(&wvr->software_color, resource);
    if (wvr->native_color == resource)
       pipe_resource_reference(&wvr->native_color, NULL);
+   if (wvr->glass_holder == resource)
+      pipe_resource_reference(&wvr->glass_holder, NULL);
 }
 
 static void
@@ -2870,6 +2897,8 @@ wildcat_vbuf_invalidate_native_color(struct wildcat_vbuf_render *wvr,
 {
    if (!resource || wvr->native_color == resource)
       pipe_resource_reference(&wvr->native_color, NULL);
+   if (!resource || wvr->glass_holder == resource)
+      pipe_resource_reference(&wvr->glass_holder, NULL);
 }
 
 static void
@@ -22167,9 +22196,16 @@ wildcat_vbuf_invalidate_mismatched_scanout(
  * So at a MID-FRAME switch the incoming shadow goes back onto the glass
  * (the divert push-back's whole-buffer textured quad) and the buffer becomes
  * native_color, exactly as if it had just been cleared natively.  Not:
- *   - at a frame boundary, or at the context's first windowed bind: the
- *     swap left the back undefined (GLX), a new window is undefined, and a
- *     steady-state game rebinds the glass's owner every frame anyway;
+ *   - at the first windowed bind after a swap (display_frame_boundary,
+ *     which FBO binds in between do not consume), or at the context's first
+ *     windowed bind: the swap left the back undefined (GLX), the front's
+ *     content is what the glass shows, and a new window is undefined.
+ *     glwcoffdepth measured the price of getting this wrong: it renders to
+ *     an FBO first after every swap, and reloading each returning window
+ *     buffer took its 200 iterations from 5.4 s to 8.1 s;
+ *   - for the glass_holder, which is still on the glass: a mid-frame return
+ *     from an FBO excursion to the same window buffer.  The FBO drew into
+ *     the offscreen target;
  *   - when the incoming buffer is software_color: the divert and its
  *     whole push-back already reload it lazily.  (Marking the incoming
  *     buffer software_color here instead would be wrong:
@@ -22177,8 +22213,8 @@ wildcat_vbuf_invalidate_mismatched_scanout(
  *     into the post-swap front would be lost.)
  *   - for a scanout-sized drawable, which the checkpoint does not save
  *     either: overwriting the glass there would lose the outgoing buffer.
- * The cost is one window-sized upload per mid-frame switch, even when the
- * next operation is a full clear.
+ * The cost is one window-sized upload per mid-frame switch between the
+ * window's buffers, even when the next operation is a full clear.
  */
 static void
 wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
@@ -22188,15 +22224,18 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    struct pipe_resource *color;
    struct pipe_box full;
    unsigned sw, sh;
-   bool first;
+   bool first, boundary;
 
    if (!wildcat_vbuf_fb_is_windowed_display(wvr, fb))
       return;
    first = !wvr->display_bound;
+   boundary = wvr->display_frame_boundary;
    wvr->display_bound = true;
+   wvr->display_frame_boundary = false;
    color = fb->cbufs[0].texture;
-   if (first || wvr->frame_boundary || wvr->software_render ||
-       color == wvr->native_color || color == wvr->software_color ||
+   if (first || boundary || wvr->software_render ||
+       color == wvr->native_color || color == wvr->glass_holder ||
+       color == wvr->software_color ||
        !wvr->cs.hidden_draw ||
        !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
        (color->width0 == sw && color->height0 == sh) ||
@@ -22484,7 +22523,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       wildcat_vbuf_mark_native_color(wvr);
    else if (new_offscreen && !(keep_native && target_bound))
       wildcat_vbuf_mark_software_color(wvr, new_color);
-   /* Reads frame_boundary, so before it is consumed. */
+   /* After the bind: the reload draws into the framebuffer just bound. */
    wildcat_vbuf_reload_incoming_window(pipe, wvr);
    /* Consumed here whatever the decision: a bind that did not adopt must not
     * leave the flag standing for a later one that should not. */
@@ -23554,6 +23593,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * wildcat_set_framebuffer_state(). */
    if (flags & PIPE_FLUSH_END_OF_FRAME) {
       wvr->frame_boundary = true;
+      wvr->display_frame_boundary = true;
       wvr->frame_serial++;
    }
 
@@ -23862,6 +23902,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
    pipe_resource_reference(&wvr->native_color, NULL);
+   pipe_resource_reference(&wvr->glass_holder, NULL);
    pipe_resource_reference(&wvr->software_color, NULL);
    pipe_resource_reference(&wvr->disp_flushed[0], NULL);
    pipe_resource_reference(&wvr->disp_flushed[1], NULL);
