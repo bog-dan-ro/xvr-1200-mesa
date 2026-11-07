@@ -20243,6 +20243,82 @@ wildcat_hwtl_draw_multi(struct pipe_context *pipe,
    return true;
 }
 
+/*
+ * SOFTPIPE WRITES TO THE SECOND AND LATER COLOUR ATTACHMENTS.
+ *
+ * The ownership code tracks cbufs[0] only, because only cbufs[0] can be drawn
+ * natively.  But a software clear or a diverted draw writes every attachment
+ * it names, and one of those can be native_color: GL_FRONT_AND_BACK binds
+ * [front, back], and the back is native_color whenever it was the last buffer
+ * drawn natively.  Its shadow is then newer than the glass while native_color
+ * still says the glass holds it.  The next draw-buffer switch's checkpoint
+ * then "freshens" the back from the glass, which puts back the contents from
+ * before the clear.  gl-1.0-front-back-interleave shows it: clear FRONT to
+ * a, clear BACK to b, clear FRONT_AND_BACK to c, then clear FRONT to a, and
+ * the back reads b.
+ *
+ * Before the write, run any deferred clear the attachment is still owed, so
+ * a partial write does not land on a shadow that a later read would
+ * overwrite with that clear.  The attachment's shadow is otherwise already
+ * fresh: native_color is only ever set to cbufs[0], so for it to be a later
+ * attachment it was set before this binding, and the bind's
+ * checkpoint-on-switch filled it from the glass.  After the write, the
+ * glass no longer holds the attachment, so give up hardware ownership.
+ *
+ * `mask` has bit i set for cbufs[i]; bit 0 is ignored (the callers handle
+ * cbufs[0] themselves).
+ */
+static void
+wildcat_vbuf_extra_cbufs_before_software(struct pipe_context *pipe,
+                                         struct wildcat_vbuf_render *wvr,
+                                         unsigned mask)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   for (unsigned i = 1; i < fb->nr_cbufs; i++) {
+      struct pipe_resource *res = fb->cbufs[i].texture;
+
+      if ((mask & (1u << i)) && res && res != fb->cbufs[0].texture)
+         wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, res);
+   }
+}
+
+static void
+wildcat_vbuf_extra_cbufs_after_software(struct wildcat_vbuf_render *wvr,
+                                        unsigned mask)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+
+   for (unsigned i = 1; i < fb->nr_cbufs; i++) {
+      struct pipe_resource *res = fb->cbufs[i].texture;
+
+      if (!(mask & (1u << i)) || !res || res == fb->cbufs[0].texture)
+         continue;
+      if (wildcat_trace_enabled() && wvr->native_color == res)
+         mesa_logw("wildcat: software wrote colour attachment %u, which "
+                   "the hardware held; ownership dropped\n", i);
+      wildcat_vbuf_tex_invalidate_resource(wvr, res);
+      wildcat_vbuf_invalidate_native_color(wvr, res);
+   }
+}
+
+/* The attachments past cbufs[0] that a diverted draw writes. */
+static unsigned
+wildcat_vbuf_draw_extra_cbuf_mask(struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   const struct pipe_blend_state *blend = wvr->softpipe->blend;
+   unsigned mask = 0;
+
+   for (unsigned i = 1; i < fb->nr_cbufs && i < PIPE_MAX_COLOR_BUFS; i++) {
+      unsigned rt = blend && blend->independent_blend_enable ? i : 0;
+
+      if (fb->cbufs[i].texture && (!blend || blend->rt[rt].colormask))
+         mask |= 1u << i;
+   }
+   return mask;
+}
+
 static void
 wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                  unsigned drawid_offset,
@@ -20661,6 +20737,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          struct pipe_resource *color =
             fb->nr_cbufs ? fb->cbufs[0].texture : NULL;
          bool writes_color = wildcat_vbuf_draw_writes_color(wvr);
+         const unsigned extra_cbufs = wildcat_vbuf_draw_extra_cbuf_mask(wvr);
          bool color_was_native, depth_was_native, have_region = false;
          struct pipe_box region;
 
@@ -20797,6 +20874,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           */
          if (color && wvr->native_color != color)
             wildcat_vbuf_materialize_shadow_color(pipe, wvr);
+         wildcat_vbuf_extra_cbufs_before_software(pipe, wvr, extra_cbufs);
 
          if (writes_color && color && wvr->native_color == color) {
             const struct pipe_surface *cbuf = &fb->cbufs[0];
@@ -20857,6 +20935,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             wildcat_vbuf_tex_invalidate_resource(wvr, color);
             wildcat_vbuf_mark_software_color(wvr, color);
          }
+         wildcat_vbuf_extra_cbufs_after_software(wvr, extra_cbufs);
          if (writes_depth || shader_writes_depth)
             wildcat_vbuf_mark_software_depth(wvr, fb->zsbuf.texture);
          if (writes_stencil)
@@ -21099,10 +21178,17 @@ software_clear:
           (wvr->native_depth == wvr->softpipe->framebuffer.zsbuf.texture ||
            wvr->native_stencil == wvr->softpipe->framebuffer.zsbuf.texture))
          wildcat_vbuf_sync_native_zs(pipe, wvr);
+      /* GL_FRONT_AND_BACK and multiple draw buffers clear the attachments
+       * past cbufs[0] here, always in software (the gate above refuses any
+       * colour bit but COLOR0).  See wildcat_vbuf_extra_cbufs_before_software. */
+      wildcat_vbuf_extra_cbufs_before_software(
+         pipe, wvr, (sw_buffers & PIPE_CLEAR_COLOR) / PIPE_CLEAR_COLOR0);
       if (sw_buffers)
          wvr->fallback_clear(pipe, sw_buffers, color_clear_mask,
                              stencil_clear_mask, scissor_state, color, depth,
                              stencil);
+      wildcat_vbuf_extra_cbufs_after_software(
+         wvr, (sw_buffers & PIPE_CLEAR_COLOR) / PIPE_CLEAR_COLOR0);
       if (sw_buffers & PIPE_CLEAR_DEPTH) {
          wvr->shadow_depth_clear_pending = false;
       } else if (hw_clear_ok && (buffers & PIPE_CLEAR_DEPTH)) {
