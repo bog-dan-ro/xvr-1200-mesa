@@ -47,7 +47,9 @@ static inline uint32_t wildcat_le32(uint32_t v)
 static inline void wildcat_store_le32(uint32_t *dst, uint32_t v)
 {
 #if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
-   __asm__ volatile("stwa %0, [%1] 0x88" : : "r"(v), "r"(dst) : "memory");
+   /* "=m"(*dst): the store writes this word only.  A "memory" clobber would
+    * make every emitter reload its state after each word it stores. */
+   __asm__ volatile("stwa %1, [%2] 0x88" : "=m"(*dst) : "r"(v), "r"(dst));
 #else
    *dst = wildcat_le32(v);
 #endif
