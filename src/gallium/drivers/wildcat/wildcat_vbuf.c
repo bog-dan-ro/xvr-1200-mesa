@@ -305,7 +305,7 @@ struct wc_hwtl_key {
    unsigned vs_shape;
    const void *cptr;
    unsigned csize;
-   uint32_t chash;
+   uint64_t chash;
    bool clamp;
    unsigned tex_unit;
 };
@@ -14497,19 +14497,38 @@ wc_hwtl_extract(const struct wildcat_vbuf_render *wvr, unsigned nin,
 
 /* FNV-1a over the constant buffer.  Bounded: a fixed-function vertex program's
  * parameter list is a handful of vec4s, and anything larger is not this
- * driver's shape, so it simply does not get memoised. */
+ * driver's shape, so it simply does not get memoised.
+ *
+ * 64-bit, a 32-bit word at a time.  It runs on every hardware-T&L draw and
+ * is the only check of the constants' CONTENT (the key's pointer is st's
+ * persistent buffer), so a byte at a time cost 1.4% of
+ * planet_asteroid_belt_bench's cycles (perf, 2026-11-07) -- one multiply a
+ * byte.  A word at a time is a quarter of the multiplies, and the 64-bit
+ * state makes a change confined to one word always change the hash: each
+ * step is a bijection of the state (an xor, then a multiply by an odd
+ * prime).  An unaligned buffer keeps the byte loop; sparc64 traps on an
+ * unaligned word load. */
 #define WC_HWTL_MAX_CONST_BYTES 4096u
 
-static uint32_t
+static uint64_t
 wc_hwtl_hash(const void *p, unsigned n)
 {
+   const uint64_t prime = 1099511628211ull;
+   uint64_t h = 14695981039346656037ull;
    const uint8_t *b = p;
-   uint32_t h = 2166136261u;
-   unsigned i;
+   unsigned i = 0;
 
-   for (i = 0; i < n; i++) {
+   if (!((uintptr_t)p & 3u)) {
+      const uint32_t *w = p;
+
+      for (; i + 4u <= n; i += 4u) {
+         h ^= w[i / 4u];
+         h *= prime;
+      }
+   }
+   for (; i < n; i++) {
       h ^= b[i];
-      h *= 16777619u;
+      h *= prime;
    }
    return h;
 }
