@@ -814,6 +814,8 @@ struct wildcat_vbuf_render {
    unsigned sp_dirty_deferred;
    /* The resident set.  See struct wildcat_tex_entry. */
    struct wildcat_tex_entry tex_cache[WILDCAT_TEX_CACHE_SLOTS];
+   /* Flushes since wildcat_vbuf_tex_reap_unused last scanned tex_cache. */
+   unsigned tex_reap_flushes;
    uint64_t tex_clock;
    struct wildcat_screen *screen;
    struct wildcat_cs cs;
@@ -5848,6 +5850,16 @@ wildcat_vbuf_tex_reap_unused(struct wildcat_vbuf_render *wvr)
       enabled = debug_get_bool_option("WILDCAT_TEX_REAP_UNUSED", true);
    if (!enabled)
       return;
+   /*
+    * Every eighth flush, not every one.  The scan reads every slot and every
+    * held resource's count -- 1.4% of Quake III's cycles at one per flush
+    * (perf, 2026-11-07) -- while what it frees can wait: a dead texture now
+    * goes back to the pool at most eight flushes (~0.1 s at 75 Hz) after the
+    * application deleted it.
+    */
+   if (++wvr->tex_reap_flushes < 8u)
+      return;
+   wvr->tex_reap_flushes = 0;
    for (unsigned i = 0; i < wildcat_tex_slots(); i++) {
       struct wildcat_tex_entry *e = &wvr->tex_cache[i];
 
