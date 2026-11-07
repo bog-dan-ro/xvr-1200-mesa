@@ -845,6 +845,14 @@ struct wildcat_vbuf_render {
    bool frame_boundary;
 
    /*
+    * A windowed display framebuffer has been bound before.  The first bind
+    * of a context's life is treated like a frame boundary: a new window's
+    * pixels are undefined, so wildcat_vbuf_reload_incoming_window has
+    * nothing to put back.
+    */
+   bool display_bound;
+
+   /*
     * Counts this context's end-of-frame flushes, starting at 1.  A texture
     * filled from another process's buffer is valid for the rest of the frame
     * it was filled in (wildcat_tex_entry::shared_frame), and no longer: a
@@ -1258,6 +1266,9 @@ static struct {
    /* The latch push-back after a divert (wildcat_vbuf_push_back). */
    unsigned push_color, push_color_failed;
    unsigned push_depth, push_depth_failed;
+   /* The incoming window buffer put back on the glass at a mid-frame
+    * draw-buffer switch (wildcat_vbuf_reload_incoming_window). */
+   unsigned window_reload, window_reload_failed;
    int64_t push_ns;
    uint64_t push_pixels;
    unsigned untextured_draws;
@@ -1762,6 +1773,11 @@ static void wildcat_report_drops(void)
                 wildcat_drops.push_depth, wildcat_drops.push_depth_failed,
                 wildcat_drops.push_pixels / 1e6,
                 wildcat_drops.push_ns / 1e6);
+   if (wildcat_drops.window_reload || wildcat_drops.window_reload_failed)
+      mesa_logw("wildcat: window buffer reloaded onto the glass at a "
+                "draw-buffer switch: %u (%u failed)\n",
+                wildcat_drops.window_reload,
+                wildcat_drops.window_reload_failed);
 }
 
 static inline struct wildcat_vbuf_render *
@@ -22135,6 +22151,73 @@ wildcat_vbuf_invalidate_mismatched_scanout(
       wildcat_screen_invalidate_scanout(wvr->screen);
 }
 
+/*
+ * RELOADING THE INCOMING WINDOW BUFFER (2026-11-07).
+ *
+ * The checkpoint at the top of wildcat_set_framebuffer_state saves the
+ * OUTGOING buffer from the glass into its shadow.  The glass then still
+ * holds the outgoing buffer's pixels, and the incoming buffer's content
+ * lives only in ITS shadow.  A full native clear covers that up, but a draw
+ * that covers only part of the buffer lands on the other buffer's pixels,
+ * and once that draw makes the buffer native_color every read takes the
+ * glass.  findings/final_push/wcdbswitch_2026-11-07.c measured all three
+ * shapes: clear BACK red, clear FRONT green, a centre quad into BACK, and
+ * the back's corner read green.
+ *
+ * So at a MID-FRAME switch the incoming shadow goes back onto the glass
+ * (the divert push-back's whole-buffer textured quad) and the buffer becomes
+ * native_color, exactly as if it had just been cleared natively.  Not:
+ *   - at a frame boundary, or at the context's first windowed bind: the
+ *     swap left the back undefined (GLX), a new window is undefined, and a
+ *     steady-state game rebinds the glass's owner every frame anyway;
+ *   - when the incoming buffer is software_color: the divert and its
+ *     whole push-back already reload it lazily.  (Marking the incoming
+ *     buffer software_color here instead would be wrong:
+ *     wildcat_vbuf_disp_note skips that resource, and the swap-time copy
+ *     into the post-swap front would be lost.)
+ *   - for a scanout-sized drawable, which the checkpoint does not save
+ *     either: overwriting the glass there would lose the outgoing buffer.
+ * The cost is one window-sized upload per mid-frame switch, even when the
+ * next operation is a full clear.
+ */
+static void
+wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
+                                    struct wildcat_vbuf_render *wvr)
+{
+   const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
+   struct pipe_resource *color;
+   struct pipe_box full;
+   unsigned sw, sh;
+   bool first;
+
+   if (!wildcat_vbuf_fb_is_windowed_display(wvr, fb))
+      return;
+   first = !wvr->display_bound;
+   wvr->display_bound = true;
+   color = fb->cbufs[0].texture;
+   if (first || wvr->frame_boundary || wvr->software_render ||
+       color == wvr->native_color || color == wvr->software_color ||
+       !wvr->cs.hidden_draw ||
+       !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
+       (color->width0 == sw && color->height0 == sh) ||
+       !wildcat_vbuf_pushback_eligible(wvr))
+      return;
+   /* The shadow is the buffer's content; a clear it is still owed is part
+    * of that content. */
+   wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, color);
+   wildcat_vbuf_full_box(fb, &full);
+   if (wildcat_vbuf_push_color(pipe, wvr, color, &full)) {
+      wildcat_vbuf_mark_native_color(wvr);
+      wildcat_drops.window_reload++;
+   } else {
+      wildcat_drops.window_reload_failed++;
+   }
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: reloaded the incoming window buffer %p (%ux%u) "
+                "onto the glass: %s\n", (void *)color, fb->width, fb->height,
+                wvr->native_color == color ? "native" : "FAILED");
+}
+
 static void
 wildcat_set_framebuffer_state(struct pipe_context *pipe,
                               const struct pipe_framebuffer_state *fb)
@@ -22401,6 +22484,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       wildcat_vbuf_mark_native_color(wvr);
    else if (new_offscreen && !(keep_native && target_bound))
       wildcat_vbuf_mark_software_color(wvr, new_color);
+   /* Reads frame_boundary, so before it is consumed. */
+   wildcat_vbuf_reload_incoming_window(pipe, wvr);
    /* Consumed here whatever the decision: a bind that did not adopt must not
     * leave the flag standing for a later one that should not. */
    wvr->frame_boundary = false;
