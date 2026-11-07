@@ -16464,6 +16464,31 @@ wc_pack_fast_triangles(const struct wc_pack_fast *f, enum mesa_prim mode,
    const unsigned start = f->start;
    unsigned n = 0, t;
 
+   if (mode == MESA_PRIM_TRIANGLES) {
+      /* Consecutive corners, as in wc_pack_fast_packed_triangles. */
+      const unsigned k0 = start + first_tri * 3u, k1 = k0 + ntris * 3u;
+      unsigned k;
+
+      switch (f->index_size) {
+      case 0:
+         for (k = k0; k < k1; k++)
+            WC_PACK_FAST_VERTEX(k, vi);
+         break;
+      case 1:
+         for (k = k0; k < k1; k++)
+            WC_PACK_FAST_VERTEX(((const uint8_t *)f->idx)[k], vi);
+         break;
+      case 2:
+         for (k = k0; k < k1; k++)
+            WC_PACK_FAST_VERTEX(((const uint16_t *)f->idx)[k], vi);
+         break;
+      default:
+         for (k = k0; k < k1; k++)
+            WC_PACK_FAST_VERTEX(((const uint32_t *)f->idx)[k], vi);
+         break;
+      }
+      return;
+   }
    switch (f->index_size) {
    case 0:
       for (t = 0; t < ntris; t++) {
@@ -24250,6 +24275,33 @@ wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
    const unsigned start = f->start;
    unsigned n = 0, t;
 
+   if (mode == MESA_PRIM_TRIANGLES) {
+      /* A list's corners are consecutive sequence positions: one flat loop,
+       * no wc_hwtl_triangle call and corner array per triangle (Quake III's
+       * whole stream is lists). */
+      const unsigned k0 = start + first_tri * 3u, k1 = k0 + ntris * 3u;
+      unsigned k;
+
+      switch (f->index_size) {
+      case 0:
+         for (k = k0; k < k1; k++)
+            WC_PACK_PACKED_VERTEX(k);
+         break;
+      case 1:
+         for (k = k0; k < k1; k++)
+            WC_PACK_PACKED_VERTEX(((const uint8_t *)f->idx)[k]);
+         break;
+      case 2:
+         for (k = k0; k < k1; k++)
+            WC_PACK_PACKED_VERTEX(((const uint16_t *)f->idx)[k]);
+         break;
+      default:
+         for (k = k0; k < k1; k++)
+            WC_PACK_PACKED_VERTEX(((const uint32_t *)f->idx)[k]);
+         break;
+      }
+      return;
+   }
    switch (f->index_size) {
    case 0:
       for (t = 0; t < ntris; t++) {
