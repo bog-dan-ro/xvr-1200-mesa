@@ -3186,7 +3186,12 @@ static inline void
 wildcat_pack_float(uint32_t *dst, float value)
 {
 #if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
-   __asm__ volatile("sta %0, [%1] 0x88" : : "f"(value), "r"(dst) : "memory");
+   /* "=m"(*dst), not a "memory" clobber: the store writes this one word, and
+    * a global clobber made every caller's loop reload its whole state (each
+    * struct wc_pack_fast field, the loop bounds) after every float it stored
+    * -- the reload after the store was 11% of the packed packer's samples
+    * in Quake III (perf, 2026-11-07). */
+   __asm__ volatile("sta %1, [%2] 0x88" : "=m"(*dst) : "f"(value), "r"(dst));
 #elif UTIL_ARCH_BIG_ENDIAN
    *dst = util_bswap32(fui(value));
 #else
@@ -3205,7 +3210,8 @@ static inline void
 wildcat_vbuf_store_le32(uint32_t *dst, uint32_t value)
 {
 #if UTIL_ARCH_BIG_ENDIAN && defined(__sparc__) && defined(__arch64__)
-   __asm__ volatile("stwa %0, [%1] 0x88" : : "r"(value), "r"(dst) : "memory");
+   /* The one word written, not a "memory" clobber: see wildcat_pack_float. */
+   __asm__ volatile("stwa %1, [%2] 0x88" : "=m"(*dst) : "r"(value), "r"(dst));
 #else
    *dst = util_cpu_to_le32(value);
 #endif
