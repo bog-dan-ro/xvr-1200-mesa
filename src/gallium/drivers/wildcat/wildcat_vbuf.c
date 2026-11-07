@@ -984,8 +984,15 @@ struct wildcat_vbuf_render {
    struct draw_stage *fallback_stage;
    struct draw_stage *native_stage;
 
-   /* True when the last emitted draw flipped y; the readback has to undo
-    * exactly what the draw did. */
+   /* True when the bound target's rows run top-first (resource row k is
+    * target row k), false when they are mirrored; every readback and push
+    * has to undo exactly what the draws did.  Each native draw and each
+    * divert sets it from the viewport they rasterise with; a bind that
+    * changes the colour resource sets it from the framebuffer's kind
+    * (wildcat_vbuf_fb_rows_top_first), because until a draw says otherwise
+    * the target holds what the window system or a clear put there.  It used
+    * to be the last native draw's alone, so a context's first divert read
+    * and pushed back mirrored. */
    bool last_flip_y;
 
    /* pipe->blit and per-draw conformance fallbacks may use the draw module to
@@ -2690,6 +2697,28 @@ wildcat_vbuf_fb_is_windowed_display(struct wildcat_vbuf_render *wvr,
       return false;
    return fb->width != sw || fb->height != sh ||
           (wvr->cs.x11_client && !wvr->cs.double_buffered);
+}
+
+/*
+ * last_flip_y for a framebuffer no draw has spoken for yet: whether its
+ * target's rows run top-first.  A window-system buffer's do -- st gives it a
+ * negative viewport y scale, and the glass behind a presentation target is
+ * top-first whoever filled it -- and an FBO's do not, its draws having a
+ * positive scale.  Judged by the colour resource itself, not by
+ * wildcat_vbuf_fb_is_offscreen, which calls every multiple-attachment
+ * framebuffer a presentation one: a display-class bind, softpipe's display
+ * target behind it (a render-node window, the adoption's test), or the
+ * window's private multisample attachment.
+ */
+static bool
+wildcat_vbuf_fb_rows_top_first(struct wildcat_vbuf_render *wvr,
+                               const struct pipe_framebuffer_state *fb)
+{
+   struct pipe_resource *color = fb->cbufs[0].texture;
+
+   return (color->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT)) ||
+          softpipe_resource(color)->dt != NULL ||
+          wildcat_vbuf_native_msaa_eligible(wvr, fb);
 }
 
 static bool
@@ -21014,6 +21043,18 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * that actually take one.
           */
          (void)wildcat_cs_flush(&wvr->cs);
+         /*
+          * The readbacks below and the push-back after the draw lay this
+          * draw's pixels into the target: the orientation is this draw's,
+          * exactly as a native draw sets it (wildcat_vbuf_draw_elements,
+          * wildcat_hwtl_draw).
+          * Before this, a context's first divert ahead of its first native
+          * draw used the initial `false` -- read back and pushed back
+          * mirrored, at the top of the glass, and every read after the next
+          * native draw then saw the clear colour where the pixels belonged
+          * (docs/12-buffers-and-presentation.md section 12.8.1).
+          */
+         wvr->last_flip_y = sp->draw->viewports[0].scale[1] < 0.0f;
 
          /*
           * The draw's rectangle, when its planes will be handed back
@@ -22420,6 +22461,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    const struct pipe_framebuffer_state *old_fb;
    struct pipe_resource *old_color = NULL, *new_color = NULL;
+   struct pipe_resource *prev_cbuf;
    bool old_offscreen, new_offscreen, eligible, keep_native, staged = true;
    bool new_msaa;
    unsigned new_msaa_samples;
@@ -22440,6 +22482,7 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    }
 
    old_fb = &wvr->softpipe->framebuffer;
+   prev_cbuf = old_fb->nr_cbufs ? old_fb->cbufs[0].texture : NULL;
    wildcat_cs_x11_update(&wvr->cs);
    wvr->x11_policy_valid = false;
    if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
@@ -22634,6 +22677,17 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    wvr->binding_framebuffer = true;
    wvr->fallback_set_framebuffer_state(pipe, fb);
    wvr->binding_framebuffer = false;
+
+   /*
+    * The last draw's orientation belongs to the outgoing colour buffer (the
+    * checkpoint and the staging above read that one with it).  The incoming
+    * one's pixels lie the way its own kind says until a draw into it says
+    * otherwise -- the reload below already pushes with it.  A rebind of the
+    * same buffer keeps what its draws established.
+    */
+   if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
+       fb->cbufs[0].texture != prev_cbuf)
+      wvr->last_flip_y = wildcat_vbuf_fb_rows_top_first(wvr, fb);
 
    /*
     * ADOPTING A RECYCLED WINDOW-SYSTEM BACK BUFFER.
