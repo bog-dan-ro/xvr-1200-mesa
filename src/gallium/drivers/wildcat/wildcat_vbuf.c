@@ -1456,6 +1456,34 @@ wildcat_draw_timing(void)
    return cached;
 }
 
+/*
+ * WILDCAT_DUMP_FS, read once.  Its readers sit on per-draw paths (the
+ * texture sync tests it for every draw), and an uncached
+ * debug_get_bool_option is a getenv() each time: 0.4% of Quake III's
+ * cycles (perf, 2026-11-07).
+ */
+static bool
+wildcat_dump_fs_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_DUMP_FS", false);
+   return cached;
+}
+
+/* WILDCAT_OFFSCREEN_DEPTH, read once; tested whenever an offscreen target
+ * with a depth attachment is checked for the native path. */
+static bool
+wildcat_offscreen_depth_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_OFFSCREEN_DEPTH", true);
+   return cached;
+}
+
 /* os_time_get_nano() under WILDCAT_DRAW_TIMING=1, else 0: an interval taken
  * between two of these then adds nothing. */
 static inline int64_t
@@ -2592,8 +2620,7 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
     * real Wayland games require this path.  Retain an environment opt-out for
     * fail-closed diagnosis without making the validated path opt-in.
     */
-   if (fb->zsbuf.texture && !debug_get_bool_option("WILDCAT_OFFSCREEN_DEPTH",
-                                                   true))
+   if (fb->zsbuf.texture && !wildcat_offscreen_depth_enabled())
       WC_OFFSCREEN_NO("it has a depth/stencil attachment");
    if (fb->cbufs[0].texture->nr_samples > 1 ||
        fb->cbufs[0].texture->nr_storage_samples > 1)
@@ -3649,7 +3676,7 @@ wildcat_vbuf_fs_uses_fog(const struct softpipe_context *sp)
     * its own gate here.
     */
    if (fog && sp->fs_variant->tokens &&
-       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+       wildcat_dump_fs_enabled()) {
       static bool dumped;
 
       if (!dumped) {
@@ -10615,7 +10642,7 @@ wildcat_vbuf_dump_rejected_fs(const struct sp_fragment_shader_variant *fs,
    static const void *dumped[64];
    static unsigned num_dumped;
 
-   if (!fs || !fs->tokens || !debug_get_bool_option("WILDCAT_DUMP_FS", false))
+   if (!fs || !fs->tokens || !wildcat_dump_fs_enabled())
       return;
    for (unsigned i = 0; i < num_dumped; i++)
       if (dumped[i] == fs)
@@ -10857,7 +10884,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
        * tokens read, and gating on the mask alone hid it.
        */
       if (mask && sp->fs_variant && sp->fs_variant->tokens &&
-          debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+          wildcat_dump_fs_enabled()) {
          static unsigned dumped_masks;
 
          if (mask < 32 && !(dumped_masks & (1u << mask))) {
@@ -11045,7 +11072,7 @@ wildcat_vbuf_sync_texture(struct wildcat_vbuf_render *wvr,
     * length key hid four of them on the first run.
     */
    if (sp->fs_variant->tokens &&
-       debug_get_bool_option("WILDCAT_DUMP_FS", false)) {
+       wildcat_dump_fs_enabled()) {
       static const char *const modes[] = { "GL_MODULATE", "GL_REPLACE",
                                            "GL_BLEND", "GL_ADD", "GL_DECAL",
                                            "GL_COMBINE" };
