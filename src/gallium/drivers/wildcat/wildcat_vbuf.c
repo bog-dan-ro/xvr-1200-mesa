@@ -24303,6 +24303,101 @@ wildcat_vbuf_install(struct pipe_context *context)
       n++;                                                                  \
    } while (0)
 
+/*
+ * The packed layout's triangle-list loop for power-of-two strides: every
+ * per-draw value in a local, and each stride a shift.  Quake III's arrays
+ * are all powers of two (positions 16 bytes apart, texcoords 8, colours 4),
+ * and in the general macro three mulx per vertex headed the loop's longest
+ * dependency chains -- the add after the position's held 13.5% of the
+ * function (perf annotate, 2026-11-07) -- while its struct fields were
+ * reloaded per vertex.  An RGBA8 colour moves as one aligned word instead of
+ * four bytes.  Writes nothing and returns false when a stride is not a power
+ * of two or the colour array is not word-aligned.
+ */
+#define WC_PACK_POW2_VERTEX(RESOLVE)                                        \
+   do {                                                                     \
+      int64_t v64 = (int64_t)(RESOLVE) + bias;                              \
+      size_t vi = v64 < 0 ? 0u : (size_t)v64;                               \
+      const uint8_t *cp;                                                    \
+      const float *pp;                                                      \
+      if (vi > max_index)                                                   \
+         vi = max_index;                                                    \
+      if (tex_base) {                                                       \
+         const float *tp = (const float *)(tex_base + (vi << tex_shift));   \
+         wildcat_pack_float(&o[0], tp[0]);                                  \
+         wildcat_pack_float(&o[1], tp[1]);                                  \
+      }                                                                     \
+      cp = col_base + (vi << col_shift);                                    \
+      if (!bgra) {                                                          \
+         memcpy(__builtin_assume_aligned(&o[base], 4),                      \
+                __builtin_assume_aligned(cp, 4), 4);                        \
+      } else {                                                              \
+         uint8_t *ob = (uint8_t *)&o[base];                                 \
+         ob[0] = cp[2]; ob[1] = cp[1]; ob[2] = cp[0]; ob[3] = cp[3];        \
+      }                                                                     \
+      pp = (const float *)(pos_base + (vi << pos_shift));                   \
+      wildcat_pack_float(&o[base + 1], pp[0]);                              \
+      wildcat_pack_float(&o[base + 2], pp[1]);                              \
+      if (!xy)                                                              \
+         wildcat_pack_float(&o[base + 3], z_zero ? 0.0f : pp[2]);           \
+      o += stride;                                                          \
+   } while (0)
+
+static bool
+wc_pack_packed_list_pow2(const struct wc_pack_fast *f, bool xy,
+                         uint32_t *packed, unsigned k0, unsigned k1)
+{
+   const uint8_t *const tex_base = f->tex_base;
+   const uint8_t *const col_base = f->col_base;
+   const uint8_t *const pos_base = f->pos_base;
+   const unsigned base = tex_base ? 2u : 0u;
+   const unsigned stride = base + (xy ? 3u : 4u);
+   const int64_t bias = f->bias;
+   const size_t max_index = f->max_index;
+   const bool bgra = f->col_mode != 1;
+   const bool z_zero = f->pos_2d;
+   unsigned tex_shift = 0, col_shift, pos_shift, k;
+   uint32_t *o = packed;
+
+   if ((tex_base && !util_is_power_of_two_nonzero(f->tex_stride)) ||
+       !util_is_power_of_two_nonzero(f->col_stride) || f->col_stride < 4u ||
+       ((uintptr_t)col_base & 3u) ||
+       !util_is_power_of_two_nonzero(f->pos_stride))
+      return false;
+   if (tex_base)
+      tex_shift = util_logbase2(f->tex_stride);
+   col_shift = util_logbase2(f->col_stride);
+   pos_shift = util_logbase2(f->pos_stride);
+
+   switch (f->index_size) {
+   case 0:
+      for (k = k0; k < k1; k++)
+         WC_PACK_POW2_VERTEX(k);
+      break;
+   case 1: {
+      const uint8_t *idx = f->idx;
+      for (k = k0; k < k1; k++)
+         WC_PACK_POW2_VERTEX(idx[k]);
+      break;
+   }
+   case 2: {
+      const uint16_t *idx = f->idx;
+      for (k = k0; k < k1; k++)
+         WC_PACK_POW2_VERTEX(idx[k]);
+      break;
+   }
+   default: {
+      const uint32_t *idx = f->idx;
+      for (k = k0; k < k1; k++)
+         WC_PACK_POW2_VERTEX(idx[k]);
+      break;
+   }
+   }
+   return true;
+}
+
+#undef WC_PACK_POW2_VERTEX
+
 static void
 wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
                               enum mesa_prim mode, uint32_t *packed,
@@ -24321,6 +24416,8 @@ wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
       const unsigned k0 = start + first_tri * 3u, k1 = k0 + ntris * 3u;
       unsigned k;
 
+      if (wc_pack_packed_list_pow2(f, xy, packed, k0, k1))
+         return;
       switch (f->index_size) {
       case 0:
          for (k = k0; k < k1; k++)
