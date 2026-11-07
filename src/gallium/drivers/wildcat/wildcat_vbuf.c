@@ -13378,7 +13378,7 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
 #define WC_SLOT(k) (&c[(unsigned)(k) * 4u])
 #define WC_HAVE(k) ((k) >= 0 && (unsigned)(k) < nvec4)
 
-   memset(out, 0, sizeof(*out));
+   wildcat_lighting_clear(out);
    *normal_mode = WC_LIT_N_RAW;
    if (sem->unsupported) {
       *why = "a lighting form outside ABI 1.44 (positional, spot, attenuated "
@@ -13740,7 +13740,10 @@ wildcat_vbuf_read_lighting(const struct wc_vs_semantics *sem,
          *why = "a lighting constant outside the constant buffer";
          return false;
       }
+      /* The only place a slot is taken: it starts cleared here, because
+       * `out` was cleared without its light slots (wildcat_lighting_clear). */
       lt = &out->lights[n++];
+      memset(lt, 0, sizeof(*lt));
       memcpy(lt->dir, WC_SLOT(pslot), sizeof(lt->dir));
       lt->positional = posl;
       if (WC_HAVE(sem->light_atten[i])) {
