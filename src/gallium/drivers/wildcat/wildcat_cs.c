@@ -1887,9 +1887,9 @@ wildcat_cs_set_lighting(struct wildcat_cs *cs,
    int prev = cs->lighting.prev_enabled;
 
    if (light)
-      cs->lighting = *light;
+      wildcat_lighting_copy(&cs->lighting, light);
    else
-      memset(&cs->lighting, 0, sizeof(cs->lighting));
+      wildcat_lighting_clear(&cs->lighting);
    /* prev_enabled is the emitter's persistent-register tracker, not state. */
    cs->lighting.prev_enabled = prev;
 }

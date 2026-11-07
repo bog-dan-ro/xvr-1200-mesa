@@ -7,13 +7,50 @@
 #define WILDCAT_CS_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #include "util/simple_mtx.h"
 
 #include <wildcat_drm.h>
 
 #include "wildcat_3d_client.h"
+
+/*
+ * A lighting state holds WC3C_MAX_LIGHTS (32) light slots, about 3 KiB, of
+ * which a draw uses `count`, and every reader stops at `count`:
+ * wc3c_emit_lighting_state_fogged, wildcat_cs_lit_complex and
+ * wildcat_vbuf_lighting_position_free.  Clearing and copying the whole
+ * struct on every lit draw was 5.6% of planet_asteroid_belt_bench's cycles
+ * (perf, 2026-11-07), so these two touch everything EXCEPT the slots past
+ * `count`; wildcat_vbuf_read_lighting clears each slot as it allocates it.
+ */
+#define WILDCAT_LIGHTING_TAIL                                          \
+   (offsetof(struct wc3c_lighting_state, lights) +                     \
+    sizeof(((const struct wc3c_lighting_state *)0)->lights))
+
+static inline void
+wildcat_lighting_clear(struct wc3c_lighting_state *l)
+{
+   memset(l, 0, offsetof(struct wc3c_lighting_state, lights));
+   memset((char *)l + WILDCAT_LIGHTING_TAIL, 0,
+          sizeof(*l) - WILDCAT_LIGHTING_TAIL);
+}
+
+static inline void
+wildcat_lighting_copy(struct wc3c_lighting_state *dst,
+                      const struct wc3c_lighting_state *src)
+{
+   const unsigned count = src->count < WC3C_MAX_LIGHTS ? src->count :
+                                                         WC3C_MAX_LIGHTS;
+
+   memcpy(dst, src, offsetof(struct wc3c_lighting_state, lights));
+   memcpy(dst->lights, src->lights, count * sizeof(src->lights[0]));
+   memcpy((char *)dst + WILDCAT_LIGHTING_TAIL,
+          (const char *)src + WILDCAT_LIGHTING_TAIL,
+          sizeof(*dst) - WILDCAT_LIGHTING_TAIL);
+}
 
 /*
  * Client command stream: the wildcat_3d_client.h emitter plus the GEM buffer
