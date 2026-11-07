@@ -1359,6 +1359,19 @@ static struct {
    int64_t swap_ns;
    int64_t finish_ns;
    int64_t pack_ns;
+   /*
+    * Handoff 03 stage A's census.  A packed-stream cache can reuse a draw's
+    * words only while they do not depend on the modelview.  The eye-space
+    * lighting form (an anisotropic modelview, a local viewer, a positional
+    * light beside them) packs MV-transformed normals and positions, so its
+    * words change whenever the object moves.  Source vertices of every
+    * draw the engine took, of those draws, and their pack time (measured
+    * only under WILDCAT_DRAW_TIMING=1).
+    */
+   uint64_t hwtl_verts;
+   unsigned hwtl_mv_draws;
+   uint64_t hwtl_mv_verts;
+   int64_t pack_mv_ns;
    int64_t outside_ns;
    int64_t last_frame_end;
    int64_t wall_ns_start;
@@ -1694,6 +1707,16 @@ static void wildcat_report_drops(void)
              100.0 * wildcat_drops.hwtl_probe_hits /
              (wildcat_drops.hwtl_probes + wildcat_drops.hwtl_probe_hits +
               wildcat_drops.hwtl_reads) : 0.0);
+   if (wildcat_drops.hwtl_mv_draws)
+      mesa_logw("wildcat: hardware T&L: %u draws (%llu of %llu source "
+                "vertices) packed in eye space, their words changing with "
+                "the modelview; %.2f of %.2f s packing them%s\n",
+                wildcat_drops.hwtl_mv_draws,
+                (unsigned long long)wildcat_drops.hwtl_mv_verts,
+                (unsigned long long)wildcat_drops.hwtl_verts,
+                wildcat_drops.pack_mv_ns / 1e9, wildcat_drops.pack_ns / 1e9,
+                wildcat_draw_timing() ? "" :
+                " (not measured: WILDCAT_DRAW_TIMING=1)");
    if (wildcat_drops.hwtl_fallbacks) {
       unsigned ri;
 
@@ -18424,6 +18447,11 @@ probed:
       }
       return true;
    }
+   wildcat_drops.hwtl_verts += draw_one->count;
+   if (lit_normal_mode >= WC_LIT_N_XFORM || pos_eye) {
+      wildcat_drops.hwtl_mv_draws++;
+      wildcat_drops.hwtl_mv_verts += draw_one->count;
+   }
 
    /* The constant-colour cases can be resolved once for the whole draw. */
    if (lit) {
@@ -19244,7 +19272,13 @@ probed:
             }
          }
       }
-      wildcat_drops.pack_ns += wildcat_draw_clock() - pack_t0;
+      {
+         const int64_t pack_dt = wildcat_draw_clock() - pack_t0;
+
+         wildcat_drops.pack_ns += pack_dt;
+         if (lit_normal_mode >= WC_LIT_N_XFORM || pos_eye)
+            wildcat_drops.pack_mv_ns += pack_dt;
+      }
 
       if (gen_class) {
          unsigned quads = gen_class == WC3C_CMD_PRIM_QUADS ? nverts / 4u :
