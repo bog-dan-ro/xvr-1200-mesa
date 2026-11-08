@@ -858,6 +858,16 @@ struct wildcat_vbuf_render {
     */
    bool glass_holder_hidden;
    bool glass_holder_exclusive;
+   /*
+    * glass_holder's shadow was filled from the glass after its last write
+    * (a checkpoint), so the glass may be overwritten.  Cleared by every
+    * write that sets the holder.  Only a scanout-sized window consults it:
+    * a windowed buffer is checkpointed at every switch away, a scanout-sized
+    * one only at a mid-frame switch to its sibling, so one left for an FBO
+    * first is saved by wildcat_vbuf_save_glass_holder before anything
+    * overwrites the glass.
+    */
+   bool glass_holder_saved;
 
    /* A true softpipe draw can make the backing store newer than the physical
     * target.  Keep that ownership explicit so later draws stay in softpipe
@@ -1329,6 +1339,8 @@ static struct {
    unsigned window_reload, window_reload_failed;
    /* The glass_holder resumed as native_color after an FBO excursion. */
    unsigned window_resume;
+   /* A scanout-sized glass_holder saved before its sibling overwrote it. */
+   unsigned window_holder_saves;
    int64_t push_ns;
    uint64_t push_pixels;
    unsigned untextured_draws;
@@ -1925,6 +1937,9 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.window_resume)
       mesa_logw("wildcat: window buffer resumed from the glass after an FBO: "
                 "%u\n", wildcat_drops.window_resume);
+   if (wildcat_drops.window_holder_saves)
+      mesa_logw("wildcat: fullscreen window buffer saved before its sibling "
+                "was reloaded: %u\n", wildcat_drops.window_holder_saves);
 }
 
 static inline struct wildcat_vbuf_render *
@@ -3039,6 +3054,7 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
       if (fb->cbufs[0].texture->bind &
           (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
          pipe_resource_reference(&wvr->glass_holder, fb->cbufs[0].texture);
+         wvr->glass_holder_saved = false;
          wvr->glass_holder_hidden = wvr->cs.hidden_draw;
          wvr->glass_holder_exclusive = wvr->cs.double_buffered ||
                                        wvr->cs.msaa_active;
@@ -22598,11 +22614,44 @@ wildcat_vbuf_invalidate_mismatched_scanout(
  *     buffer software_color here instead would be wrong:
  *     wildcat_vbuf_disp_note skips that resource, and the swap-time copy
  *     into the post-swap front would be lost.)
- *   - for a scanout-sized drawable, which the checkpoint does not save
- *     either: overwriting the glass there would lose the outgoing buffer.
+ * A scanout-sized window draws into the hidden image like any other until X
+ * grants it exclusive presentation (its first frame, or for good when it is
+ * obscured), and then it has the same one glass and the same defect: three of
+ * findings/phase7_dri/fullscreen_dbswitch_repro.c's nine checks failed.  It
+ * is checkpointed only at a mid-frame switch to its sibling
+ * (wildcat_vbuf_fullscreen_switch_saves), never at an FBO bind -- a
+ * whole-screen readback per render-to-texture pass -- so when it reaches its
+ * sibling through an FBO the glass still holds it unsaved, and
+ * wildcat_vbuf_save_glass_holder saves it before the reload, or a divert's
+ * push-back, overwrites the glass.  Exclusive windows (cs.double_buffered)
+ * are not windowed displays and never reach this.
  * The cost is one window-sized upload per mid-frame switch between the
- * window's buffers, even when the next operation is a full clear.
+ * window's buffers, even when the next operation is a full clear; for a
+ * scanout-sized one, about 23 ms of readback and 55 ms of upload at
+ * 1024x768.
  */
+static bool
+wildcat_vbuf_save_glass_holder(struct pipe_context *pipe,
+                               struct wildcat_vbuf_render *wvr,
+                               struct pipe_resource *incoming)
+{
+   struct pipe_resource *holder = wvr->glass_holder;
+
+   if (!holder || holder == incoming || wvr->glass_holder_saved)
+      return true;
+   /* Another drawable, or a holder drawn into another image: leave the
+    * glass alone rather than guess what it holds. */
+   if (holder->width0 != incoming->width0 ||
+       holder->height0 != incoming->height0 ||
+       wvr->glass_holder_exclusive ||
+       wvr->cs.hidden_draw != wvr->glass_holder_hidden)
+      return false;
+   wildcat_vbuf_freshen_resource(pipe, wvr, holder, 0, 0);
+   wvr->glass_holder_saved = true;
+   wildcat_drops.window_holder_saves++;
+   return true;
+}
+
 static void
 wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
                                     struct wildcat_vbuf_render *wvr)
@@ -22635,11 +22684,16 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    }
    if (first || boundary || wvr->software_render ||
        color == wvr->native_color || color == wvr->glass_holder ||
-       color == wvr->software_color ||
        !wvr->cs.hidden_draw ||
        !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
-       (color->width0 == sw && color->height0 == sh) ||
        !wildcat_vbuf_pushback_eligible(wvr))
+      return;
+   /* Before the glass is overwritten -- here, or by the divert that reloads
+    * a software-owned buffer lazily. */
+   if (color->width0 == sw && color->height0 == sh &&
+       !wildcat_vbuf_save_glass_holder(pipe, wvr, color))
+      return;
+   if (color == wvr->software_color)
       return;
    /* The shadow is the buffer's content; a clear it is still owed is part
     * of that content. */
@@ -22655,6 +22709,26 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
       mesa_logw("wildcat: reloaded the incoming window buffer %p (%ux%u) "
                 "onto the glass: %s\n", (void *)color, fb->width, fb->height,
                 wvr->native_color == color ? "native" : "FAILED");
+}
+
+/*
+ * The checkpoint for a scanout-sized window: only a mid-frame switch to a
+ * sibling of the same size while it draws into the hidden image -- the
+ * switch wildcat_vbuf_reload_incoming_window will follow with a reload.  Not
+ * at the first bind after a swap (the loop's own rebinds), not exclusive.
+ */
+static bool
+wildcat_vbuf_fullscreen_switch_saves(const struct wildcat_vbuf_render *wvr,
+                                     const struct pipe_framebuffer_state *fb)
+{
+   const struct pipe_resource *in = fb->cbufs[0].texture;
+
+   return in && wvr->display_bound && !wvr->display_frame_boundary &&
+          (in->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
+          in->width0 == wvr->native_color->width0 &&
+          in->height0 == wvr->native_color->height0 &&
+          wvr->cs.hidden_draw && !wvr->cs.double_buffered &&
+          !wvr->cs.msaa_active;
 }
 
 static void
@@ -22721,8 +22795,12 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
 
       if (wildcat_screen_scanout(wvr->screen, &ck_w, &ck_h) &&
           (wvr->native_color->width0 != ck_w ||
-           wvr->native_color->height0 != ck_h))
+           wvr->native_color->height0 != ck_h ||
+           wildcat_vbuf_fullscreen_switch_saves(wvr, fb))) {
          wildcat_vbuf_freshen_resource(pipe, wvr, wvr->native_color, 0, 0);
+         if (wvr->native_color == wvr->glass_holder)
+            wvr->glass_holder_saved = true;
+      }
    }
    /* Native-MS eligibility compares against the live scanout, so invalidate a
     * mismatched cached mode before that comparison rather than afterwards. */
