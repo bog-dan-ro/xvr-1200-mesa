@@ -841,9 +841,20 @@ struct wildcat_vbuf_render {
     * held before.  Set with native_color for a display buffer; dropped
     * whenever that buffer's shadow becomes newer than the glass (the same
     * points that drop native_color).  wildcat_vbuf_reload_incoming_window
-    * skips its upload for this buffer.  Referenced.
+    * resumes this buffer as native_color instead of uploading it.
+    * Referenced.
     */
    struct pipe_resource *glass_holder;
+   /*
+    * How glass_holder was being drawn when it became the holder: into the
+    * hidden image (ABI 1.55) or not, and as the exclusive double-buffered
+    * owner or not.  An FBO bind drops both, and only a hidden or
+    * single-buffered window is drawn into the same image again on return;
+    * the exclusive owner's back can be the image the release puts on the
+    * display.
+    */
+   bool glass_holder_hidden;
+   bool glass_holder_exclusive;
 
    /* A true softpipe draw can make the backing store newer than the physical
     * target.  Keep that ownership explicit so later draws stay in softpipe
@@ -1307,6 +1318,8 @@ static struct {
    /* The incoming window buffer put back on the glass at a mid-frame
     * draw-buffer switch (wildcat_vbuf_reload_incoming_window). */
    unsigned window_reload, window_reload_failed;
+   /* The glass_holder resumed as native_color after an FBO excursion. */
+   unsigned window_resume;
    int64_t push_ns;
    uint64_t push_pixels;
    unsigned untextured_draws;
@@ -1900,6 +1913,9 @@ static void wildcat_report_drops(void)
                 "draw-buffer switch: %u (%u failed)\n",
                 wildcat_drops.window_reload,
                 wildcat_drops.window_reload_failed);
+   if (wildcat_drops.window_resume)
+      mesa_logw("wildcat: window buffer resumed from the glass after an FBO: "
+                "%u\n", wildcat_drops.window_resume);
 }
 
 static inline struct wildcat_vbuf_render *
@@ -2992,8 +3008,12 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
    if (fb->nr_cbufs && fb->cbufs[0].texture) {
       pipe_resource_reference(&wvr->native_color, fb->cbufs[0].texture);
       if (fb->cbufs[0].texture->bind &
-          (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET))
+          (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
          pipe_resource_reference(&wvr->glass_holder, fb->cbufs[0].texture);
+         wvr->glass_holder_hidden = wvr->cs.hidden_draw;
+         wvr->glass_holder_exclusive = wvr->cs.double_buffered ||
+                                       wvr->cs.msaa_active;
+      }
       if (wvr->software_color == fb->cbufs[0].texture)
          pipe_resource_reference(&wvr->software_color, NULL);
    }
@@ -22526,7 +22546,19 @@ wildcat_vbuf_invalidate_mismatched_scanout(
  *     buffer took its 200 iterations from 5.4 s to 8.1 s;
  *   - for the glass_holder, which is still on the glass: a mid-frame return
  *     from an FBO excursion to the same window buffer.  The FBO drew into
- *     the offscreen target;
+ *     the offscreen target.  That buffer is RESUMED as native_color instead
+ *     (below), because the FBO's native clear or draw took native_color
+ *     away and the read plan fills only native_color from the glass.  A
+ *     windowed buffer's shadow was checkpointed when the FBO was bound, so
+ *     there that only saves reading the shadow; a scanout-sized one is never
+ *     checkpointed, and its reads, its divert and the swap's window-system
+ *     copy all took a stale shadow -- and the divert's whole-buffer push-back
+ *     put it on the glass (findings/phase7_dri/fbo_return_shadow_repro.c).
+ *     Only when the window draws into the image it drew into before: an FBO
+ *     bind releases the hidden image and exclusive double buffering, a
+ *     hidden or single-buffered window gets the same image back, but the
+ *     exclusive owner's release puts IMAGE0 on the display and the return
+ *     draws into IMAGE1, which holds its back only on alternate frames;
  *   - when the incoming buffer is software_color: the divert and its
  *     whole push-back already reload it lazily.  (Marking the incoming
  *     buffer software_color here instead would be wrong:
@@ -22554,6 +22586,19 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    wvr->display_bound = true;
    wvr->display_frame_boundary = false;
    color = fb->cbufs[0].texture;
+   if (!first && !boundary && !wvr->software_render &&
+       color == wvr->glass_holder && color != wvr->native_color &&
+       color != wvr->software_color && !wvr->glass_holder_exclusive &&
+       !wvr->cs.double_buffered && !wvr->cs.msaa_active &&
+       wvr->cs.hidden_draw == wvr->glass_holder_hidden) {
+      wildcat_vbuf_mark_native_color(wvr);
+      wildcat_drops.window_resume++;
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: resumed the window buffer %p (%ux%u) the glass "
+                   "still holds as native\n", (void *)color, fb->width,
+                   fb->height);
+      return;
+   }
    if (first || boundary || wvr->software_render ||
        color == wvr->native_color || color == wvr->glass_holder ||
        color == wvr->software_color ||
