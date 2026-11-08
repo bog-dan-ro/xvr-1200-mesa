@@ -1262,6 +1262,9 @@ static struct {
     * gate had armed it.  See wildcat_vbuf_fragment_state; must stay zero. */
    unsigned soft_fog_declined;
    unsigned soft_blend_equation;
+   /* An RGB blend factor on its own side (NV_blend_square), which the
+    * hardware blends as ONE. */
+   unsigned soft_blend_square;
    /*
     * A two-sampler fragment program this driver cannot express.  Painting it
     * untextured -- which is what happened before -- is silently WRONG, not
@@ -1554,6 +1557,7 @@ static void wildcat_report_drops(void)
        !wildcat_drops.soft_stencil && !wildcat_drops.soft_poly_stipple &&
        !wildcat_drops.soft_second_color && !wildcat_drops.soft_fog &&
        !wildcat_drops.soft_fog_declined && !wildcat_drops.soft_blend_equation &&
+       !wildcat_drops.soft_blend_square &&
        !wildcat_drops.soft_texture_program &&
        !wildcat_drops.soft_bitmap_fragment &&
        !wildcat_drops.soft_shader_depth &&
@@ -1834,6 +1838,7 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.soft_logicop || wildcat_drops.soft_stencil ||
        wildcat_drops.soft_poly_stipple || wildcat_drops.soft_second_color ||
        wildcat_drops.soft_fog || wildcat_drops.soft_blend_equation ||
+       wildcat_drops.soft_blend_square ||
        wildcat_drops.soft_texture_program ||
        wildcat_drops.soft_bitmap_fragment ||
        wildcat_drops.soft_cube_mipmap ||
@@ -1848,7 +1853,7 @@ static void wildcat_report_drops(void)
        wildcat_drops.soft_fog_declined)
       mesa_logw("wildcat: diverted to softpipe: logicop=%u stencil=%u "
                 "poly-stipple=%u second-color=%u fog=%u blend-equation=%u "
-                "texture-program=%u bitmap-fragment=%u "
+                "blend-square=%u texture-program=%u bitmap-fragment=%u "
                 "cube-mipmap=%u two-unit-mipmap=%u "
                 "3d-mipmap=%u cube-mirror=%u lod-bias=%u "
                 "shader-depth=%u depth-sampler=%u stencil-depth-equal=%u "
@@ -1860,6 +1865,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.soft_second_color,
                 wildcat_drops.soft_fog,
                 wildcat_drops.soft_blend_equation,
+                wildcat_drops.soft_blend_square,
                 wildcat_drops.soft_texture_program,
                 wildcat_drops.soft_bitmap_fragment,
                 wildcat_drops.soft_cube_mipmap,
@@ -3634,6 +3640,26 @@ wildcat_vbuf_blend_factor(unsigned factor, bool alpha, bool allow_constant,
        * expose. */
       return false;
    }
+}
+
+/*
+ * NV_blend_square: a colour factor on its own side.  On the RGB channels each
+ * of the four blends as ONE natively -- source SRC_COLOR and INV_SRC_COLOR
+ * give the source, destination DST_COLOR and INV_DST_COLOR give the
+ * destination -- while on the alpha channel all four are exact (measured,
+ * findings/phase7_dri/blend_square_repro.c, both modes).  The vendor, GL 1.3,
+ * never advertised the extension, so it never sent these selectors there; Mesa
+ * accepts the enums on either side regardless.  See
+ * findings/final_push/fbo_groups_2026-11-07.md section 2.1 and
+ * docs/10-fragment-pipeline.md section 10.8.2.
+ */
+static bool
+wildcat_vbuf_blend_square_rgb(const struct pipe_rt_blend_state *rt)
+{
+   return rt->rgb_src_factor == PIPE_BLENDFACTOR_SRC_COLOR ||
+          rt->rgb_src_factor == PIPE_BLENDFACTOR_INV_SRC_COLOR ||
+          rt->rgb_dst_factor == PIPE_BLENDFACTOR_DST_COLOR ||
+          rt->rgb_dst_factor == PIPE_BLENDFACTOR_INV_DST_COLOR;
 }
 
 /*
@@ -5452,6 +5478,13 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
          state->blend_func = rt->rgb_func;
          bool constant = wvr->cs.blend_constant_supported;
 
+         /* wildcat_draw_vbo() diverts this; refuse rather than blend wrong
+          * if any path reaches here with it. */
+         if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
+             wildcat_vbuf_blend_square_rgb(rt))
+            return wildcat_vbuf_fragment_unsupported(wvr,
+               "an RGB blend factor on its own side (NV_blend_square) "
+               "blends as ONE");
          if (state->blend_func <= PIPE_BLEND_REVERSE_SUBTRACT &&
              (!wildcat_vbuf_blend_factor(rt->rgb_src_factor, false, constant,
                                         &state->src_rgb) ||
@@ -20692,6 +20725,19 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool blend_equation_split = blend && blend->rt[0].blend_enable &&
                                   blend->rt[0].rgb_func !=
                                      blend->rt[0].alpha_func;
+      /*
+       * An RGB colour factor on its own side blends as ONE natively
+       * (wildcat_vbuf_blend_square_rgb()).  MIN and MAX ignore the factors, a
+       * logic op replaces blending, and an all-masked write is the depth-only
+       * quad whose blend wildcat_vbuf_fragment_state() substitutes, so none
+       * of those needs software.
+       */
+      bool blend_square = blend && blend->rt[0].blend_enable &&
+                          !blend->logicop_enable &&
+                          (blend->rt[0].colormask & PIPE_MASK_RGBA) &&
+                          blend->rt[0].rgb_func <=
+                             PIPE_BLEND_REVERSE_SUBTRACT &&
+                          wildcat_vbuf_blend_square_rgb(&blend->rt[0]);
       bool samples_depth;
       bool shader_writes_depth, shader_writes_stencil;
       bool stencil_depth_equal;
@@ -20906,7 +20952,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       other_divert = fb->nr_cbufs != 1 || hidden_unavailable ||
                      logicop || stencil ||
                      poly_stipple || second_color ||
-                     blend_equation_split || texture_program ||
+                     blend_equation_split || blend_square ||
+                     texture_program ||
                      bitmap_fragment || cube_mipmap ||
                      two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
                      wide_sampler || float_target ||
@@ -21003,6 +21050,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          }
          if (blend_equation_split)
             wildcat_drops.soft_blend_equation++;
+         if (blend_square)
+            wildcat_drops.soft_blend_square++;
          if (shader_writes_depth)
             wildcat_drops.soft_shader_depth++;
          if (samples_depth)
