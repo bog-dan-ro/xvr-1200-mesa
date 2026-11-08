@@ -808,6 +808,10 @@ struct wildcat_vbuf_render {
    /* An RGB-only target does not store alpha, so alpha can carry bitmap
     * coverage even when the saved raster colour has alpha zero. */
    bool bitmap_alpha_carrier;
+   /* Set by each native draw path just before wildcat_vbuf_fragment_state():
+    * the Cougar would make this bitmap's raster alpha 0.  See the blend
+    * override there. */
+   bool bitmap_zero_alpha;
    struct wc_pack_fast pack_fast_state;
    /* softpipe dirty bits held back while draws go native; see
     * wildcat_sp_update_derived_native. */
@@ -5202,6 +5206,20 @@ wildcat_vbuf_msaa_control(struct wildcat_vbuf_render *wvr)
    return wildcat_cs_set_msaa_control(&wvr->cs, control) == 0;
 }
 
+/*
+ * Does the Cougar turn this vertex alpha into 0?  It truncates to 8 bits:
+ * measured with findings/phase7_dri/bitmap_alpha_repro.c on an RGBA8 FBO, a
+ * bitmap in alpha 0.003921 drew nothing, while 0.003922, the float nearest
+ * 1/255, and 0.0078 drew and stored 01, 0.008 stored 02, and 0.5 stores 7f
+ * where softpipe rounds to 80.  So every float below the one nearest 1/255
+ * is 0 to the alpha test.  A NaN answers no, which keeps the plain path.
+ */
+static inline bool
+wildcat_vbuf_alpha_truncates_to_zero(float a)
+{
+   return a < 1.0f / 255.0f;
+}
+
 static bool
 wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
                             struct wc3c_fragment_state *state)
@@ -5217,7 +5235,8 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       util_format_has_alpha(fb->cbufs[0].texture->format);
    float alpha_ref;
 
-   wvr->bitmap_alpha_carrier = wvr->bitmap_mask && !have_alpha;
+   wvr->bitmap_alpha_carrier = wvr->bitmap_mask &&
+                               (!have_alpha || wvr->bitmap_zero_alpha);
    memset(state, 0, sizeof(*state));
    /*
     * MSCTRL is composed before this function is called.  Alpha-to-coverage
@@ -5509,6 +5528,28 @@ wildcat_vbuf_fragment_state(struct wildcat_vbuf_render *wvr,
       }
    }
 
+   /*
+    * A bitmap whose raster alpha the Cougar makes 0, on a target that keeps
+    * alpha.  The mask reaches the alpha test as coverage x vertex alpha, so
+    * alpha 0 would discard every set bit: nothing at all was drawn (Piglit
+    * fbo-scissor-bitmap, findings/phase7_dri/bitmap_alpha_repro.c).  One
+    * compare cannot both discard the clear bits and store alpha 0, so split
+    * the jobs.  The vertex alpha carries the coverage alone, as on an RGB
+    * target, and the alpha test discards the clear bits.  The blender then
+    * stores what is left: RGB as the source, alpha 0.  GL rounds, so for
+    * alpha in [0.5/255, 1/255) it stores 1, which is the same one-step
+    * truncation the plain path shows at 0.5 (7f against 80).  Not over the
+    * depth-only quad's own blend (a colour mask of nothing).
+    */
+   if (wvr->bitmap_mask && have_alpha && wvr->bitmap_zero_alpha &&
+       !state->blend) {
+      state->blend = 1;
+      state->blend_func = PIPE_BLEND_ADD;
+      state->src_rgb = WC3C_BLEND_ONE;
+      state->dst_rgb = WC3C_BLEND_ZERO;
+      state->src_alpha = WC3C_BLEND_ZERO;
+      state->dst_alpha = WC3C_BLEND_ZERO;
+   }
    if (state->blend && !wvr->cs.blend_supported)
       return wildcat_vbuf_fragment_unsupported(wvr,
          "the kernel has no ABI 1.6 blend feature");
@@ -11305,6 +11346,17 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    wvr->last_flip_y = flip_y;
    if (!wildcat_vbuf_msaa_control(wvr))
       return;
+   /* st draws a bitmap as one quad of four equal colours (st_draw_quad), so
+    * its first vertex speaks for the batch. */
+   wvr->bitmap_zero_alpha = false;
+   if (wvr->bitmap_mask && nr_indices) {
+      const float *v = (const float *)(
+         (const uint8_t *)wvr->vertex_buffer +
+         (size_t)indices[0] * wvr->vertex_size);
+
+      wvr->bitmap_zero_alpha = wildcat_vbuf_alpha_truncates_to_zero(
+         wvr->have_color ? v[7] : wvr->flat_color[3]);
+   }
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y, NULL))
@@ -18434,6 +18486,29 @@ probed:
                              wvr->fog_modelview) : NULL);
    if (!wildcat_vbuf_msaa_control(wvr))
       return true;
+   /* The bitmap's raster alpha, from its first vertex as the packer below
+    * will read it; st_draw_quad gives all four the same colour. */
+   wvr->bitmap_zero_alpha = false;
+   if (wvr->bitmap_mask && !lit && draw_one->count) {
+      float a = 1.0f;
+
+      if (col_slot < 0) {
+         a = wvr->flat_color[3];
+      } else if (!col.linear) {
+         a = col.bias[3];
+      } else if (col.present) {
+         const unsigned vi = MIN2(wc_hwtl_resolve(info, idx, draw_one->start,
+                                                  draw_one->index_bias, 0),
+                                  max_index);
+         float in[4], v[4];
+
+         if (wc_hwtl_fetch(&col_attr, vi, in)) {
+            wc_hwtl_apply(&col, in, v);
+            a = v[3];
+         }
+      }
+      wvr->bitmap_zero_alpha = wildcat_vbuf_alpha_truncates_to_zero(a);
+   }
    if (!wildcat_vbuf_fragment_state(wvr, &fragment))
       return true;
    if (!wildcat_vbuf_scissor(wvr, &fragment, &map, flip_y, vp))
