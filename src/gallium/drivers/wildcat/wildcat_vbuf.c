@@ -42,13 +42,16 @@
  * instead of cancelling, and the hardware viewport packet never has to leave its
  * proved full-surface form.
  *
- * The y sign has to follow the framebuffer orientation.  st/mesa gives a window
- * framebuffer a negative viewport y scale, because GL's origin is bottom-left
- * while that buffer's row 0 is the top of the display; an FBO gets a positive
- * one, because a texture's row 0 *is* GL's bottom.  Undoing whichever the client
- * used recovers clip-space y, and hardware +y NDC reaches the top of the screen
- * (proved by the recorded triangle, whose +0.8 apex appeared near the top of
- * IMAGE0).  So clip +y is up on screen either way, which is what GL means.
+ * Which of the two y forms a draw takes follows the framebuffer's kind
+ * (wildcat_vbuf_draw_rows_top_first): a window's row 0 is the top of the
+ * display, an FBO's -- a texture's -- is GL's bottom.  st/mesa usually says the
+ * same through the sign of the viewport y scale, negative for a window and
+ * positive for an FBO, but not always: GL_UPPER_LEFT (ARB_clip_control) negates
+ * it once more, and st's glDrawPixels quad is drawn with an inverted viewport
+ * into any framebuffer.  Both forms take the viewport as it is, so a draw
+ * reaches the rows GL put it on whatever its sign, and hardware +y NDC reaches
+ * the top of the screen (proved by the recorded triangle, whose +0.8 apex
+ * appeared near the top of IMAGE0).
  */
 
 #include <limits.h>
@@ -1009,6 +1012,12 @@ struct wildcat_vbuf_render {
     * to be the last native draw's alone, so a context's first divert read
     * and pushed back mirrored. */
    bool last_flip_y;
+   /* The bound framebuffer's row order, decided at its bind
+    * (wildcat_vbuf_fb_rows_top_first): known when it has a colour buffer to
+    * judge by, and then whether its rows run top-first.  Every draw lays its
+    * rows by it (wildcat_vbuf_draw_rows_top_first). */
+   bool fb_rows_known;
+   bool fb_rows_top_first;
 
    /* pipe->blit and per-draw conformance fallbacks may use the draw module to
     * render into software resources.  Those draws must stay on softpipe: the
@@ -2745,6 +2754,26 @@ wildcat_vbuf_fb_rows_top_first(struct wildcat_vbuf_render *wvr,
    return (color->bind & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT)) ||
           softpipe_resource(color)->dt != NULL ||
           wildcat_vbuf_native_msaa_eligible(wvr, fb);
+}
+
+/*
+ * Whether a draw lays its rows top-first on the target: the framebuffer's
+ * kind, not the sign of the viewport's y scale.  Gallium's rows are memory
+ * rows whichever way the viewport points, so the kind alone says where they
+ * belong, and the vertex, scissor and culling forms are written for either
+ * sign.  The sign used to decide, and it is the kind's except where st flips
+ * it on purpose: under GL_UPPER_LEFT a window's draws were laid upside down on
+ * the glass while reads, mapped the same way, agreed with them; and st's
+ * glDrawPixels quad (an inverted viewport into any framebuffer) laid an FBO's
+ * rows the other way round from its other draws
+ * (findings/phase7_dri/clip_control_origin_repro.c).  A framebuffer with no
+ * colour buffer has no kind to judge by and keeps the viewport's word.
+ */
+static inline bool
+wildcat_vbuf_draw_rows_top_first(const struct wildcat_vbuf_render *wvr,
+                                 const struct pipe_viewport_state *vp)
+{
+   return wvr->fb_rows_known ? wvr->fb_rows_top_first : vp->scale[1] < 0.0f;
 }
 
 static bool
@@ -4872,9 +4901,10 @@ wildcat_vbuf_fragment_unsupported(struct wildcat_vbuf_render *wvr,
  *
  * pipe_scissor_state arrives already in framebuffer space with maxx/maxy
  * exclusive: st_atom_scissor.c:89-93 does the GL-to-framebuffer flip itself,
- * under exactly the condition that makes viewports[0].scale[1] negative.  So
- * `flip_y` here is the same flag the vertex packer uses, and applying it twice
- * -- or not at all -- is the way to get this subtly wrong.
+ * for a window-system framebuffer -- the kind wildcat_vbuf_draw_rows_top_first
+ * reads, and not the viewport sign, which GL_UPPER_LEFT turns.  So `flip_y`
+ * here is the same flag the vertex packer uses, and applying it twice -- or
+ * not at all -- is the way to get this subtly wrong.
  *
  * Returns false for an empty rectangle, which must drop the draw rather than
  * arm an inverted region.
@@ -11360,9 +11390,10 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
    inv_map_width = 1.0f / (float)map.map_width;
    inv_map_height = 1.0f / (float)map.map_height;
    y_bias = (float)map.y_off;
-   /* A negative viewport y scale is st/mesa saying the framebuffer's row 0 is
-    * the top of the display; see the file comment. */
-   flip_y = wvr->softpipe->draw->viewports[0].scale[1] < 0.0f;
+   /* Whether the framebuffer's row 0 is the top of the display; see the file
+    * comment. */
+   flip_y = wildcat_vbuf_draw_rows_top_first(
+      wvr, &wvr->softpipe->draw->viewports[0]);
    wvr->last_flip_y = flip_y;
    if (!wildcat_vbuf_msaa_control(wvr))
       return;
@@ -18347,7 +18378,7 @@ probed:
    target_width = map.target_width;
    target_height = map.target_height;
    vp = &draw->viewports[0];
-   flip_y = vp->scale[1] < 0.0f;
+   flip_y = wildcat_vbuf_draw_rows_top_first(wvr, vp);
    wvr->last_flip_y = flip_y;
    /*
     * The engine clips to its guard band and wildcat_vbuf_scissor cuts at the
@@ -18442,11 +18473,13 @@ probed:
    }
 
    /*
-    * Culling.  The hardware's device space is bottom-origin, which is GL's
-    * window space, while rast->front_ccw is expressed in Gallium's framebuffer
-    * space -- st flips it for a Y_0_BOTTOM target, which is the same condition
-    * that makes the viewport y scale positive.  Undoing that recovers
-    * glFrontFace, which is what the hardware wants.
+    * Culling.  The hardware's device space is bottom-origin, while
+    * rast->front_ccw is expressed in Gallium's framebuffer space -- which st
+    * flips for a Y_0_BOTTOM target and again for GL_UPPER_LEFT, exactly as it
+    * flips the viewport.  What the hardware needs is the winding after the
+    * rows are laid onto it, and that is the same row order the positions take
+    * (flip_y): a top-first layout reverses Gallium's y and keeps
+    * rast->front_ccw, a bottom-first one does not.
     */
    /* Culling applies to polygons only: GL draws points and lines whatever
     * glCullFace says. */
@@ -21198,7 +21231,8 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
           * native draw then saw the clear colour where the pixels belonged
           * (docs/12-buffers-and-presentation.md section 12.8.1).
           */
-         wvr->last_flip_y = sp->draw->viewports[0].scale[1] < 0.0f;
+         wvr->last_flip_y = wildcat_vbuf_draw_rows_top_first(
+            wvr, &sp->draw->viewports[0]);
 
          /*
           * The draw's rectangle, when its planes will be handed back
@@ -22854,9 +22888,11 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
     * otherwise -- the reload below already pushes with it.  A rebind of the
     * same buffer keeps what its draws established.
     */
-   if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
-       fb->cbufs[0].texture != prev_cbuf)
-      wvr->last_flip_y = wildcat_vbuf_fb_rows_top_first(wvr, fb);
+   wvr->fb_rows_known = fb && fb->nr_cbufs && fb->cbufs[0].texture;
+   wvr->fb_rows_top_first = wvr->fb_rows_known &&
+                            wildcat_vbuf_fb_rows_top_first(wvr, fb);
+   if (wvr->fb_rows_known && fb->cbufs[0].texture != prev_cbuf)
+      wvr->last_flip_y = wvr->fb_rows_top_first;
 
    /*
     * ADOPTING A RECYCLED WINDOW-SYSTEM BACK BUFFER.
