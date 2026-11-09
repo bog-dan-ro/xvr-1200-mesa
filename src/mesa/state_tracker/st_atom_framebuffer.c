@@ -104,6 +104,14 @@ framebuffer_quantize_num_samples(struct st_context *st, unsigned num_samples)
    return quantized_samples;
 }
 
+/* The optional Wildcat hook (see st_ReadPixels for the read side): a
+ * double-buffered window's front and back resources.  A pipe_resource does not
+ * say which of a window's buffers it is, and Wildcat routes the two to
+ * different scanout images while the window owns the display. */
+extern void
+wildcat_window_buffers_hint(struct pipe_context *, struct pipe_resource *,
+                            struct pipe_resource *) __attribute__((weak));
+
 /**
  * Update framebuffer state (color, depth, stencil, etc. buffers)
  */
@@ -212,6 +220,18 @@ st_update_framebuffer_state( struct st_context *st )
       assert(framebuffer.zsbuf.texture->bind & PIPE_BIND_DEPTH_STENCIL);
    }
 #endif
+
+   if (wildcat_window_buffers_hint && fb->Name == 0) {
+      struct pipe_resource *front = NULL, *back = NULL;
+
+      if (fb->Visual.doubleBufferMode) {
+         rb = fb->Attachment[BUFFER_FRONT_LEFT].Renderbuffer;
+         front = rb ? rb->texture : NULL;
+         rb = fb->Attachment[BUFFER_BACK_LEFT].Renderbuffer;
+         back = rb ? rb->texture : NULL;
+      }
+      wildcat_window_buffers_hint(st->pipe, front, back);
+   }
 
    cso_set_framebuffer(st->cso_context, &framebuffer);
 

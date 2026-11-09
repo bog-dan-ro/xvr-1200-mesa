@@ -129,6 +129,14 @@ wildcat_vbuf_from_pipe(struct pipe_context *pipe);
 struct pipe_resource *
 wildcat_front_read_hint(struct pipe_context *pipe,
                         struct pipe_resource *resource);
+void
+wildcat_window_buffers_hint(struct pipe_context *pipe,
+                            struct pipe_resource *front,
+                            struct pipe_resource *back);
+
+/* The exclusive window's two buffers; see wildcat_vbuf_render::win_buf. */
+enum { WC_WIN_FRONT = 0, WC_WIN_BACK = 1 };
+enum { WC_WIN_UNDEFINED = 0, WC_WIN_IMAGE, WC_WIN_SHADOW };
 bool
 wildcat_copy_depth_pixels(struct pipe_context *pipe,
                           const struct pipe_blit_info *info);
@@ -862,6 +870,25 @@ struct wildcat_vbuf_render {
     * holder is in the drawn image only until the next swap. */
    uint64_t glass_holder_serial;
    /*
+    * THE EXCLUSIVE WINDOW'S TWO BUFFERS (ABI 1.112).
+    *
+    * win_buf[WC_WIN_FRONT] and win_buf[WC_WIN_BACK] are the bound window's
+    * GL_FRONT_LEFT and GL_BACK_LEFT resources, from st
+    * (wildcat_window_buffers_hint).  While the window is the exclusive
+    * double-buffered owner each one lives in its own IMAGE -- the front in
+    * the displayed image, the back in the drawn one -- so unlike the one-glass
+    * model a switch between them neither saves the outgoing buffer nor loses
+    * it.  win_state says where each buffer's content is:
+    *   WC_WIN_IMAGE      its IMAGE holds it (the shadow may be stale);
+    *   WC_WIN_SHADOW     software wrote its shadow after that;
+    *   WC_WIN_UNDEFINED  neither matters (a back after a swap).
+    * A swap leaves the front in the displayed image -- the frame just
+    * presented, which is what GL says the front holds -- and the back
+    * undefined.  Referenced.
+    */
+   struct pipe_resource *win_buf[2];
+   uint8_t win_state[2];
+   /*
     * glass_holder's shadow was filled from the glass after its last write
     * (a checkpoint), so the glass may be overwritten.  Cleared by every
     * write that sets the holder.  Only a scanout-sized window consults it:
@@ -1274,6 +1301,9 @@ static struct {
    unsigned hw_stencil_copies;
    unsigned hw_stencil_drawpixels;
    unsigned hw_front_reads;
+   /* ABI 1.112: reads of the exclusive window's back while its front is
+    * bound (READBACK_BACK). */
+   unsigned hw_back_reads;
    /*
     * The GL 1.3 conformance gate in wildcat_draw_vbo() diverts a draw to
     * softpipe for one of six reasons.  It is counted per reason because the
@@ -1344,6 +1374,10 @@ static struct {
    unsigned window_resume;
    /* The same for the exclusive double-buffered owner (ABI 1.111). */
    unsigned exclusive_resume;
+   /* ABI 1.112: an exclusive window buffer bound again with its IMAGE still
+    * holding it (resumed), or with a newer shadow pushed back first. */
+   unsigned exclusive_window_resume;
+   unsigned exclusive_window_reload, exclusive_window_reload_failed;
    /* A scanout-sized glass_holder saved before its sibling overwrote it. */
    unsigned window_holder_saves;
    int64_t push_ns;
@@ -1945,6 +1979,16 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.exclusive_resume)
       mesa_logw("wildcat: exclusive window buffer resumed from its image "
                 "after an FBO: %u\n", wildcat_drops.exclusive_resume);
+   if (wildcat_drops.exclusive_window_resume ||
+       wildcat_drops.exclusive_window_reload ||
+       wildcat_drops.exclusive_window_reload_failed ||
+       wildcat_drops.hw_back_reads)
+      mesa_logw("wildcat: exclusive window front/back: %u resumed in their "
+                "image, %u reloaded from their shadow (%u failed), %u back "
+                "reads\n", wildcat_drops.exclusive_window_resume,
+                wildcat_drops.exclusive_window_reload,
+                wildcat_drops.exclusive_window_reload_failed,
+                wildcat_drops.hw_back_reads);
    if (wildcat_drops.window_holder_saves)
       mesa_logw("wildcat: fullscreen window buffer saved before its sibling "
                 "was reloaded: %u\n", wildcat_drops.window_holder_saves);
@@ -3052,6 +3096,18 @@ wildcat_vbuf_draw_writes_stencil(struct wildcat_vbuf_render *wvr)
            dsa->stencil[0].zpass_op != PIPE_STENCIL_OP_KEEP);
 }
 
+/*
+ * ABI 1.112: the bound window is the exclusive double-buffered owner and its
+ * two buffers are the two IMAGEs (wildcat_vbuf_render::win_buf).
+ */
+static bool
+wildcat_vbuf_exclusive_window(const struct wildcat_vbuf_render *wvr)
+{
+   return wvr->cs.front_image_supported && wvr->cs.double_buffered &&
+          !wvr->cs.hidden_draw && !wvr->cs.msaa_active &&
+          !wvr->cs.offscreen_target && !wvr->cs.render_node;
+}
+
 static void
 wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
 {
@@ -3070,7 +3126,22 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
       }
       if (wvr->software_color == fb->cbufs[0].texture)
          pipe_resource_reference(&wvr->software_color, NULL);
+      if (wildcat_vbuf_exclusive_window(wvr))
+         for (unsigned r = 0; r < 2; r++)
+            if (wvr->win_buf[r] == fb->cbufs[0].texture)
+               wvr->win_state[r] = WC_WIN_IMAGE;
    }
+}
+
+/* A window buffer's shadow became newer than its IMAGE (or the IMAGE was
+ * lost): NULL means every buffer. */
+static void
+wildcat_vbuf_win_shadow_newer(struct wildcat_vbuf_render *wvr,
+                              const struct pipe_resource *resource)
+{
+   for (unsigned r = 0; r < 2; r++)
+      if (wvr->win_buf[r] && (!resource || wvr->win_buf[r] == resource))
+         wvr->win_state[r] = WC_WIN_SHADOW;
 }
 
 static void
@@ -3084,6 +3155,7 @@ wildcat_vbuf_mark_software_color(struct wildcat_vbuf_render *wvr,
       pipe_resource_reference(&wvr->native_color, NULL);
    if (wvr->glass_holder == resource)
       pipe_resource_reference(&wvr->glass_holder, NULL);
+   wildcat_vbuf_win_shadow_newer(wvr, resource);
 }
 
 static void
@@ -3094,6 +3166,7 @@ wildcat_vbuf_invalidate_native_color(struct wildcat_vbuf_render *wvr,
       pipe_resource_reference(&wvr->native_color, NULL);
    if (!resource || wvr->glass_holder == resource)
       pipe_resource_reference(&wvr->glass_holder, NULL);
+   wildcat_vbuf_win_shadow_newer(wvr, resource);
 }
 
 static void
@@ -21787,30 +21860,55 @@ software_clear:
  * format switch rejected both, and so this path had never once written a byte
  * on SPARC64.
  */
+/*
+ * ABI 1.112: the exclusive window's other buffer is read from its own IMAGE --
+ * the front from the displayed one, the back from the drawn one -- while that
+ * IMAGE still holds it.  Not the bound buffer: its reads follow the routing.
+ */
+static uint32_t
+wildcat_vbuf_window_read_flags(const struct wildcat_vbuf_render *wvr,
+                               const struct pipe_resource *resource,
+                               const struct pipe_framebuffer_state *fb)
+{
+   if (!wildcat_vbuf_exclusive_window(wvr) || !resource || !fb->nr_cbufs ||
+       resource == fb->cbufs[0].texture || resource == wvr->software_color ||
+       resource->width0 != fb->width || resource->height0 != fb->height)
+      return 0;
+   if (resource == wvr->win_buf[WC_WIN_FRONT] &&
+       wvr->win_state[WC_WIN_FRONT] == WC_WIN_IMAGE)
+      return DRM_WILDCAT_READBACK_FRONT;
+   if (resource == wvr->win_buf[WC_WIN_BACK] &&
+       wvr->win_state[WC_WIN_BACK] == WC_WIN_IMAGE)
+      return DRM_WILDCAT_READBACK_BACK;
+   return 0;
+}
+
 static bool
 wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
                       struct pipe_resource *resource, unsigned level,
                       const struct pipe_box *box,
                       struct wildcat_vbuf_map *map, unsigned off[4],
-                      bool *fmt_has_alpha, bool *front)
+                      bool *fmt_has_alpha, uint32_t *read_flags)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
    unsigned r_off, g_off, b_off, a_off;
 
-   *front = false;
+   *read_flags = 0;
 
    if (!wvr->cs.readback_supported || level || !box)
       return false;
    if (!fb->nr_cbufs || !fb->cbufs[0].texture)
       return false;
-   if (resource == wildcat_front_read_resource &&
+   if (wvr->cs.front_image_supported)
+      *read_flags = wildcat_vbuf_window_read_flags(wvr, resource, fb);
+   else if (resource == wildcat_front_read_resource &&
        resource != fb->cbufs[0].texture &&
        wvr->cs.front_readback_supported && wvr->cs.double_buffered &&
        !wvr->cs.offscreen_target && !wvr->cs.hidden_draw &&
        (resource->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
        resource->width0 == fb->width && resource->height0 == fb->height &&
        wvr->native_color == fb->cbufs[0].texture)
-      *front = true;
+      *read_flags = DRM_WILDCAT_READBACK_FRONT;
    if (fb->cbufs[0].texture != resource || wvr->native_color != resource) {
       /*
        * ONLY the bound colour buffer reads the glass; an UNBOUND sibling
@@ -21824,7 +21922,7 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
        * freshen exists to load a sibling FROM the glass, so its own map is
        * served, under the sibling safety conditions.
        */
-      if (!*front && (resource != wvr->freshen_target ||
+      if (!*read_flags && (resource != wvr->freshen_target ||
           !(resource->bind &
             (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) ||
           wvr->cs.double_buffered ||
@@ -21973,8 +22071,8 @@ wildcat_depth_readback_plan(struct wildcat_vbuf_render *wvr,
 static bool
 wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
                       const struct wildcat_vbuf_map *map,
-                      const unsigned off[4], bool fmt_has_alpha, bool front,
-                      const struct pipe_box *box,
+                      const unsigned off[4], bool fmt_has_alpha,
+                      uint32_t read_flags, const struct pipe_box *box,
                       struct pipe_transfer *transfer, void *ptr)
 {
    const unsigned r_off = off[0], g_off = off[1];
@@ -22029,13 +22127,13 @@ wildcat_readback_fill(struct wildcat_vbuf_render *wvr,
     * setup/close chains. */
    src_top = wvr->last_flip_y ? box->y :
       map->fb_height - box->y - box->height;
-   if (wildcat_cs_readback(&wvr->cs,
-                           front ? DRM_WILDCAT_READBACK_FRONT : 0,
-                           box->x, src_top,
+   if (wildcat_cs_readback(&wvr->cs, read_flags, box->x, src_top,
                            box->width, box->height, raw, box->width * 4))
       return false;
-   if (front)
+   if (read_flags & DRM_WILDCAT_READBACK_FRONT)
       wildcat_drops.hw_front_reads++;
+   if (read_flags & DRM_WILDCAT_READBACK_BACK)
+      wildcat_drops.hw_back_reads++;
    for (i = 0; i < box->height; i++) {
       /* Whether resource row 0 is the target's first or last returned row
        * depends on the orientation used by the draw. */
@@ -22213,7 +22311,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    struct wildcat_vbuf_map map;
    unsigned off[4] = {0};
    bool fill, fill_depth, read_depth = false, read_stencil = false;
-   bool requested_write, fmt_has_alpha = false, front = false;
+   bool requested_write, fmt_has_alpha = false;
+   uint32_t read_flags = 0;
    void *ptr;
 
    if (!wvr)
@@ -22249,7 +22348,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    fill = fill_depth ||
           (!wvr->software_render && (usage & PIPE_MAP_READ) &&
            wildcat_readback_plan(wvr, resource, level, box, &map, off,
-                                 &fmt_has_alpha, &front));
+                                 &fmt_has_alpha, &read_flags));
    if (fill)
       usage |= PIPE_MAP_WRITE;
 
@@ -22321,8 +22420,8 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
          ptr = NULL;
       }
    } else if (ptr && fill &&
-              !wildcat_readback_fill(wvr, &map, off, fmt_has_alpha, front, box,
-                                     *out_transfer, ptr)) {
+              !wildcat_readback_fill(wvr, &map, off, fmt_has_alpha,
+                                     read_flags, box, *out_transfer, ptr)) {
       pipe->texture_unmap(pipe, *out_transfer);
       *out_transfer = NULL;
       ptr = NULL;
@@ -22700,6 +22799,61 @@ wildcat_vbuf_resume_exclusive(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/*
+ * A buffer of the exclusive window bound again (ABI 1.112): each lives in its
+ * own IMAGE, so the switch saved nothing and lost nothing.  Resume it as
+ * native_color when its IMAGE still holds it; when software wrote its shadow
+ * since (a GL_FRONT_AND_BACK clear, a divert while it was bound), push the
+ * shadow back into its IMAGE first.  The routing for it was chosen at the
+ * bind (wildcat_cs_set_draw_front), so the push lands in the right IMAGE.
+ * findings/phase7_dri/fullscreen_dbswitch_repro.c swaps=1/2.
+ */
+static bool
+wildcat_vbuf_bind_exclusive_window(struct pipe_context *pipe,
+                                   struct wildcat_vbuf_render *wvr,
+                                   const struct pipe_framebuffer_state *fb)
+{
+   struct pipe_resource *color;
+   struct pipe_box full;
+   int r;
+
+   if (!wildcat_vbuf_exclusive_window(wvr) || wvr->software_render ||
+       wildcat_native_mode() != WILDCAT_NATIVE_ON || !fb || !fb->nr_cbufs ||
+       !(color = fb->cbufs[0].texture))
+      return false;
+   r = color == wvr->win_buf[WC_WIN_FRONT] ? WC_WIN_FRONT :
+       color == wvr->win_buf[WC_WIN_BACK] ? WC_WIN_BACK : -1;
+   if (r < 0)
+      return false;
+   if (color == wvr->native_color || color == wvr->software_color)
+      return true;
+   if (wvr->win_state[r] == WC_WIN_IMAGE) {
+      wildcat_vbuf_mark_native_color(wvr);
+      wildcat_drops.exclusive_window_resume++;
+      if (wildcat_trace_enabled())
+         mesa_logw("wildcat: resumed the exclusive window %s %p in its "
+                   "image\n", r == WC_WIN_FRONT ? "front" : "back",
+                   (void *)color);
+      return true;
+   }
+   if (wvr->win_state[r] != WC_WIN_SHADOW || fb->nr_cbufs != 1 ||
+       !wildcat_vbuf_pushback_eligible(wvr))
+      return true;
+   wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, color);
+   wildcat_vbuf_full_box(fb, &full);
+   if (wildcat_vbuf_push_color(pipe, wvr, color, &full)) {
+      wildcat_vbuf_mark_native_color(wvr);
+      wildcat_drops.exclusive_window_reload++;
+   } else {
+      wildcat_drops.exclusive_window_reload_failed++;
+   }
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: reloaded the exclusive window %s %p into its "
+                "image: %s\n", r == WC_WIN_FRONT ? "front" : "back",
+                (void *)color, wvr->native_color == color ? "native" : "FAILED");
+   return true;
+}
+
 static void
 wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
                                     struct wildcat_vbuf_render *wvr)
@@ -22711,6 +22865,8 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    bool first, boundary;
 
    if (wildcat_vbuf_resume_exclusive(wvr, fb))
+      return;
+   if (wildcat_vbuf_bind_exclusive_window(pipe, wvr, fb))
       return;
    if (!wildcat_vbuf_fb_is_windowed_display(wvr, fb))
       return;
@@ -22941,6 +23097,15 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       (void)wildcat_cs_set_target(&wvr->cs, false, 0, 0);
       target_bound = false;
       /*
+       * ABI 1.112: a double-buffered window's GL_FRONT is the displayed
+       * image while the window is the exclusive owner, and the kernel
+       * ignores the choice otherwise (one image single-buffered; a hidden
+       * window's front shares the hidden image under the one-glass rules).
+       */
+      (void)wildcat_cs_set_draw_front(
+         &wvr->cs, fb && fb->nr_cbufs && fb->cbufs[0].texture &&
+                   fb->cbufs[0].texture == wvr->win_buf[WC_WIN_FRONT]);
+      /*
        * ABI 1.55: a WINDOWED window-system drawable draws its band into
        * the hidden image from its very first draw, so the desktop never
        * shows the ghost copy at (0,0).  Asked at bind, not at end of
@@ -23091,7 +23256,9 @@ wildcat_sync_blit_source(struct pipe_context *pipe,
    struct pipe_box box = info->src.box;
    void *ptr;
 
-   if (wvr->native_color != info->src.resource)
+   if (wvr->native_color != info->src.resource &&
+       !wildcat_vbuf_window_read_flags(wvr, info->src.resource,
+                                       &wvr->softpipe->framebuffer))
       return;
 
    /* A negative blit extent describes a flip.  A transfer box cannot carry
@@ -24242,6 +24409,13 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
           * window's buffering up (ABI 1.111): the next window bind
           * decides, and a window that went away is revoked by X. */
          wildcat_cs_set_double_buffer(&wvr->cs, false);
+      /* The swap presented the back: the front is now the displayed
+       * image's frame, which is what GL says it holds, and the next back
+       * is undefined (ABI 1.112). */
+      if (!wvr->cs.offscreen_target && !wvr->cs.render_node) {
+         wvr->win_state[WC_WIN_FRONT] = WC_WIN_IMAGE;
+         wvr->win_state[WC_WIN_BACK] = WC_WIN_UNDEFINED;
+      }
       wildcat_drops.last_frame_end = os_time_get_nano();
    } else if (flags & PIPE_FLUSH_HINT_FINISH) {
       /* glFinish: st_finish() waits on the fence it gets back, so reach the
@@ -24440,6 +24614,33 @@ wildcat_flush_resource(struct pipe_context *pipe,
    wvr->fallback_flush_resource(pipe, resource);
 }
 
+/*
+ * Called by st_update_framebuffer_state() for every window-system draw
+ * framebuffer, before it is bound: the double-buffered window's GL_FRONT_LEFT
+ * and GL_BACK_LEFT resources, or NULL.  Nothing in a pipe_resource says which
+ * of a window's buffers it is, and the exclusive window routes the two to
+ * different IMAGEs (ABI 1.112).  A new front shows what the glass shows; a new
+ * back is undefined.
+ */
+void
+wildcat_window_buffers_hint(struct pipe_context *pipe,
+                            struct pipe_resource *front,
+                            struct pipe_resource *back)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (!wvr)
+      return;
+   if (wvr->win_buf[WC_WIN_FRONT] != front) {
+      pipe_resource_reference(&wvr->win_buf[WC_WIN_FRONT], front);
+      wvr->win_state[WC_WIN_FRONT] = WC_WIN_IMAGE;
+   }
+   if (wvr->win_buf[WC_WIN_BACK] != back) {
+      pipe_resource_reference(&wvr->win_buf[WC_WIN_BACK], back);
+      wvr->win_state[WC_WIN_BACK] = WC_WIN_UNDEFINED;
+   }
+}
+
 static void
 wildcat_vbuf_destroy(struct vbuf_render *vbr)
 {
@@ -24451,6 +24652,8 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
 
    pipe_resource_reference(&wvr->native_color, NULL);
    pipe_resource_reference(&wvr->glass_holder, NULL);
+   pipe_resource_reference(&wvr->win_buf[WC_WIN_FRONT], NULL);
+   pipe_resource_reference(&wvr->win_buf[WC_WIN_BACK], NULL);
    pipe_resource_reference(&wvr->software_color, NULL);
    pipe_resource_reference(&wvr->disp_flushed[0], NULL);
    pipe_resource_reference(&wvr->disp_flushed[1], NULL);
