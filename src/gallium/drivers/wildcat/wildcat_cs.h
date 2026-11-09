@@ -513,6 +513,15 @@ struct wildcat_cs {
     * section 12.3.8.
     */
    bool keep_buffering_supported;
+   /*
+    * ABI 1.112: as the exclusive double-buffered owner this file's display
+    * draws may go to the displayed image (GL_FRONT) instead of the drawn one
+    * (TARGET_DISPLAY_IMAGE), and a read may name either image absolutely
+    * (READBACK_FRONT/BACK).  draw_front mirrors what was last asked; the
+    * kernel applies it only while this file owns exclusive double buffering.
+    */
+   bool front_image_supported;
+   bool draw_front;
    uint32_t target_width;
    uint32_t target_height;
    /*
@@ -1085,6 +1094,7 @@ int wildcat_cs_set_msaa_control(struct wildcat_cs *cs, uint32_t msctrl);
  * double buffer first. */
 int wildcat_cs_render_target_attach_gem(struct wildcat_cs *cs,
                                         uint32_t gem_handle);
+int wildcat_cs_set_draw_front(struct wildcat_cs *cs, bool front);
 int wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
                           uint32_t width, uint32_t height);
 
