@@ -427,6 +427,10 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->keep_buffering_supported =
       info->abi_major == 1 && info->abi_minor >= 111 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_KEEP_BUFFERING) != 0;
+   cs->front_image_supported =
+      cs->keep_buffering_supported && cs->readback_supported &&
+      info->abi_major == 1 && info->abi_minor >= 112 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_FRONT_IMAGE) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -3798,6 +3802,41 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
    simple_mtx_unlock(&lease->mutex);
    cs->hidden_draw = true;
    cs->double_buffered = false;
+   return 0;
+}
+
+/*
+ * ABI 1.112: which display image this file's draws go to while it is the
+ * exclusive double-buffered owner -- the displayed one for GL_FRONT, the
+ * drawn one otherwise.  The kernel only records it; the next operation
+ * selects it.  Anything batched so far was built for the old image, so it is
+ * submitted first.
+ */
+int
+wildcat_cs_set_draw_front(struct wildcat_cs *cs, bool front)
+{
+   struct drm_wildcat_target target = {0};
+   int ret;
+
+   if (!cs->front_image_supported || cs->render_node ||
+       cs->draw_front == front)
+      return 0;
+   if (wildcat_cs_submit_disabled()) {
+      cs->draw_front = front;
+      return 0;
+   }
+   if (wildcat_cs_flush(cs))
+      return -1;
+   target.size = sizeof(target);
+   target.op = DRM_WILDCAT_TARGET_DISPLAY_IMAGE;
+   target.flags = front ? DRM_WILDCAT_TARGET_FRONT : 0;
+   ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_TARGET, &target);
+   if (ret) {
+      mesa_logw("wildcat: TARGET/DISPLAY_IMAGE %s failed: %s\n",
+                front ? "FRONT" : "BACK", strerror(errno));
+      return ret;
+   }
+   cs->draw_front = front;
    return 0;
 }
 
