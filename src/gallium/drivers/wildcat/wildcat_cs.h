@@ -505,6 +505,14 @@ struct wildcat_cs {
     * target the kernel selected, not merely with the current Gallium surface. */
    bool offscreen_target_supported;
    bool offscreen_target;
+   /*
+    * ABI 1.111: binding an offscreen target keeps this file's display
+    * buffering -- the exclusive owner stays the owner and keeps its drawn
+    * image, a hidden-image holder keeps its lease -- so an FBO excursion no
+    * longer gives either up first.  docs/12-buffers-and-presentation.md
+    * section 12.3.8.
+    */
+   bool keep_buffering_supported;
    uint32_t target_width;
    uint32_t target_height;
    /*

@@ -424,6 +424,9 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->polygon_edge_supported =
       info->abi_major == 1 && info->abi_minor >= 110 &&
       (info->features2 & DRM_WILDCAT_FEATURE2_POLYGON_EDGE) != 0;
+   cs->keep_buffering_supported =
+      info->abi_major == 1 && info->abi_minor >= 111 &&
+      (info->features2 & DRM_WILDCAT_FEATURE2_KEEP_BUFFERING) != 0;
    cs->ngon_supported =
       (features & DRM_WILDCAT_FEATURE_NGON) != 0;
    cs->separate_specular_supported =
@@ -3840,7 +3843,11 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
       cs->render_pending = false;
       return 0;
    }
-   if (offscreen && wildcat_cs_set_double_buffer(cs, false))
+   /* Before ABI 1.111 the kernel reset the display buffering at every bind,
+    * so the file gave it up first.  Since then the bind is a per-file
+    * selection and the exclusive owner or hidden holder keeps its images. */
+   if (offscreen && !cs->keep_buffering_supported &&
+       wildcat_cs_set_double_buffer(cs, false))
       return -1;
    /* The resource switch is an ordering boundary even though the kernel also
     * drains defensively: userspace owns the queued batch and its render fence. */
