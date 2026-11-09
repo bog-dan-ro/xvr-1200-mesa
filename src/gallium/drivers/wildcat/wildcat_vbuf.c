@@ -851,13 +851,16 @@ struct wildcat_vbuf_render {
    /*
     * How glass_holder was being drawn when it became the holder: into the
     * hidden image (ABI 1.55) or not, and as the exclusive double-buffered
-    * owner or not.  An FBO bind drops both, and only a hidden or
-    * single-buffered window is drawn into the same image again on return;
-    * the exclusive owner's back can be the image the release puts on the
-    * display.
+    * owner or not.  Before ABI 1.111 an FBO bind dropped both, and only a
+    * hidden or single-buffered window was drawn into the same image again
+    * on return; the exclusive owner's back could be the image the release
+    * put on the display.  Since then the bind keeps both.
     */
    bool glass_holder_hidden;
    bool glass_holder_exclusive;
+   /* frame_serial when glass_holder was established: the exclusive owner's
+    * holder is in the drawn image only until the next swap. */
+   uint64_t glass_holder_serial;
    /*
     * glass_holder's shadow was filled from the glass after its last write
     * (a checkpoint), so the glass may be overwritten.  Cleared by every
@@ -1339,6 +1342,8 @@ static struct {
    unsigned window_reload, window_reload_failed;
    /* The glass_holder resumed as native_color after an FBO excursion. */
    unsigned window_resume;
+   /* The same for the exclusive double-buffered owner (ABI 1.111). */
+   unsigned exclusive_resume;
    /* A scanout-sized glass_holder saved before its sibling overwrote it. */
    unsigned window_holder_saves;
    int64_t push_ns;
@@ -1937,6 +1942,9 @@ static void wildcat_report_drops(void)
    if (wildcat_drops.window_resume)
       mesa_logw("wildcat: window buffer resumed from the glass after an FBO: "
                 "%u\n", wildcat_drops.window_resume);
+   if (wildcat_drops.exclusive_resume)
+      mesa_logw("wildcat: exclusive window buffer resumed from its image "
+                "after an FBO: %u\n", wildcat_drops.exclusive_resume);
    if (wildcat_drops.window_holder_saves)
       mesa_logw("wildcat: fullscreen window buffer saved before its sibling "
                 "was reloaded: %u\n", wildcat_drops.window_holder_saves);
@@ -3058,6 +3066,7 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
          wvr->glass_holder_hidden = wvr->cs.hidden_draw;
          wvr->glass_holder_exclusive = wvr->cs.double_buffered ||
                                        wvr->cs.msaa_active;
+         wvr->glass_holder_serial = wvr->frame_serial;
       }
       if (wvr->software_color == fb->cbufs[0].texture)
          pipe_resource_reference(&wvr->software_color, NULL);
@@ -22604,11 +22613,14 @@ wildcat_vbuf_invalidate_mismatched_scanout(
  *     checkpointed, and its reads, its divert and the swap's window-system
  *     copy all took a stale shadow -- and the divert's whole-buffer push-back
  *     put it on the glass (findings/phase7_dri/fbo_return_shadow_repro.c).
- *     Only when the window draws into the image it drew into before: an FBO
- *     bind releases the hidden image and exclusive double buffering, a
- *     hidden or single-buffered window gets the same image back, but the
- *     exclusive owner's release puts IMAGE0 on the display and the return
- *     draws into IMAGE1, which holds its back only on alternate frames;
+ *     Only when the window draws into the image it drew into before.
+ *     Since ABI 1.111 an FBO bind keeps the hidden image and exclusive
+ *     double buffering, so that always holds; before it, the bind released
+ *     both, a hidden or single-buffered window got the same image back, but
+ *     the exclusive owner's release put IMAGE0 on the display and the
+ *     return drew into IMAGE1, which held its back only on alternate
+ *     frames.  The exclusive owner is resumed by
+ *     wildcat_vbuf_resume_exclusive;
  *   - when the incoming buffer is software_color: the divert and its
  *     whole push-back already reload it lazily.  (Marking the incoming
  *     buffer software_color here instead would be wrong:
@@ -22652,6 +22664,42 @@ wildcat_vbuf_save_glass_holder(struct pipe_context *pipe,
    return true;
 }
 
+/*
+ * The exclusive double-buffered owner returning from an FBO in the middle of
+ * a frame (ABI 1.111).  The kernel kept its buffering across the excursion:
+ * the display still shows the front, and the drawn image still holds the
+ * back the window drew into before the FBO bind.  So the holder is resumed
+ * as native_color, exactly as a hidden or single-buffered window's is below;
+ * its reads, a divert and the swap then start from the image and not from a
+ * shadow nobody refreshed (findings/phase7_dri/fbo_return_shadow_repro.c,
+ * swapread).  Only within the frame that established the holder: after a
+ * swap the image the holder drew into is the front.
+ */
+static bool
+wildcat_vbuf_resume_exclusive(struct wildcat_vbuf_render *wvr,
+                              const struct pipe_framebuffer_state *fb)
+{
+   struct pipe_resource *color;
+
+   if (!wvr->cs.keep_buffering_supported || !wvr->cs.double_buffered ||
+       wvr->cs.hidden_draw || wvr->cs.msaa_active ||
+       wvr->cs.offscreen_target || wvr->software_render ||
+       wildcat_native_mode() != WILDCAT_NATIVE_ON ||
+       !fb || fb->nr_cbufs != 1 || !(color = fb->cbufs[0].texture))
+      return false;
+   if (color != wvr->glass_holder || color == wvr->native_color ||
+       color == wvr->software_color || !wvr->glass_holder_exclusive ||
+       wvr->glass_holder_serial != wvr->frame_serial)
+      return false;
+   wildcat_vbuf_mark_native_color(wvr);
+   wildcat_drops.exclusive_resume++;
+   if (wildcat_trace_enabled())
+      mesa_logw("wildcat: resumed the exclusive window buffer %p (%ux%u) "
+                "its drawn image still holds as native\n", (void *)color,
+                fb->width, fb->height);
+   return true;
+}
+
 static void
 wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
                                     struct wildcat_vbuf_render *wvr)
@@ -22662,6 +22710,8 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    unsigned sw, sh;
    bool first, boundary;
 
+   if (wildcat_vbuf_resume_exclusive(wvr, fb))
+      return;
    if (!wildcat_vbuf_fb_is_windowed_display(wvr, fb))
       return;
    first = !wvr->display_bound;
@@ -22896,8 +22946,9 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
        * shows the ghost copy at (0,0).  Asked at bind, not at end of
        * frame: the first frame is the one a screenshot catches.  The
        * fullscreen (scanout-sized) case keeps its own end-of-frame
-       * exclusive request, and an FBO bind above releases everything
-       * through wildcat_cs_set_target(offscreen).
+       * exclusive request.  An FBO bind above keeps both (ABI 1.111;
+       * an older kernel's bind released them through
+       * wildcat_cs_set_target(offscreen)).
        */
       if (wildcat_vbuf_fb_is_windowed_display(wvr, fb)) {
          /* A fullscreen owner that shrank its drawable must relinquish
@@ -24185,7 +24236,11 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       else if (wildcat_vbuf_fb_is_windowed_display(wvr,
                                                   &wvr->softpipe->framebuffer))
          (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
-      else
+      else if (!(wvr->cs.keep_buffering_supported &&
+                 wvr->cs.offscreen_target))
+         /* An FBO still bound at the swap is no reason to give the
+          * window's buffering up (ABI 1.111): the next window bind
+          * decides, and a window that went away is revoked by X. */
          wildcat_cs_set_double_buffer(&wvr->cs, false);
       wildcat_drops.last_frame_end = os_time_get_nano();
    } else if (flags & PIPE_FLUSH_HINT_FINISH) {
