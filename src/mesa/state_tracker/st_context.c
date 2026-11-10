@@ -79,7 +79,7 @@
  * override filters the public string after Mesa computes the version.
  * glGetStringi is unavailable on this context. */
 static bool
-st_wildcat_retract_extension(const char *name)
+st_wildcat_retract_extension(const char *name, bool native)
 {
    static const char *const retracted[] = {
       "GL_ARB_point_parameters",
@@ -114,6 +114,11 @@ st_wildcat_retract_extension(const char *name)
       "GL_KHR_parallel_shader_compile",
    };
 
+   /* KHR_no_error requires GL 2.0 even for the GL 1.3 software control. */
+   if (!strcmp(name, "GL_KHR_no_error"))
+      return true;
+   if (!native)
+      return false;
    for (unsigned i = 0; i < ARRAY_SIZE(retracted); i++)
       if (!strcmp(name, retracted[i]))
          return true;
@@ -121,14 +126,14 @@ st_wildcat_retract_extension(const char *name)
 }
 
 static void
-st_filter_wildcat_native_extensions(struct gl_context *ctx,
+st_filter_wildcat_legacy_extensions(struct gl_context *ctx,
                                     struct pipe_screen *screen)
 {
    const char *name;
    char *all, *filtered, *save, *part;
    size_t length = 0;
 
-   if (!screen->caps.accelerated || !screen->get_name || ctx->Version != 13)
+   if (!screen->get_name || ctx->Version != 13)
       return;
    name = screen->get_name(screen);
    if (!name || strncmp(name, "Wildcat 4 / XVR-1200",
@@ -137,7 +142,8 @@ st_filter_wildcat_native_extensions(struct gl_context *ctx,
 
    /* ARB_occlusion_query is enabled by _mesa_init_extensions regardless of
     * Gallium caps, so the screen override alone cannot retract its string. */
-   ctx->Extensions.ARB_occlusion_query = GL_FALSE;
+   if (screen->caps.accelerated)
+      ctx->Extensions.ARB_occlusion_query = GL_FALSE;
    /* Keep softpipe's unclamped-color machinery for fixed-function fog:
     * clearing either the Gallium cap or this internal flag fails GL 1.0/1.1
     * fog tests.  The public float-color string is filtered above. */
@@ -152,7 +158,7 @@ st_filter_wildcat_native_extensions(struct gl_context *ctx,
    }
    for (part = strtok_r(all, " ", &save); part;
         part = strtok_r(NULL, " ", &save)) {
-      if (st_wildcat_retract_extension(part))
+      if (st_wildcat_retract_extension(part, screen->caps.accelerated))
          continue;
       size_t size = strlen(part);
 
@@ -776,7 +782,7 @@ st_create_context_priv(struct gl_context *ctx, struct pipe_context *pipe,
 
    _mesa_override_extensions(ctx);
    _mesa_compute_version(ctx);
-   st_filter_wildcat_native_extensions(ctx, screen);
+   st_filter_wildcat_legacy_extensions(ctx, screen);
 
    if (ctx->Version == 0 ||
        !_mesa_initialize_dispatch_tables(ctx)) {
