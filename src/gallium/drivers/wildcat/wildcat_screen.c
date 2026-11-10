@@ -226,6 +226,21 @@ wildcat_screen_create(struct sw_winsys *winsys,
       caps->conditional_render_inverted = false;
       caps->query_pipeline_statistics = false;
       caps->query_pipeline_statistics_single = false;
+      /* These inherited softpipe contracts require public shader programs.
+       * Wildcat exposes no shader language: its shaders implement the fixed
+       * function API internally. Keep CPU buffer/texture APIs, but do not
+       * advertise shader-only sampling, outputs or transform feedback. */
+      caps->cull_distance = false;
+      caps->max_dual_source_render_targets = 0;
+      caps->texture_buffer_objects = false;
+      caps->max_texture_gather_components = 0;
+      caps->texture_gather_sm5 = false;
+      caps->texture_query_lod = false;
+      caps->max_stream_output_buffers = 0;
+      caps->stream_output_pause_resume = false;
+      caps->stream_output_interleave_buffers = false;
+      caps->query_so_overflow = false;
+      caps->max_viewports = 1;
    }
    caps->generate_mipmap = drm_info && drm_info->abi_major == 1 &&
                            drm_info->abi_minor >= 99 &&

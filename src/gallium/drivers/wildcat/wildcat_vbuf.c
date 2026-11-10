@@ -126,6 +126,10 @@
 struct wildcat_vbuf_render;
 static struct wildcat_vbuf_render *
 wildcat_vbuf_from_pipe(struct pipe_context *pipe);
+static bool wildcat_begin_query(struct pipe_context *pipe,
+                                 struct pipe_query *query);
+static bool wildcat_end_query(struct pipe_context *pipe,
+                               struct pipe_query *query);
 struct pipe_resource *
 wildcat_front_read_hint(struct pipe_context *pipe,
                         struct pipe_resource *resource);
@@ -1272,6 +1276,8 @@ struct wildcat_vbuf_render {
     * tex_hint is last: nothing hot may move. */
    float edge_packet[WC3C_MAX_PRIM_VERTICES * 7];
    uint8_t edge_packet_flags[WC3C_MAX_PRIM_VERTICES];
+   bool (*fallback_begin_query)(struct pipe_context *, struct pipe_query *);
+   bool (*fallback_end_query)(struct pipe_context *, struct pipe_query *);
 };
 
 /*
@@ -3058,7 +3064,8 @@ wildcat_vbuf_draw_uses_depth(struct wildcat_vbuf_render *wvr)
    const struct softpipe_context *sp = wvr->softpipe;
    const struct pipe_depth_stencil_alpha_state *dsa = sp->depth_stencil;
 
-   return sp->framebuffer.zsbuf.texture && dsa && dsa->depth_enabled;
+   return sp->framebuffer.zsbuf.texture && dsa &&
+          (dsa->depth_enabled || dsa->depth_bounds_test);
 }
 
 static bool
@@ -3069,7 +3076,7 @@ wildcat_vbuf_draw_writes_depth(struct wildcat_vbuf_render *wvr)
 
    if (!wildcat_vbuf_draw_uses_depth(wvr))
       return false;
-   return dsa->depth_writemask;
+   return dsa->depth_enabled && dsa->depth_writemask;
 }
 
 static bool
@@ -20967,7 +20974,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool samples_depth;
       bool shader_writes_depth, shader_writes_stencil;
       bool stencil_depth_equal;
-      bool counting_query, depth_clamp;
+      bool counting_query, depth_clamp, depth_bounds;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
       /* The separate-specular program: native only on the lit engine path. */
       bool sepspec_engine_only = false;
@@ -21005,6 +21012,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       depth_clamp = sp->rasterizer &&
                     (!sp->rasterizer->depth_clip_near ||
                      !sp->rasterizer->depth_clip_far);
+      /* Depth bounds compares the stored depth even with GL_DEPTH_TEST off.
+       * Sync that plane through uses_depth, then let softpipe test it. */
+      depth_bounds = dsa && dsa->depth_bounds_test;
       samples_depth = wildcat_vbuf_draw_samples_depth(sp);
       /* Native CLEAR rounds its depth to the geometry pipeline's float32
        * precision, so EQUAL after a clear can use the hardware stencil path. */
@@ -21040,7 +21050,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * costs an unneeded divert, never a wrong pixel.
        */
       bool cube_mipmap = false, two_unit_mipmap = false, mipmap_3d = false;
-      bool cube_mirror = false, lod_bias = false;
+      bool cube_mirror = false, cube_seamless = false, lod_bias = false;
       bool wide_sampler = false;
       for (unsigned ci = 0;
            ci < sp->num_sampler_views[MESA_SHADER_FRAGMENT]; ci++) {
@@ -21062,6 +21072,13 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
              cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE)
             cube_mipmap = true;
+         /* The native cube sampler never blends across face boundaries.
+          * The sampler bit includes global and per-texture seamless state. */
+         if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
+             cs->seamless_cube_map &&
+             (!sp->fs_variant ||
+              (sp->fs_variant->info.samplers_declared & (1u << ci))))
+            cube_seamless = true;
          /* The texture sync refuses a mirrored cube, and a refused unit is
           * drawn untextured; the draw belongs on softpipe instead. */
          if (cv && cv->target == PIPE_TEXTURE_CUBE && cs &&
@@ -21181,11 +21198,13 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                      blend_equation_split || blend_square ||
                      texture_program ||
                      bitmap_fragment || cube_mipmap ||
-                     two_unit_mipmap || mipmap_3d || cube_mirror || lod_bias ||
+                     two_unit_mipmap || mipmap_3d || cube_mirror ||
+                     cube_seamless || lod_bias ||
                      wide_sampler || float_target ||
                      shader_writes_depth || shader_writes_stencil ||
                      samples_depth ||
                      stencil_depth_equal || counting_query || depth_clamp ||
+                     depth_bounds ||
                      software_color || software_depth;
 
       /*
@@ -24788,6 +24807,10 @@ wildcat_vbuf_install(struct pipe_context *context)
    context->flush_resource = wildcat_flush_resource;
    wvr->fallback_flush = context->flush;
    context->flush = wildcat_flush;
+   wvr->fallback_begin_query = context->begin_query;
+   context->begin_query = wildcat_begin_query;
+   wvr->fallback_end_query = context->end_query;
+   context->end_query = wildcat_end_query;
    wvr->fallback_clear = context->clear;
    context->clear = wildcat_clear;
    context->accum = wildcat_accum;
@@ -25109,4 +25132,30 @@ wc_pack_fast_dispatch(const struct wc_pack_fast *f, enum mesa_prim mode,
    } else {
       wc_pack_fast_triangles(f, mode, packed, first_tri, ntris);
    }
+}
+
+/* Softpipe records query timestamps on the CPU and immediately makes them
+ * available. Its synchronous rasterizer needs no fence, but native packets
+ * can still be queued or rasterizing. Reach render completion before either
+ * query boundary so the inherited clock measures completed GL work. */
+static bool
+wildcat_begin_query(struct pipe_context *pipe, struct pipe_query *query)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   draw_flush(wvr->softpipe->draw);
+   if (wildcat_cs_finish(&wvr->cs))
+      return false;
+   return wvr->fallback_begin_query(pipe, query);
+}
+
+static bool
+wildcat_end_query(struct pipe_context *pipe, struct pipe_query *query)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   draw_flush(wvr->softpipe->draw);
+   if (wildcat_cs_finish(&wvr->cs))
+      return false;
+   return wvr->fallback_end_query(pipe, query);
 }
