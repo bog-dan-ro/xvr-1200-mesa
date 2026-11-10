@@ -151,7 +151,11 @@ softpipe_end_query(struct pipe_context *pipe, struct pipe_query *q)
    struct softpipe_context *softpipe = softpipe_context( pipe );
    struct softpipe_query *sq = softpipe_query(q);
 
-   softpipe->active_query_count--;
+   /* Timestamp queries are issued with end_query alone. They never added
+    * to the active count; subtracting wraps it and makes later Wildcat
+    * draws look like they are inside a counting query forever. */
+   if (sq->type != PIPE_QUERY_TIMESTAMP)
+      softpipe->active_query_count--;
    switch (sq->type) {
    case PIPE_QUERY_OCCLUSION_COUNTER:
    case PIPE_QUERY_OCCLUSION_PREDICATE:
