@@ -1654,6 +1654,19 @@ st_QueryInternalFormat(struct gl_context *ctx, GLenum target,
     */
    assert(params != NULL);
 
+   /* Wildcat keeps softpipe's internal shader/sRGB machinery for legacy
+    * lowering. Query2 must describe the public API, rather than the generic
+    * fallback's optimistic GL_FULL_SUPPORT answer for that machinery. */
+   if (ctx->Version == 13 && st->screen->caps.legacy_fixed_function_api &&
+       st->screen->get_name &&
+       !strncmp(st->screen->get_name(st->screen), "Wildcat 4 / XVR-1200",
+                sizeof("Wildcat 4 / XVR-1200") - 1) &&
+       (pname == GL_VERTEX_TEXTURE || pname == GL_FRAGMENT_TEXTURE ||
+        (pname == GL_SRGB_WRITE && st->screen->caps.accelerated))) {
+      params[0] = GL_NONE;
+      return;
+   }
+
    switch (pname) {
    case GL_SAMPLES:
       st_QuerySamplesForFormat(ctx, target, internalFormat, params);
