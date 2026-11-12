@@ -236,6 +236,7 @@ wildcat_screen_create(struct sw_winsys *winsys,
       caps->max_texture_gather_components = 0;
       caps->texture_gather_sm5 = false;
       caps->texture_query_lod = false;
+      caps->vertex_element_instance_divisor = false;
       caps->max_stream_output_buffers = 0;
       caps->stream_output_pause_resume = false;
       caps->stream_output_interleave_buffers = false;

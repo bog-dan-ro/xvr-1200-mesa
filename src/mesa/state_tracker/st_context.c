@@ -112,10 +112,20 @@ st_wildcat_retract_extension(const char *name, bool native)
       "GL_ARB_shading_language_include",
       "GL_ARB_uniform_buffer_object",
       "GL_KHR_parallel_shader_compile",
+      /* Only generic shader attributes use these interfaces. There is no
+       * public vertex program in the Wildcat GL 1.3 context. */
+      "GL_ARB_vertex_attrib_binding",
+      "GL_ARB_vertex_type_10f_11f_11f_rev",
    };
 
    /* KHR_no_error requires GL 2.0 even for the GL 1.3 software control. */
    if (!strcmp(name, "GL_KHR_no_error"))
+      return true;
+   /* Fake one-sample resources do not implement an explicit per-sample
+    * mask on the private native MSAA window attachment. Keep the FBO
+    * multisample APIs and ARB_multisample's native sample coverage. */
+   if (!strcmp(name, "GL_ARB_texture_multisample") ||
+       !strcmp(name, "GL_ARB_texture_storage_multisample"))
       return true;
    if (!native)
       return false;
