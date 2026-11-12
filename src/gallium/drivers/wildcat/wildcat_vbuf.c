@@ -2745,6 +2745,10 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
    cbuf = &fb->cbufs[0];
    if (cbuf->level || cbuf->first_layer || cbuf->last_layer)
       WC_OFFSCREEN_NO("the colour surface is not level 0, layer 0");
+   /* Native ownership/readback is per resource, not per layer.  Otherwise
+    * reading an untouched layer while layer 0 is bound reads layer 0's image. */
+   if (cbuf->texture->array_size > 1 || cbuf->texture->depth0 > 1)
+      WC_OFFSCREEN_NO("the colour resource has more than one layer");
    if (cbuf->format != cbuf->texture->format)
       WC_OFFSCREEN_NO("the surface format is a view of a different texture format");
    if (!wildcat_vbuf_offscreen_format(cbuf->format))
@@ -22348,6 +22352,26 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    if (level == 0 && !wildcat_vbuf_tex_settle_resource(wvr, resource))
       return NULL;
    requested_write = usage & PIPE_MAP_WRITE;
+   if (requested_write && !wvr->software_render &&
+       !wvr->binding_framebuffer &&
+       !util_format_is_depth_or_stencil(resource->format)) {
+      bool covers_level =
+         level == 0 && box->x == 0 && box->y == 0 && box->z == 0 &&
+         box->width == resource->width0 &&
+         box->height == resource->height0 &&
+         box->depth == resource->depth0 && resource->array_size == 1;
+
+      /* A CPU write supersedes a deferred clear.  Partial writes also
+       * preserve the native pixels outside the box, even for WRITE-only
+       * maps such as CopyImage's destination. */
+      if (covers_level && !(usage & PIPE_MAP_READ)) {
+         wildcat_shadow_clear_forget(wvr, resource);
+      } else if (wvr->native_color == resource) {
+         wildcat_vbuf_freshen_resource(pipe, wvr, resource, 0, 0);
+      } else {
+         wildcat_vbuf_materialize_shadow_color_res(pipe, wvr, resource);
+      }
+   }
    if (requested_write)
       wildcat_vbuf_tex_note_write(wvr, resource, level, box);
    /* A caller that can write a packed ZS mapping may preserve either plane and
@@ -22447,6 +22471,9 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
    }
    if (ptr && requested_write && !wvr->binding_framebuffer) {
       wildcat_vbuf_invalidate_native_color(wvr, resource);
+      if (!wvr->software_render && wvr->softpipe->framebuffer.nr_cbufs &&
+          wvr->softpipe->framebuffer.cbufs[0].texture == resource)
+         wildcat_vbuf_mark_software_color(wvr, resource);
       if (util_format_is_depth_or_stencil(resource->format))
          wildcat_vbuf_mark_software_zs(wvr, resource);
    }
