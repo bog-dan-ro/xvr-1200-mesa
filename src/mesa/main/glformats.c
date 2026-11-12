@@ -1903,6 +1903,10 @@ valid_texture_type_enum(const struct gl_context *ctx, GLenum type)
    case GL_FLOAT_32_UNSIGNED_INT_24_8_REV:
       return _mesa_has_float_depth_buffer(ctx);
 
+   case GL_UNSIGNED_SHORT_8_8_MESA:
+   case GL_UNSIGNED_SHORT_8_8_REV_MESA:
+      return _mesa_has_MESA_ycbcr_texture(ctx);
+
    default:
       return false;
    }
