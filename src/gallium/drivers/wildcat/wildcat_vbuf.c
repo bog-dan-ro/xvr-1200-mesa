@@ -9518,6 +9518,13 @@ wildcat_vbuf_texenv_program_memo(struct wildcat_vbuf_render *wvr,
           wildcat_texenv_combine_enabled()) {
          m->ok = wildcat_vbuf_texenv_combine_program(fs, texture_unit,
                                                      &m->u.texenv);
+         /* Scaling amplifies the native combiner's input quantization.
+          * The exhaustive legacy combine probe exceeds its colour error
+          * bound for scaled ADD. Keep these one-unit scaled computations
+          * in the existing float software fragment path. */
+         if (m->ok && (m->u.texenv.combine.rgb_scale > 1 ||
+                       m->u.texenv.combine.alpha_scale > 1))
+            m->ok = false;
          if (m->ok)
             wildcat_drops.texenv_combine_reads++;
       }
@@ -21089,10 +21096,14 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
              (wildcat_vbuf_wrap_mirrored(cs->wrap_s) ||
               wildcat_vbuf_wrap_mirrored(cs->wrap_t)))
             cube_mirror = true;
+         /* The native probe fails when a large negative bias offsets a
+          * large gradient. Keep the full GL bias range in software. */
          if (cv && cs && cs->lod_bias != 0.0f &&
+             (!sp->fs_variant ||
+              (sp->fs_variant->info.samplers_declared & (1u << ci))) &&
              (cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
               cs->min_img_filter != cs->mag_img_filter) &&
-             !wildcat_vbuf_lod_bias(wvr))
+             (!wildcat_vbuf_lod_bias(wvr) || fabsf(cs->lod_bias) > 2.0f))
             lod_bias = true;
          /*
           * The same trap for two units without ABI 1.94: each binds level 0
