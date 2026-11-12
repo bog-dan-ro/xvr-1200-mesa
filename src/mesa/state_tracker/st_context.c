@@ -154,6 +154,12 @@ st_filter_wildcat_legacy_extensions(struct gl_context *ctx,
     * Gallium caps, so the screen override alone cannot retract its string. */
    if (screen->caps.accelerated)
       ctx->Extensions.ARB_occlusion_query = GL_FALSE;
+   /* This bit gates public multisample texture targets, their allocation,
+    * queries and sample-mask entry points. DRI's private window MSAA uses
+    * pipe resources directly and ARB_multisample's separate coverage state.
+    * Clear the API bit too, so Query2 reports these retracted targets as
+    * unsupported. Keep FakeSWMSAA and the FBO renderbuffer APIs. */
+   ctx->Extensions.ARB_texture_multisample = GL_FALSE;
    /* Keep softpipe's unclamped-color machinery for fixed-function fog:
     * clearing either the Gallium cap or this internal flag fails GL 1.0/1.1
     * fog tests.  The public float-color string is filtered above. */
