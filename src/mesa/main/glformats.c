@@ -30,6 +30,7 @@
 #include "formats.h"
 #include "texcompress.h"
 #include "enums.h"
+#include "util/u_endian.h"
 
 enum {
    ZERO = 4,
@@ -4124,11 +4125,13 @@ _mesa_format_from_format_and_type(GLenum format, GLenum type)
       break;
    case GL_UNSIGNED_SHORT_8_8_MESA:
       if (format == GL_YCBCR_MESA)
-         return MESA_FORMAT_YCBCR;
+         return UTIL_ARCH_LITTLE_ENDIAN ? MESA_FORMAT_YCBCR :
+                                          MESA_FORMAT_YCBCR_REV;
       break;
    case GL_UNSIGNED_SHORT_8_8_REV_MESA:
       if (format == GL_YCBCR_MESA)
-         return MESA_FORMAT_YCBCR_REV;
+         return UTIL_ARCH_LITTLE_ENDIAN ? MESA_FORMAT_YCBCR_REV :
+                                          MESA_FORMAT_YCBCR;
       break;
    case GL_UNSIGNED_INT_10F_11F_11F_REV:
       if (format == GL_RGB)
