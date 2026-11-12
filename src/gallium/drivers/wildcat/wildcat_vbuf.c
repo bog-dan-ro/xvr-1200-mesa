@@ -24162,6 +24162,17 @@ wildcat_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
        * softpipe blitter reads and writes resource memory, so first stage
        * both hardware-owned surfaces and run its draws with its own backend. */
       wildcat_sync_blit_source(pipe, wvr, info);
+      if ((info->mask & PIPE_MASK_ZS) &&
+          fb->zsbuf.texture == info->dst.resource) {
+         /* software_render below bypasses transfer-map readback. Preserve
+          * untouched depth and the other packed plane before taking that
+          * route, just as the colour destination is preserved below. */
+         if (wvr->native_depth == info->dst.resource ||
+             wvr->native_stencil == info->dst.resource)
+            wildcat_vbuf_sync_native_zs(pipe, wvr);
+         else if (info->mask & PIPE_MASK_Z)
+            wildcat_vbuf_materialize_shadow_depth(pipe, wvr);
+      }
       if ((info->mask & PIPE_MASK_RGBA) &&
           wvr->native_color == info->dst.resource) {
          struct pipe_box box = {0, 0, 0, fb->width, fb->height, 1};
