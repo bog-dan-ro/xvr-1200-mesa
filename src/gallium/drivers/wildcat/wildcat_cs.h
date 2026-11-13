@@ -54,17 +54,27 @@ wildcat_lighting_copy(struct wc3c_lighting_state *dst,
 
 /*
  * Client command stream: the wildcat_3d_client.h emitter plus the GEM buffer
- * object and the DRM_IOCTL_WILDCAT_SUBMIT plumbing the kernel validator wants.
+ * object control path and the DRM_IOCTL_WILDCAT_SUBMIT plumbing.
  *
  * The kernel caps one DRAW at WC_SUBMIT_MAX_WORDS (a ring slot minus its own
  * privileged prefix, currently ~63k words) and at
  * DRM_WILDCAT_SUBMIT_MAX_ENTRIES typed entries.  WILDCAT_CS_MAX_WORDS stays
- * well inside both so the command BO can be a single fixed allocation.
+ * well inside both so the stream can use a single fixed allocation.
  */
 #define WILDCAT_CS_MAX_WORDS 32768u
 
 /*
- * The command buffer is a RING, not a buffer.
+ * The default command source is `words`, encoded in place at submission.
+ * Since ABI 1.28 the kernel copies this user address before returning and
+ * DMA reads only the kernel's ring.  Payload words are already little endian;
+ * converting just the state/framing avoids a full userspace staging copy.
+ * Render-finished waits are independent of this source's lifetime.
+ *
+ * Both modes retain the arena reservation and reuse waits, preserving the
+ * accepted back-pressure.  WILDCAT_CS_INPLACE=0 also copies into that arena
+ * for A/B controls.  Its allocation and reuse fences are described below.
+ *
+ * The staging command buffer is a RING, not a buffer.
  *
  * A single command BO forces a rendezvous with the engine on every submission:
  * the client cannot refill it until the DMA has finished READING it, so it
@@ -628,7 +638,7 @@ struct wildcat_cs {
     * A transition cuts the batch before a differently indexed primitive. */
    uint32_t stream_execute_function;
 
-   /* Circular command arena, created lazily and never reallocated. */
+   /* Circular pacing arena; WILDCAT_CS_INPLACE=0 also stages words here. */
    uint32_t bo_handle;
    /* True when it is a wildcat GEM object rather than a KMS dumb buffer: a
     * render node cannot call CREATE_DUMB, so it closes with GEM_CLOSE. */
