@@ -131,10 +131,11 @@ st_wildcat_retract_extension(const char *name, bool native)
    if (!strcmp(name, "GL_ATI_blend_equation_separate"))
       return true;
    /* Fake one-sample resources do not implement an explicit per-sample
-    * mask on the private native MSAA window attachment. Keep the FBO
-    * multisample APIs and ARB_multisample's native sample coverage. */
-   if (!strcmp(name, "GL_ARB_texture_multisample") ||
-       !strcmp(name, "GL_ARB_texture_storage_multisample"))
+    * mask on the private native MSAA window attachment. The separate
+    * ARB_texture_storage_multisample contract only adds immutable storage
+    * and parameter APIs, with ARB_texture_storage as its dependency. Keep
+    * that proved one-sample FBO route and ARB_multisample's native coverage. */
+   if (!strcmp(name, "GL_ARB_texture_multisample"))
       return true;
    if (!native)
       return false;
@@ -163,12 +164,9 @@ st_filter_wildcat_legacy_extensions(struct gl_context *ctx,
     * Gallium caps, so the screen override alone cannot retract its string. */
    if (screen->caps.accelerated)
       ctx->Extensions.ARB_occlusion_query = GL_FALSE;
-   /* This bit gates public multisample texture targets, their allocation,
-    * queries and sample-mask entry points. DRI's private window MSAA uses
-    * pipe resources directly and ARB_multisample's separate coverage state.
-    * Clear the API bit too, so Query2 reports these retracted targets as
-    * unsupported. Keep FakeSWMSAA and the FBO renderbuffer APIs. */
-   ctx->Extensions.ARB_texture_multisample = GL_FALSE;
+   /* Keep the internal multisample flag: immutable one-sample texture
+    * storage uses the same target validation. Its public storage extension
+    * is independent of the filtered explicit-mask/shader-sampling string. */
    /* Keep softpipe's unclamped-color machinery for fixed-function fog:
     * clearing either the Gallium cap or this internal flag fails GL 1.0/1.1
     * fog tests.  The public float-color string is filtered above. */
