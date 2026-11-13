@@ -116,10 +116,19 @@ st_wildcat_retract_extension(const char *name, bool native)
        * public vertex program in the Wildcat GL 1.3 context. */
       "GL_ARB_vertex_attrib_binding",
       "GL_ARB_vertex_type_10f_11f_11f_rev",
+      /* This selector promises unsigned-integer sampling, but legacy
+       * fixed-function shaders use float samplers. Keep stencil8 storage
+       * and renderbuffers; their useful CPU/FBO route is independent. */
+      "GL_ARB_stencil_texturing",
    };
 
    /* KHR_no_error requires GL 2.0 even for the GL 1.3 software control. */
    if (!strcmp(name, "GL_KHR_no_error"))
+      return true;
+   /* The public SPARC GLX lookup has no ATI entry point, in either mode.
+    * Keep the separately proved EXT/core blend-equation interface and its
+    * shared internal flag. Filtering one alias must not disable that route. */
+   if (!strcmp(name, "GL_ATI_blend_equation_separate"))
       return true;
    /* Fake one-sample resources do not implement an explicit per-sample
     * mask on the private native MSAA window attachment. Keep the FBO
