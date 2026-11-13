@@ -7276,8 +7276,10 @@ _mesa_TextureStorage2DMultisampleEXT(GLuint texture, GLenum target, GLsizei samp
    struct gl_texture_object *texObj;
    GET_CURRENT_CONTEXT(ctx);
 
-   texObj = lookup_texture_ext_dsa(ctx, target, texture,
-                                   "glTextureStorage2DMultisampleEXT");
+   /* As with the non-multisample EXT storage APIs, a generated name may
+    * not have been bound yet. Initialize its target before validation. */
+   texObj = _mesa_lookup_or_create_texture(ctx, target, texture, false, true,
+                                          "glTextureStorage2DMultisampleEXT");
    if (!texObj)
       return;
 
@@ -7299,8 +7301,8 @@ _mesa_TextureStorage3DMultisampleEXT(GLuint texture, GLenum target, GLsizei samp
    struct gl_texture_object *texObj;
    GET_CURRENT_CONTEXT(ctx);
 
-   texObj = lookup_texture_ext_dsa(ctx, target, texture,
-                                   "glTextureStorage3DMultisampleEXT");
+   texObj = _mesa_lookup_or_create_texture(ctx, target, texture, false, true,
+                                          "glTextureStorage3DMultisampleEXT");
    if (!texObj)
       return;
 
