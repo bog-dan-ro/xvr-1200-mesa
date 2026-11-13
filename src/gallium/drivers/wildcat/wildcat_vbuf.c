@@ -23023,6 +23023,15 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
 
    old_fb = &wvr->softpipe->framebuffer;
    prev_cbuf = old_fb->nr_cbufs ? old_fb->cbufs[0].texture : NULL;
+   /* A depth-only or other software FBO can release the window's native
+    * target below. Preserve its packed planes while the outgoing mapping
+    * and lease still describe them. A later read cannot reconstruct those
+    * pixels after the target has changed. Shared-ZS rebinds need no copy. */
+   if (old_fb->zsbuf.texture &&
+       (!fb || old_fb->zsbuf.texture != fb->zsbuf.texture) &&
+       (wvr->native_depth == old_fb->zsbuf.texture ||
+        wvr->native_stencil == old_fb->zsbuf.texture))
+      wildcat_vbuf_sync_native_zs(pipe, wvr);
    wildcat_cs_x11_update(&wvr->cs);
    wvr->x11_policy_valid = false;
    if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
