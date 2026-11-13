@@ -1874,10 +1874,7 @@ static void wildcat_report_drops(void)
                 wildcat_drops.batch_boundary,
                 wildcat_drops.frames ?
                 (double)wildcat_drops.submit_count / wildcat_drops.frames : 0.0);
-   if (wildcat_drops.submit_count && !wildcat_drops.bo_words)
-      mesa_logw("wildcat: command source encoded in place; kernel copies "
-                "before returning\n");
-   else if (wildcat_drops.submit_count)
+   if (wildcat_drops.submit_count)
       mesa_logw("wildcat: command arena %u KiB: %u of %u submissions stalled "
                 "waiting for the engine to release the bytes they reuse "
                 "(%.1f%%)\n",
