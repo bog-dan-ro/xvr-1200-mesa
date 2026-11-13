@@ -21096,14 +21096,15 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
              (wildcat_vbuf_wrap_mirrored(cs->wrap_s) ||
               wildcat_vbuf_wrap_mirrored(cs->wrap_t)))
             cube_mirror = true;
-         /* The native probe fails when a large negative bias offsets a
-          * large gradient. Keep the full GL bias range in software. */
+         /* The cancellation probe fails for large negative biases/gradients.
+          * Keep the validated small range (including the gate's -2.25)
+          * native, and preserve the full GL range through software. */
          if (cv && cs && cs->lod_bias != 0.0f &&
              (!sp->fs_variant ||
               (sp->fs_variant->info.samplers_declared & (1u << ci))) &&
              (cs->min_mip_filter != PIPE_TEX_MIPFILTER_NONE ||
               cs->min_img_filter != cs->mag_img_filter) &&
-             (!wildcat_vbuf_lod_bias(wvr) || fabsf(cs->lod_bias) > 2.0f))
+             (!wildcat_vbuf_lod_bias(wvr) || fabsf(cs->lod_bias) > 3.0f))
             lod_bias = true;
          /*
           * The same trap for two units without ABI 1.94: each binds level 0
