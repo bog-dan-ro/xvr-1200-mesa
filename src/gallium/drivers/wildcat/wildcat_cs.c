@@ -132,6 +132,18 @@ wildcat_cs_submit_disabled(void)
    return cached != 0;
 }
 
+/* The DRAW ioctl copies the source before returning (ABI 1.28).  Keep the
+ * former arena copy as a same-binary performance/control arm. */
+static bool
+wildcat_cs_inplace(void)
+{
+   static int cached = -1;
+
+   if (cached < 0)
+      cached = debug_get_bool_option("WILDCAT_CS_INPLACE", true);
+   return cached != 0;
+}
+
 /*
  * WILDCAT_CULL_BASE_LEGACY=1 restores the per-face cull pair this driver
  * sent before following the vendor: the base keyed on the texture alone,
@@ -569,7 +581,7 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
     */
    cs->blend_constant_supported = cs->blend_supported &&
       info->abi_major == 1 && info->abi_minor >= 30;
-   cs->bo_words = wildcat_cs_arena_words();
+   cs->bo_words = wildcat_cs_inplace() ? 0 : wildcat_cs_arena_words();
    cs->stream.words = cs->words;
    cs->stream.capacity = WILDCAT_CS_MAX_WORDS;
    cs->stream.entries = cs->entries;
@@ -3240,6 +3252,37 @@ wildcat_cs_entries_tile(const struct wildcat_cs *cs)
    return cursor == cs->stream.count;
 }
 
+/* Payload words already have their wire byte order.  Only framing and state
+ * words need conversion; dst may be the original stream once it is consumed.
+ * Applying this in place twice restores the host-order framing on an error. */
+static void
+wildcat_cs_encode(struct wildcat_cs *cs, uint32_t *dst)
+{
+   if (wildcat_cs_entries_tile(cs)) {
+      for (uint32_t e = 0; e < cs->stream.entry_count; e++) {
+         const struct wc3c_entry *ent = &cs->entries[e];
+         uint32_t off = ent->offset_words, n = ent->words;
+
+         if (wildcat_cs_entry_carries_payload(ent->type) && n > 3) {
+            wildcat_store_le32(&dst[off], cs->words[off]);
+            wildcat_store_le32(&dst[off + 1], cs->words[off + 1]);
+            if (dst != cs->words)
+               memcpy(&dst[off + 2], &cs->words[off + 2],
+                      (size_t)(n - 3) * sizeof(uint32_t));
+            wildcat_store_le32(&dst[off + n - 1], cs->words[off + n - 1]);
+         } else {
+            for (uint32_t i = 0; i < n; i++)
+               wildcat_store_le32(&dst[off + i], cs->words[off + i]);
+         }
+      }
+   } else {
+      /* Preserve the old malformed-stream behavior: the kernel diagnoses
+       * the invalid entry table against a fully initialized command copy. */
+      for (uint32_t i = 0; i < cs->stream.count; i++)
+         wildcat_store_le32(&dst[i], cs->words[i]);
+   }
+}
+
 /*
  * A render-finished boundary has passed, so every queued DRAW's source has
  * certainly been consumed: drop the whole fence FIFO instead of asking the
@@ -3326,6 +3369,7 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    int64_t submit_t0 = os_time_get_nano();
    uint32_t offset = 0;
    uint32_t *dst;
+   bool inplace;
    int ret;
 
    /* Whatever happens below, this stream has been consumed: the next
@@ -3368,46 +3412,20 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    if (wildcat_cs_submit_disabled())
       return 0;
 
-   if (!wildcat_cs_ensure_bo(cs) || cs->stream.count > cs->bo_words)
-      return -1;
-   if (!wildcat_cs_reserve(cs, cs->stream.count, &offset))
-      return -1;
-
-   /* The command BO holds little-endian words on every host. */
-   dst = (uint32_t *)(cs->bo_map) + offset;
-   if (wildcat_cs_entries_tile(cs)) {
-      /*
-       * The vertex payloads are already little-endian -- the packer writes
-       * them that way (wildcat_pack_float) precisely so this pass does not
-       * have to touch them word by word.  They are ~96% of a stream, so what
-       * is left is a memcpy of one contiguous span per primitive plus a
-       * handful of framing words.
-       */
-      for (uint32_t e = 0; e < cs->stream.entry_count; e++) {
-         const struct wc3c_entry *ent = &cs->entries[e];
-         uint32_t off = ent->offset_words, n = ent->words;
-
-         if (wildcat_cs_entry_carries_payload(ent->type) && n > 3) {
-            wildcat_store_le32(&dst[off], cs->words[off]);
-            wildcat_store_le32(&dst[off + 1], cs->words[off + 1]);
-            memcpy(&dst[off + 2], &cs->words[off + 2],
-                   (size_t)(n - 3) * sizeof(uint32_t));
-            wildcat_store_le32(&dst[off + n - 1], cs->words[off + n - 1]);
-         } else {
-            for (uint32_t i = 0; i < n; i++)
-               wildcat_store_le32(&dst[off + i], cs->words[off + i]);
-         }
-      }
+   inplace = wildcat_cs_inplace();
+   if (inplace) {
+      /* No engine reference survives this ioctl: the kernel validates its
+       * own copy and copies that into its DMA ring.  The next begin resets
+       * this consumed stream, so its large packed payload need not move. */
+      dst = cs->words;
    } else {
-      /*
-       * Entries did not tile the stream, so there is no way to say which words
-       * are payload.  The kernel would refuse this stream anyway; swap all of
-       * it so the failure it reports is about the stream and not about
-       * whatever was left in the buffer.
-       */
-      for (uint32_t i = 0; i < cs->stream.count; i++)
-         wildcat_store_le32(&dst[i], cs->words[i]);
+      if (!wildcat_cs_ensure_bo(cs) || cs->stream.count > cs->bo_words)
+         return -1;
+      if (!wildcat_cs_reserve(cs, cs->stream.count, &offset))
+         return -1;
+      dst = (uint32_t *)cs->bo_map + offset;
    }
+   wildcat_cs_encode(cs, dst);
 
    for (uint32_t i = 0; i < cs->stream.entry_count; i++) {
       entries[i].type = cs->entries[i].type;
@@ -3431,6 +3449,8 @@ wildcat_cs_submit(struct wildcat_cs *cs)
 
    ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
    if (ret) {
+      if (inplace)
+         wildcat_cs_encode(cs, cs->words);
       mesa_logw("wildcat: SUBMIT/DRAW failed: %s\n", strerror(errno));
       /*
        * EBUSY means this file may not write the destination it is pointed at,
@@ -3492,19 +3512,13 @@ wildcat_cs_submit(struct wildcat_cs *cs)
    cs->last_draw_seq = submit.out_sequence;
    cs->render_pending = true;
    cs->submit_count++;
-   wildcat_cs_fence_push(cs, submit.out_sequence);
+   if (!inplace)
+      wildcat_cs_fence_push(cs, submit.out_sequence);
 
    /*
-    * Deliberately NO wait here.  This slot's own fence is checked when it comes
-    * round again, and every kernel operation that has to observe these draws
-    * drains the ring itself, so blocking now would only stop the CPU from
-    * building the next batch while this one transfers.
-    *
-    * This is NOT the earlier experiment that deleted the wait outright and
-    * made a matched scene twice as slow:
-    * that one kept a single command buffer, so the fence it removed was the one
-    * protecting the buffer it was about to overwrite.  The fence is still here,
-    * it has just moved to the point where it is actually needed.
+    * Render completion still belongs to FINISH, SWAP and CPU access.  The
+    * staging control retains its arena-reuse fences; the in-place source is
+    * already consumed when the ioctl returns, independently of DMA progress.
     */
    cs->submit_ns += os_time_get_nano() - submit_t0;
    return 0;
