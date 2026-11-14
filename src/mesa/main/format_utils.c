@@ -993,6 +993,27 @@ convert_ubyte(void *void_dst, int num_dst_channels,
       }
       break;
    case MESA_ARRAY_FORMAT_TYPE_UBYTE:
+      /* RGB uploads into RGBA storage need no per-pixel swizzle lookup.
+       * Keep this byte based: rows and either pointer may be unaligned. */
+      if (num_src_channels == 3 && num_dst_channels == 4 &&
+          swizzle[0] == MESA_FORMAT_SWIZZLE_X &&
+          swizzle[1] == MESA_FORMAT_SWIZZLE_Y &&
+          swizzle[2] == MESA_FORMAT_SWIZZLE_Z &&
+          swizzle[3] == MESA_FORMAT_SWIZZLE_ONE) {
+         const uint8_t *src = void_src;
+         uint8_t *dst = void_dst;
+
+         for (int i = 0; i < count; i++) {
+            const uint8_t r = src[0], g = src[1], b = src[2];
+            dst[0] = r;
+            dst[1] = g;
+            dst[2] = b;
+            dst[3] = one;
+            src += 3;
+            dst += 4;
+         }
+         return;
+      }
       SWIZZLE_CONVERT(uint8_t, uint8_t, src);
       break;
    case MESA_ARRAY_FORMAT_TYPE_BYTE:
