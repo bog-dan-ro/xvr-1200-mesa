@@ -305,6 +305,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       features & DRM_WILDCAT_FEATURE_POINTS_LINES;
    cs->packed_vertex_level = (features & DRM_WILDCAT_FEATURE_PACKED_VERTEX) ?
       wildcat_cs_packed_vertex_cap() : 0;
+   cs->position4_supported = info->abi_major == 1 && info->abi_minor >= 115 &&
+      debug_get_bool_option("WILDCAT_XYZW", true);
    cs->primitive_raster.primitive = WC3C_PRIMITIVE_TRIANGLES;
    cs->primitive_raster.point_size = 1.0f;
    cs->primitive_raster.line_width = 1.0f;
@@ -2663,6 +2665,19 @@ multisample_functions:
  * vertices, and the terminating 0x61c00000.  Kept next to the emitter it
  * mirrors so the two cannot drift apart silently.
  */
+static bool
+wildcat_cs_packed_layout(const struct wildcat_cs *cs, uint32_t *stride,
+                         uint32_t *iva)
+{
+   if (cs->packed & WILDCAT_CS_PACKED_XYZW)
+      return cs->position4_supported && !cs->fog_active &&
+         !(cs->packed & WILDCAT_CS_PACKED_XY) &&
+         wc3c_vertex_layout_packed4(wildcat_cs_texcoords(cs), stride, iva);
+   return wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
+                                  cs->packed & WILDCAT_CS_PACKED_XY,
+                                  stride, iva);
+}
+
 static uint32_t
 wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
 {
@@ -2675,9 +2690,7 @@ wildcat_cs_prim_words(const struct wildcat_cs *cs, uint32_t n_vertices)
       return wc3c_attr_words(n_vertices, cs->rgba_vertices, cs->normals);
 
    if (cs->packed) {
-      if (!wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
-                                     cs->packed & WILDCAT_CS_PACKED_XY,
-                                     &stride, &iva))
+      if (!wildcat_cs_packed_layout(cs, &stride, &iva))
          return WILDCAT_CS_MAX_WORDS;
       return 3 + n_vertices * stride;
    }
@@ -3023,9 +3036,7 @@ wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
       uint32_t words, iva;
 
       if (!wildcat_cs_packed_ok(cs) ||
-          !wc3c_vertex_layout_packed(wildcat_cs_texcoords(cs),
-                                     cs->packed & WILDCAT_CS_PACKED_XY,
-                                     &words, &iva))
+          !wildcat_cs_packed_layout(cs, &words, &iva))
          return -1;
       wc3c_emit_triangles_iva(&cs->stream, vertices, n_vertices, words, iva,
                               wc3c_target_exec_function(&cs->cull,
