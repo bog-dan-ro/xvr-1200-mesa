@@ -1,3 +1,11 @@
+mesa (26.2.7+xvr1-1) unstable; urgency=medium
+
+  * Rebase Wildcat onto Mesa 26.2.7, retaining Debian 26.2.6 packaging.
+  * Include native primitives, dual-head isolation and bounded presentation damage.
+  * Include the validated extension routing and packed YCbCr fixes.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 14 Nov 2026 13:38:23 +0200
+
 mesa (26.2.6+xvr2-1) unstable; urgency=medium
 
   * wildcat: send triangle strips and fans natively under their own begin
