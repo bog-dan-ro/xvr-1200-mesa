@@ -771,6 +771,15 @@ struct wildcat_vbuf_render {
     * still takes the shadow, which is what keeps front and back distinct.
     */
    struct pipe_resource *freshen_target;
+   /* Snapshot lineage is per backing, independent of X's exposure damage.
+    * The dirty region is a bounded conservative box, in target top rows.
+    * Unknown/new/recycled backing starts with serial 0 (full-copy fallback).
+    * A completed snapshot preserves the whole drawable for that serial. */
+   struct pipe_resource *present_backing;
+   uint32_t present_serial;
+   uint64_t present_context_generation;
+   uint32_t present_damage[4];
+   bool present_dirty;
    /*
     * The windowed display attachments flushed since the last flush, most
     * recent first.  At swap the dri frontend flushes every attachment and
@@ -3120,11 +3129,47 @@ wildcat_vbuf_exclusive_window(const struct wildcat_vbuf_render *wvr)
 }
 
 static void
-wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
+wildcat_vbuf_mark_native_color_box(struct wildcat_vbuf_render *wvr,
+                                    const struct pipe_scissor_state *scissor)
 {
    const struct pipe_framebuffer_state *fb = &wvr->softpipe->framebuffer;
 
    if (fb->nr_cbufs && fb->cbufs[0].texture) {
+      unsigned x = 0, y = 0, w = fb->width, h = fb->height;
+
+      if (wvr->native_color != fb->cbufs[0].texture ||
+          wvr->present_backing != fb->cbufs[0].texture) {
+         wvr->present_serial = 0;
+         wvr->present_dirty = false;
+         pipe_resource_reference(&wvr->present_backing, fb->cbufs[0].texture);
+      }
+      if (scissor) {
+         x = MIN2(scissor->minx, fb->width);
+         y = MIN2(scissor->miny, fb->height);
+         w = MIN2(scissor->maxx, fb->width) - x;
+         h = MIN2(scissor->maxy, fb->height) - y;
+         if (!wvr->last_flip_y)
+            y = fb->height - y - h;
+      }
+      if (w && h) {
+         uint32_t *b = wvr->present_damage;
+         if (wvr->present_dirty) {
+            unsigned x1 = MAX2(b[0] + b[2], x + w);
+            unsigned y1 = MAX2(b[1] + b[3], y + h);
+            b[0] = MIN2(b[0], x);
+            b[1] = MIN2(b[1], y);
+            b[2] = x1 - b[0];
+            b[3] = y1 - b[1];
+         } else {
+            b[0] = x; b[1] = y; b[2] = w; b[3] = h;
+         }
+         /* One box bounds memory/work; near-full damage uses the full packet. */
+         if ((uint64_t)b[2] * b[3] * 4 >= (uint64_t)fb->width * fb->height * 3) {
+            b[0] = b[1] = 0;
+            b[2] = fb->width; b[3] = fb->height;
+         }
+         wvr->present_dirty = true;
+      }
       pipe_resource_reference(&wvr->native_color, fb->cbufs[0].texture);
       if (fb->cbufs[0].texture->bind &
           (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
@@ -3144,6 +3189,14 @@ wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
    }
 }
 
+static void
+wildcat_vbuf_mark_native_color(struct wildcat_vbuf_render *wvr)
+{
+   /* Clears, restores, pixel copies and ownership adoption default to full.
+    * Only validated draw output has a proved scissor bound. */
+   wildcat_vbuf_mark_native_color_box(wvr, NULL);
+}
+
 /* A window buffer's shadow became newer than its IMAGE (or the IMAGE was
  * lost): NULL means every buffer. */
 static void
@@ -3159,6 +3212,11 @@ static void
 wildcat_vbuf_mark_software_color(struct wildcat_vbuf_render *wvr,
                                  struct pipe_resource *resource)
 {
+   if (!resource || resource == wvr->present_backing) {
+      wvr->present_serial = 0;
+      wvr->present_dirty = false;
+   }
+
    if (!resource)
       return;
    pipe_resource_reference(&wvr->software_color, resource);
@@ -3173,6 +3231,11 @@ static void
 wildcat_vbuf_invalidate_native_color(struct wildcat_vbuf_render *wvr,
                                      struct pipe_resource *resource)
 {
+   if (!resource || resource == wvr->present_backing) {
+      wvr->present_serial = 0;
+      wvr->present_dirty = false;
+   }
+
    if (!resource || wvr->native_color == resource)
       pipe_resource_reference(&wvr->native_color, NULL);
    if (!resource || wvr->glass_holder == resource)
@@ -3256,7 +3319,9 @@ static void
 wildcat_vbuf_mark_native_outputs(struct wildcat_vbuf_render *wvr)
 {
    if (wildcat_vbuf_draw_writes_color(wvr))
-      wildcat_vbuf_mark_native_color(wvr);
+      wildcat_vbuf_mark_native_color_box(wvr,
+         wvr->softpipe->rasterizer && wvr->softpipe->rasterizer->scissor ?
+         &wvr->softpipe->scissors[0] : NULL);
    if (wildcat_vbuf_draw_writes_depth(wvr))
       wildcat_vbuf_mark_native_depth(wvr);
    /*
@@ -22684,8 +22749,22 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
        * still identifies the producer to the DDX, without copying its frame. */
       if (wvr->cs.x11_client && wvr->cs.double_buffered)
          return true;
-      if (!wildcat_cs_snapshot_copy(&wvr->cs, gem, fb->width, fb->height,
-                                    &grants)) {
+      uint32_t damage[4] = {0};
+      uint32_t serial = wvr->present_backing == res ? wvr->present_serial : 0;
+      if (wvr->present_dirty)
+         memcpy(damage, wvr->present_damage, sizeof(damage));
+      simple_mtx_lock(&wvr->screen->snapshots.mutex);
+      if (wvr->screen->presentation_contexts != 1 ||
+          wvr->present_context_generation != wvr->screen->presentation_generation ||
+          wvr->screen->presentation_generation == UINT64_MAX)
+         serial = 0;
+      int copied = wildcat_cs_snapshot_copy(&wvr->cs, gem, fb->width, fb->height,
+                                             &grants, &serial, damage);
+      wvr->present_context_generation = wvr->screen->presentation_generation;
+      simple_mtx_unlock(&wvr->screen->snapshots.mutex);
+      if (!copied) {
+         wvr->present_serial = serial;
+         wvr->present_dirty = false;
          wildcat_drops.snapshot_copies++;
          if (!grants)
             return false;
@@ -23093,6 +23172,14 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
                  eligible && wvr->cs.offscreen_target &&
                  wvr->cs.target_width == fb->width &&
                  wvr->cs.target_height == fb->height;
+
+   if (old_fb->width != fb->width || old_fb->height != fb->height ||
+       old_fb->nr_cbufs != fb->nr_cbufs ||
+       (old_fb->nr_cbufs && fb->nr_cbufs &&
+        old_fb->cbufs[0].texture != fb->cbufs[0].texture)) {
+      wvr->present_serial = 0;
+      wvr->present_dirty = false;
+   }
 
    /* The hardware accumulation store has no drawable identity.  A bind may
     * move the target or change its placement, so only CLEAR/LOAD in the new
@@ -24728,6 +24815,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
+   pipe_resource_reference(&wvr->present_backing, NULL);
    pipe_resource_reference(&wvr->native_color, NULL);
    pipe_resource_reference(&wvr->glass_holder, NULL);
    pipe_resource_reference(&wvr->win_buf[WC_WIN_FRONT], NULL);
@@ -24742,6 +24830,11 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
       pipe_resource_reference(&wvr->shadow_color[i].res, NULL);
    wildcat_vbuf_tex_release_all(wvr);
    wildcat_cs_fini(&wvr->cs);
+   simple_mtx_lock(&wvr->screen->snapshots.mutex);
+   wvr->screen->presentation_contexts--;
+   if (wvr->screen->presentation_generation != UINT64_MAX)
+      wvr->screen->presentation_generation++;
+   simple_mtx_unlock(&wvr->screen->snapshots.mutex);
    align_free(wvr->vertex_buffer);
    free(wvr->readback_scratch);
    FREE(wvr);
@@ -24921,6 +25014,11 @@ wildcat_vbuf_install(struct pipe_context *context)
    mesa_logw("wildcat: native draw path installed (mode %d, scanout %ux%u)\n",
              (int)wildcat_native_mode(), screen->scanout_width,
              screen->scanout_height);
+   simple_mtx_lock(&screen->snapshots.mutex);
+   screen->presentation_contexts++;
+   if (screen->presentation_generation != UINT64_MAX)
+      screen->presentation_generation++;
+   simple_mtx_unlock(&screen->snapshots.mutex);
 }
 
 /*

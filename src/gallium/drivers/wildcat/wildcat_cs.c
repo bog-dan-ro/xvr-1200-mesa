@@ -541,6 +541,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
       !!(features & DRM_WILDCAT_FEATURE_SNAPSHOT) &&
       info->abi_major == 1 && info->abi_minor >= 66 &&
       debug_get_bool_option("WILDCAT_SNAPSHOT", true);
+   cs->snapshot_damage_supported = cs->snapshot_supported &&
+      info->abi_minor >= 114;
    /* On a render node the cookie interface is the ONLY way to get a target, so
     * offscreen support means that, not the ABI 1.36 ioctl. */
    if (cs->render_node)
@@ -934,7 +936,8 @@ wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
 
 int
 wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
-                         uint32_t width, uint32_t height, uint32_t *grants)
+                         uint32_t width, uint32_t height, uint32_t *grants,
+                         uint32_t *serial, const uint32_t damage[4])
 {
    struct drm_wildcat_snapshot out = {
       .size = sizeof(out),
@@ -944,6 +947,14 @@ wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
       .height = cs->x11_client ? height : 0,
    };
 
+   if (cs->snapshot_damage_supported) {
+      out.op = DRM_WILDCAT_SNAPSHOT_COPY_DAMAGE;
+      out.width = width;
+      out.height = height;
+      out.tex_address = debug_get_bool_option("WILDCAT_PARTIAL_PRESENT", true) ?
+         *serial : 0;
+      memcpy(out.reserved, damage, sizeof(out.reserved));
+   }
    /* The copy reads the target, so every draw of this frame must be in the
     * ring first; the kernel queues the copy behind them on the ring (or, with
     * texcopy_ring=0, drains and finishes them before copying). */
@@ -951,6 +962,7 @@ wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
        drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SNAPSHOT, &out))
       return -1;
    *grants = out.grants;
+   *serial = cs->snapshot_damage_supported ? out.tex_address : 0;
    return 0;
 }
 

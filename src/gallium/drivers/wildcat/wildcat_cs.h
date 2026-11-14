@@ -497,6 +497,7 @@ struct wildcat_cs {
    struct wildcat_hidden_lease *hidden_lease;
    /* ABI 1.66: DRM_IOCTL_WILDCAT_SNAPSHOT, and the screen's slot table. */
    bool snapshot_supported;
+   bool snapshot_damage_supported;
    struct wildcat_snapshots *snapshots;
    /* Native-window multisample store/resolver ownership. */
    bool msaa_supported;
@@ -831,7 +832,8 @@ bool wildcat_cs_snapshot_get(struct wildcat_cs *cs, const void *res,
                              uint32_t height, bool create,
                              struct wildcat_snapshot_slot *out);
 int wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
-                             uint32_t width, uint32_t height, uint32_t *grants);
+                             uint32_t width, uint32_t height, uint32_t *grants,
+                             uint32_t *serial, const uint32_t damage[4]);
 void wildcat_cs_x11_update(struct wildcat_cs *cs);
 int wildcat_cs_snapshot_invalidate(struct wildcat_cs *cs, uint32_t gem_handle);
 /* Consumer side: the snapshot of an imported buffer, granted to this file.

@@ -26,6 +26,11 @@ struct wildcat_screen {
    struct wildcat_hidden_lease hidden_lease;
    /* ABI 1.66 window-buffer snapshots of this screen's file. */
    struct wildcat_snapshots snapshots;
+   /* snapshots.mutex: contexts sharing one drm_file cannot distinguish each
+    * other's writes in the kernel. Partial preservation requires sole context
+    * ownership and an unchanged context generation. */
+   unsigned presentation_contexts;
+   uint64_t presentation_generation;
 
    /*
     * Live scanout mode.  The kernel's 3D target is the currently displayed
