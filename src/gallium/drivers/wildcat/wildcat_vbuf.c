@@ -1647,6 +1647,7 @@ static void wildcat_report_drops(void)
     * diverts every draw and printed nothing at all.
     */
    if (!wildcat_drops.frames && !wildcat_drops.draws_submitted &&
+       !wildcat_drops.mipgen_cpu && !wildcat_drops.mipgen_gpu &&
        !wildcat_drops.hwtl_fallbacks && !wildcat_drops.soft_logicop &&
        !wildcat_drops.soft_stencil && !wildcat_drops.soft_poly_stipple &&
        !wildcat_drops.soft_second_color && !wildcat_drops.soft_fog &&
