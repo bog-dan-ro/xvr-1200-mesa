@@ -672,6 +672,8 @@ struct wildcat_cs {
 
    /* Work has been submitted whose fragments have not been drained yet. */
    bool render_pending;
+   /* ABI 1.115; use the alignment gap before the timers, preserving offsets. */
+   bool position4_supported;
 
    /* SWAP split into its two ioctls; see wildcat_cs_swap. */
    int64_t swap_ioctl_t0;
@@ -1059,6 +1061,7 @@ int wildcat_cs_triangles(struct wildcat_cs *cs, const float *vertices,
 bool wildcat_cs_room_for(const struct wildcat_cs *cs, uint32_t n_vertices);
 
 #define WILDCAT_CS_PACKED_COLOR	1u	/* the colour as one RGBA8 word */
+#define WILDCAT_CS_PACKED_XYZW	4u	/* the position as x,y,z,w */
 #define WILDCAT_CS_PACKED_XY	2u	/* the position as x, y */
 /* The stream's state allows a packed triangle list (ABI 1.72). */
 bool wildcat_cs_packed_ok(const struct wildcat_cs *cs);

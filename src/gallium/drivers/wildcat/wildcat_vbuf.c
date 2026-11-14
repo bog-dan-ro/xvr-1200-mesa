@@ -722,7 +722,7 @@ struct wc_pack_fast {
     * 6 float3 clamped (alpha 1). */
    unsigned col_mode;
    bool rgba;
-   bool pos_2d;			/* R32G32_FLOAT position: z packs as 0 */
+   uint8_t pos_components;	/* 2 (implicit z), 3, or homogeneous 4 */
    bool flat_shade;		/* GL_FLAT: the provoking vertex's colour */
    bool flat_first;		/* ...under the first-vertex convention */
    float flat[4];
@@ -1447,6 +1447,7 @@ static struct {
    unsigned state_full, state_partial, state_skipped;	/* wildcat_cs_begin memo */
    unsigned hwtl_fallbacks;
    unsigned hwtl_bad_format;
+   unsigned hwtl_xyzw_draws; /* ABI 1.115: homogeneous positions on the engine */
    /* Vertex-shader probes actually run, against those a cached result served. */
    unsigned hwtl_probes;
    unsigned hwtl_probe_hits;
@@ -1826,6 +1827,8 @@ static void wildcat_report_drops(void)
                    wildcat_drops.flush_submits,
                    wildcat_drops.flush_finishes);
    }
+   mesa_logw("wildcat: native homogeneous XYZW: %u draws\n",
+             wildcat_drops.hwtl_xyzw_draws);
    mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer, %u packed) on the geometry "
              "engine, %u fell back to the draw module, %u dropped for an "
              "undecodable vertex format; %u shader probes run, %u served "
@@ -3684,8 +3687,9 @@ wildcat_vbuf_rcp_q(float q)
 }
 
 /*
- * Whether some vertex of this batch carries a q other than 1 on the one 2D
- * unit -- the only case the projective layout serves (ABI 1.79).
+ * Whether a vertex has non-unit texture q or reciprocal clip w on the one
+ * 2D unit. The post-viewport position's fourth channel is 1/clip_w; the
+ * projective texture layout preserves it after positions become NDC (ABI 1.79).
  */
 static ATTRIBUTE_NOINLINE bool
 wildcat_vbuf_batch_projective(const struct wildcat_vbuf_render *wvr,
@@ -3695,14 +3699,17 @@ wildcat_vbuf_batch_projective(const struct wildcat_vbuf_render *wvr,
 
    if (!wvr->cs.projective_supported || wvr->texture_units != 1 ||
        !wvr->have_texcoord[0] || !wildcat_cs_textured(&wvr->cs) ||
-       wvr->cs.texture.target != WC3C_TEX_TARGET_2D)
+       wvr->cs.texture.target != WC3C_TEX_TARGET_2D ||
+       wvr->fog_ok || wvr->cs.msaa_active)
       return false;
    for (i = 0; i < n; i++) {
       const float *v = (const float *)(
          (const uint8_t *)wvr->vertex_buffer +
          (size_t)indices[i] * wvr->vertex_size);
 
-      if (v[wvr->coord_offset[0] + 3] != 1.0f)
+      /* The draw module has divided position by clip w.  Its fourth
+       * position channel is now 1/w; preserve it in the texture's q. */
+      if (v[wvr->coord_offset[0] + 3] != 1.0f || v[3] != 1.0f)
          return true;
    }
    return false;
@@ -3740,17 +3747,19 @@ wildcat_vbuf_pack_vertex(const struct wildcat_vbuf_render *wvr,
           * homogeneous form the bias is multiplied by q. */
          const float *c = v + wvr->coord_offset[0];
          const float q = wvr->have_texcoord[0] ? c[3] : 1.0f;
+         const float rhw = v[3];
 
-         if (q != 1.0f)
+         if (q != 1.0f || rhw != 1.0f)
             wildcat_drops.proj_texcoord_fragment++;
-         wildcat_pack_float(&out[0], wvr->have_texcoord[0] ?
-                            c[0] * wvr->tex_s_scale[0] +
-                            wvr->tex_s_bias[0] * q : wvr->tex_s_bias[0]);
-         wildcat_pack_float(&out[1], wvr->have_texcoord[0] ?
-                            c[1] * wvr->tex_t_scale[0] +
-                            wvr->tex_t_bias[0] * q : wvr->tex_t_bias[0]);
-         wildcat_pack_float(&out[2], wvr->have_texcoord[0] ? c[2] : 0.0f);
-         wildcat_pack_float(&out[3], q);
+         /* out[] is little-endian; scale before packing, not afterwards. */
+         wildcat_pack_float(&out[0], (wvr->have_texcoord[0] ?
+                            c[0] * wvr->tex_s_scale[0] + wvr->tex_s_bias[0] * q :
+                            wvr->tex_s_bias[0]) * rhw);
+         wildcat_pack_float(&out[1], (wvr->have_texcoord[0] ?
+                            c[1] * wvr->tex_t_scale[0] + wvr->tex_t_bias[0] * q :
+                            wvr->tex_t_bias[0]) * rhw);
+         wildcat_pack_float(&out[2], wvr->have_texcoord[0] ? c[2] * rhw : 0.0f);
+         wildcat_pack_float(&out[3], q * rhw);
       } else
       for (unsigned u = 0; u < wvr->texture_units; u++) {
          const float *c = v + wvr->coord_offset[u];
@@ -11651,8 +11660,8 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
     * batch at begin (glwcclip's `after` arm). */
    wildcat_cs_set_clip(&wvr->cs, 0, NULL);
    wildcat_cs_set_cull(&wvr->cs, false, false, true);
-   /* ABI 1.79: a triangle batch whose one 2D unit has some q != 1 sends the
-    * projective (s, t, r, q) for the rasterizer to divide per fragment; see
+   /* ABI 1.79: preserve texture q and reciprocal clip w through projective
+    * (s, t, r, q) coordinates for the rasterizer to divide per fragment; see
     * wildcat_vbuf_rcp_q for why the per-vertex divide is only exact when q is
     * constant across a primitive. */
    wildcat_cs_set_projective(&wvr->cs,
@@ -16836,7 +16845,7 @@ wc_clamp01(float v)
       pp = (const float *)(f->pos_base + (size_t)vi * f->pos_stride);       \
       wildcat_pack_float(&o[pos_off + 0], pp[0]);                           \
       wildcat_pack_float(&o[pos_off + 1], pp[1]);                           \
-      wildcat_pack_float(&o[pos_off + 2], f->pos_2d ? 0.0f : pp[2]);        \
+      wildcat_pack_float(&o[pos_off + 2], f->pos_components == 2 ? 0.0f : pp[2]);        \
       n++;                                                                  \
    } while (0)
 
@@ -17289,7 +17298,8 @@ wildcat_hwtl_draw(struct wildcat_vbuf_render *wvr,
    int pos_slot, col_slot, tex_slot[2];
    unsigned units;
    bool flip_y, textured, rgba = false, cull_on, cull_front, front_ccw;
-   bool pos_is_2d, col_is_constant, col_is_passthrough, col_needs_clamp;
+   bool pos_is_2d, pos_4d = false;
+   bool col_is_constant, col_is_passthrough, col_needs_clamp;
    bool tex_is_passthrough[2], tex_fast2f[2];
    bool pack_fast = false;
    struct wc_pack_fast *const pf = &wvr->pack_fast_state;
@@ -18388,9 +18398,7 @@ probed:
    if (wc_hwtl_position_components(pos_attr.format) > 3 &&
        !wc_hwtl_position_w_is_one(&pos_attr, info, idx, draw_one,
                                   max_index)) {
-      wildcat_hwtl_fallback(wvr, "a four-component position whose w is "
-                            "not 1");
-      return false;
+      pos_4d = true;
    }
 
    /*
@@ -18549,6 +18557,40 @@ probed:
                                "colour that varies inside a primitive" :
                                "flat shading with a colour that varies "
                                "inside a primitive");
+         return false;
+      }
+   }
+
+   /* ABI 1.115: the vendor's V4f/C4ub[/T2f] triangle path.  Preserve
+    * w, and keep every unmeasured state on the homogeneous software clipper.
+    * The maps were verified on all four input components, including w. */
+   if (pos_4d) {
+      bool ok = wvr->cs.position4_supported && wvr->cs.packed_vertex_level &&
+         wildcat_pack_fast_enabled() && info->mode == MESA_PRIM_TRIANGLES &&
+         !lit && !texgen_codes && !linear_texgen && !pos_eye && !clip_hw &&
+         !poly_hw && !ngon_hw && !wvr->fog_ok && !wvr->cs.msaa_active &&
+         !wvr->bitmap_alpha_carrier && !rast->flatshade &&
+         rast->fill_front == PIPE_POLYGON_MODE_FILL &&
+         rast->fill_back == PIPE_POLYGON_MODE_FILL &&
+         pos_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT && pos_attr.aligned &&
+         col_slot >= 0 && col.linear && wc_hwtl_is_identity(&col) &&
+         (col_attr.format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+          col_attr.format == PIPE_FORMAT_B8G8R8A8_UNORM) &&
+         ((!textured && texcoords == 0) ||
+          (textured && units == 1 && texcoords == 2 &&
+           wvr->cs.texture.target == WC3C_TEX_TARGET_2D &&
+           tex_slot[0] >= 0 && tex[0].linear && !tex[0].two &&
+           wc_hwtl_is_identity(&tex[0]) && tex_attr[0].aligned &&
+           tex_attr[0].format == PIPE_FORMAT_R32G32_FLOAT &&
+           wvr->tex_s_scale[0] == 1.0f && wvr->tex_s_bias[0] == 0.0f &&
+           wvr->tex_t_scale[0] == 1.0f && wvr->tex_t_bias[0] == 0.0f));
+
+      /* A true affine bias cannot be folded into the w column when w varies. */
+      for (i = 0; i < 4; i++)
+         ok = ok && pos.bias[i] == 0.0f;
+      if (!ok) {
+         wildcat_hwtl_fallback(wvr, "non-unit position w outside the native "
+                               "XYZW envelope");
          return false;
       }
    }
@@ -18972,8 +19014,7 @@ probed:
       !linear_texgen &&
       !pos_eye && !wvr->bitmap_alpha_carrier &&
       !ngon_hw && !hw_flat &&
-      /* A vec4 position reaches here only with every w 1; the fast loops
-       * read x, y, z and skip it. */
+      /* Non-unit w takes the packed XYZW loop; other loops keep XYZ. */
       (pos_attr.format == PIPE_FORMAT_R32G32B32_FLOAT ||
        pos_attr.format == PIPE_FORMAT_R32G32B32A32_FLOAT || pos_is_2d) &&
       pos_attr.aligned &&
@@ -19006,7 +19047,7 @@ probed:
             (col_needs_clamp ? 6u : 5u);
       pf->pos_base = pos_attr.base;
       pf->pos_stride = pos_attr.stride;
-      pf->pos_2d = pos_is_2d;
+      pf->pos_components = pos_4d ? 4u : pos_is_2d ? 2u : 3u;
       pf->idx = idx;
       pf->index_size = info->index_size;
       pf->start = draw_one->start;
@@ -19783,6 +19824,8 @@ probed:
    else if (!wildcat_cs_submit(&wvr->cs))
       wildcat_vbuf_mark_native_outputs(wvr);
    wildcat_drops.hwtl_draws++;
+   if (pos_4d)
+      wildcat_drops.hwtl_xyzw_draws++;
    return true;
 
 unsupported_format:
@@ -25074,7 +25117,9 @@ wildcat_vbuf_install(struct pipe_context *context)
       wildcat_pack_float(&o[base + 1], pp[0]);                              \
       wildcat_pack_float(&o[base + 2], pp[1]);                              \
       if (!xy)                                                              \
-         wildcat_pack_float(&o[base + 3], f->pos_2d ? 0.0f : pp[2]);        \
+         wildcat_pack_float(&o[base + 3], f->pos_components == 2 ? 0.0f : pp[2]); \
+      if (xyzw)                                                             \
+         wildcat_pack_float(&o[base + 4], pp[3]);                             \
       n++;                                                                  \
    } while (0)
 
@@ -25130,7 +25175,7 @@ wc_pack_packed_list_pow2(const struct wc_pack_fast *f, bool xy,
    const int64_t bias = f->bias;
    const size_t max_index = f->max_index;
    const bool bgra = f->col_mode != 1;
-   const bool z_zero = f->pos_2d;
+   const bool z_zero = (f->pos_components == 2);
    unsigned tex_shift = 0, col_shift, pos_shift, k;
    uint32_t *o = packed;
 
@@ -25180,7 +25225,8 @@ wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
 {
    const unsigned base = f->tex_base ? 2u : 0u;
    const bool xy = (layout & WILDCAT_CS_PACKED_XY) != 0;
-   const unsigned stride = base + (xy ? 3u : 4u);
+   const bool xyzw = (layout & WILDCAT_CS_PACKED_XYZW) != 0;
+   const unsigned stride = base + (xy ? 3u : xyzw ? 5u : 4u);
    const unsigned start = f->start;
    unsigned n = 0, t;
 
@@ -25191,7 +25237,7 @@ wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
       const unsigned k0 = start + first_tri * 3u, k1 = k0 + ntris * 3u;
       unsigned k;
 
-      if (wc_pack_packed_list_pow2(f, xy, packed, k0, k1))
+      if (!xyzw && wc_pack_packed_list_pow2(f, xy, packed, k0, k1))
          return;
       switch (f->index_size) {
       case 0:
@@ -25267,7 +25313,8 @@ wc_pack_fast_packed_layout(const struct wildcat_vbuf_render *wvr,
        !wildcat_cs_packed_ok(&wvr->cs))
       return 0;
    return WILDCAT_CS_PACKED_COLOR |
-          (f->pos_2d && wvr->cs.packed_vertex_level >= 2 ?
+          (f->pos_components == 4 ? WILDCAT_CS_PACKED_XYZW : 0u) |
+          (f->pos_components == 2 && wvr->cs.packed_vertex_level >= 2 ?
            WILDCAT_CS_PACKED_XY : 0u);
 }
 
