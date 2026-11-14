@@ -259,6 +259,9 @@ struct draw_context
 
    bool flushing;         /**< debugging/sanity */
    bool suspend_flushing; /**< internally set */
+   /* Native-vertex drivers can prepare the interpreter only when executing
+    * a software draw. Both non-LLVM middle ends prepare before running. */
+   bool defer_vs_prepare;
 
    /* Flags set if API requires clipping in these planes and the
     * driver doesn't indicate that it can do it for us.
