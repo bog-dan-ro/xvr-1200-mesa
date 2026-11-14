@@ -258,6 +258,9 @@ struct draw_context
 
    bool flushing;         /**< debugging/sanity */
    bool suspend_flushing; /**< internally set */
+   /* Native-vertex drivers can prepare the interpreter only when executing
+    * a software draw. Both non-LLVM middle ends prepare before running. */
+   bool defer_vs_prepare;
 
    bool tess_ccw_flip; /**< flip tess ccw during execution */
 

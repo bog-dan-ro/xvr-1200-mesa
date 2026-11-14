@@ -25017,6 +25017,10 @@ wildcat_vbuf_install(struct pipe_context *context)
     */
    wvr->fallback_draw_vbo = context->draw_vbo;
    context->draw_vbo = wildcat_draw_vbo;
+   /* The native path reads shader metadata and prepares explicitly for its
+    * interpreter cross-checks. Software middle ends prepare on execution. */
+   softpipe->draw->defer_vs_prepare =
+      debug_get_bool_option("WILDCAT_DEFER_VS_PREPARE", true);
    wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
    wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
    context->set_framebuffer_state = wildcat_set_framebuffer_state;
@@ -25160,6 +25164,8 @@ wildcat_vbuf_install(struct pipe_context *context)
       wildcat_pack_float(&o[base + 2], pp[1]);                              \
       if (!xy)                                                              \
          wildcat_pack_float(&o[base + 3], z_zero ? 0.0f : pp[2]);           \
+      if (xyzw)                                                             \
+         wildcat_pack_float(&o[base + 4], pp[3]);                             \
       o += stride;                                                          \
    } while (0)
 
@@ -25171,7 +25177,8 @@ wc_pack_packed_list_pow2(const struct wc_pack_fast *f, bool xy,
    const uint8_t *const col_base = f->col_base;
    const uint8_t *const pos_base = f->pos_base;
    const unsigned base = tex_base ? 2u : 0u;
-   const unsigned stride = base + (xy ? 3u : 4u);
+   const bool xyzw = f->pos_components == 4;
+   const unsigned stride = base + (xy ? 3u : xyzw ? 5u : 4u);
    const int64_t bias = f->bias;
    const size_t max_index = f->max_index;
    const bool bgra = f->col_mode != 1;
@@ -25237,7 +25244,7 @@ wc_pack_fast_packed_triangles(const struct wc_pack_fast *f, uint32_t layout,
       const unsigned k0 = start + first_tri * 3u, k1 = k0 + ntris * 3u;
       unsigned k;
 
-      if (!xyzw && wc_pack_packed_list_pow2(f, xy, packed, k0, k1))
+      if (wc_pack_packed_list_pow2(f, xy, packed, k0, k1))
          return;
       switch (f->index_size) {
       case 0:
