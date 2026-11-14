@@ -152,7 +152,9 @@ softpipe_is_resource_referenced( struct pipe_context *pipe,
    
    /* check if any of the tex_cache textures are this texture */
    for (sh = 0; sh < ARRAY_SIZE(softpipe->tex_cache); sh++) {
-      for (i = 0; i < ARRAY_SIZE(softpipe->tex_cache[0]); i++) {
+      /* set_sampler_views clears trailing cache bindings before updating
+       * this count, just as softpipe_flush's texture-cache walk requires. */
+      for (i = 0; i < softpipe->num_sampler_views[sh]; i++) {
          if (softpipe->tex_cache[sh][i] &&
              softpipe->tex_cache[sh][i]->texture == texture)
             return SP_REFERENCED_FOR_READ;
