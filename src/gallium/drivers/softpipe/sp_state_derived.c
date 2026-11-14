@@ -344,12 +344,15 @@ update_fragment_shader(struct softpipe_context *softpipe, unsigned prim)
                                                       softpipe->fs, &key);
 
       /* prepare the TGSI interpreter for FS execution */
-      softpipe->fs_variant->prepare(softpipe->fs_variant, 
-                                    softpipe->fs_machine,
-                                    (struct tgsi_sampler *) softpipe->
-                                    tgsi.sampler[MESA_SHADER_FRAGMENT],
-                                    (struct tgsi_image *)softpipe->tgsi.image[MESA_SHADER_FRAGMENT],
-                                    (struct tgsi_buffer *)softpipe->tgsi.buffer[MESA_SHADER_FRAGMENT]);
+      if (!softpipe->defer_fs_prepare) {
+         const unsigned stage = MESA_SHADER_FRAGMENT;
+
+         softpipe->fs_variant->prepare(
+            softpipe->fs_variant, softpipe->fs_machine,
+            (struct tgsi_sampler *)softpipe->tgsi.sampler[stage],
+            (struct tgsi_image *)softpipe->tgsi.image[stage],
+            (struct tgsi_buffer *)softpipe->tgsi.buffer[stage]);
+      }
    }
    else {
       softpipe->fs_variant = NULL;

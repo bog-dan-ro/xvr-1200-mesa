@@ -163,6 +163,8 @@ struct softpipe_context {
    struct tgsi_exec_machine *fs_machine;
    /** whether early depth testing is enabled */
    bool early_depth;
+   /** Native fragment drivers prepare the interpreter at software setup. */
+   bool defer_fs_prepare;
 
    /** The primitive drawing context */
    struct draw_context *draw;
