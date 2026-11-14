@@ -1439,6 +1439,7 @@ static struct {
    unsigned snapshot_binds;
    unsigned tex_evictions;
    unsigned tex_resident_failures;
+   unsigned mipgen_cpu, mipgen_gpu;
    /* Hardware T&L: draws the geometry engine transformed, the triangles in
     * them, and the two ways a draw can decline it. */
    unsigned hwtl_draws;
@@ -1829,6 +1830,8 @@ static void wildcat_report_drops(void)
    }
    mesa_logw("wildcat: native homogeneous XYZW: %u draws\n",
              wildcat_drops.hwtl_xyzw_draws);
+   mesa_logw("wildcat: mipmap generation: %u CPU, %u GPU\n",
+             wildcat_drops.mipgen_cpu, wildcat_drops.mipgen_gpu);
    mesa_logw("wildcat: hardware T&L: %u draws (%u triangles, %u by the fast packer, %u packed) on the geometry "
              "engine, %u fell back to the draw module, %u dropped for an "
              "undecodable vertex format; %u shader probes run, %u served "
@@ -6213,6 +6216,65 @@ wildcat_vbuf_tex_invalidate_resource(struct wildcat_vbuf_render *wvr,
          wildcat_vbuf_tex_drop(wvr, &wvr->tex_cache[i]);
 }
 
+/* CPU-owned small maps are cheaper to filter in place than to upload, drain
+ * the engine and read every generated level back. Use the same byte-average
+ * rule as Mesa's unorm8 mipmap fallback, including one-dimensional tails. */
+DEBUG_GET_ONCE_NUM_OPTION(wildcat_mipmap_cpu_limit,
+                         "WILDCAT_MIPMAP_CPU_MAX_PIXELS", 256 * 256)
+
+static unsigned
+wildcat_mipmap_cpu_max_pixels(void)
+{
+   return CLAMP(debug_get_option_wildcat_mipmap_cpu_limit(), 0, 2048 * 2048);
+}
+
+static bool
+wildcat_generate_mipmap_cpu(struct pipe_context *pipe,
+                            struct pipe_resource *resource,
+                            unsigned base_level, unsigned last_level)
+{
+   for (unsigned level = base_level + 1; level <= last_level; level++) {
+      unsigned sw = u_minify(resource->width0, level - 1);
+      unsigned sh = u_minify(resource->height0, level - 1);
+      unsigned dw = u_minify(resource->width0, level);
+      unsigned dh = u_minify(resource->height0, level);
+      struct pipe_transfer *src_xfer = NULL, *dst_xfer = NULL;
+      struct pipe_box box;
+      const uint8_t *src;
+      uint8_t *dst;
+
+      u_box_2d(0, 0, sw, sh, &box);
+      src = pipe->texture_map(pipe, resource, level - 1,
+                              PIPE_MAP_READ, &box, &src_xfer);
+      if (!src)
+         return false;
+      u_box_2d(0, 0, dw, dh, &box);
+      dst = pipe->texture_map(pipe, resource, level,
+                              PIPE_MAP_WRITE, &box, &dst_xfer);
+      if (!dst) {
+         pipe->texture_unmap(pipe, src_xfer);
+         return false;
+      }
+      for (unsigned y = 0; y < dh; y++) {
+         const uint8_t *a = src + (size_t)(sh > 1 ? y * 2 : 0) * src_xfer->stride;
+         const uint8_t *b = a + (sh > 1 ? src_xfer->stride : 0);
+         uint8_t *out = dst + (size_t)y * dst_xfer->stride;
+
+         for (unsigned x = 0; x < dw; x++) {
+            unsigned i = (sw > 1 ? x * 2 : 0) * 4;
+            unsigned j = i + (sw > 1 ? 4 : 0);
+
+            for (unsigned c = 0; c < 4; c++)
+               out[x * 4 + c] = (a[i + c] + a[j + c] +
+                                  b[i + c] + b[j + c]) / 4;
+         }
+      }
+      pipe->texture_unmap(pipe, dst_xfer);
+      pipe->texture_unmap(pipe, src_xfer);
+   }
+   return true;
+}
+
 /* ABI 1.99: the vendor's 0x57 generates successive RGBA8 maps in texture
  * memory.  Softpipe's resource remains the authority for diverts and GL
  * readback, so copy each finished level back before reporting success.  A
@@ -6260,6 +6322,14 @@ wildcat_generate_mipmap(struct pipe_context *pipe,
    if (!wildcat_vbuf_tex_settle_resource(wvr, resource))
       return false;
    wildcat_vbuf_tex_invalidate_resource(wvr, resource);
+   if (width * height <= wildcat_mipmap_cpu_max_pixels() &&
+       wvr->native_color != resource) {
+      bool done = wildcat_generate_mipmap_cpu(pipe, resource,
+                                             base_level, last_level);
+      if (done)
+         wildcat_drops.mipgen_cpu++;
+      return done;
+   }
    texels = malloc((size_t)width * height * 4u);
    if (!texels)
       return false;
@@ -6308,6 +6378,7 @@ wildcat_generate_mipmap(struct pipe_context *pipe,
       pipe->texture_unmap(pipe, xfer);
       xfer = NULL;
    }
+   wildcat_drops.mipgen_gpu++;
    ok = true;
 out:
    if (xfer)
@@ -24553,6 +24624,18 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                                               wvr->cs.tex_blocks_peak);
          wildcat_drops.draw_ns = wvr->cs.submit_ns;
          wildcat_drops.submit_count = wvr->cs.submit_count;
+         /* Report the same command-stream counters for render-node windows
+          * as for the scanout path below. Zero here used to hide batching. */
+         wildcat_drops.state_full = wvr->cs.begin_full;
+         wildcat_drops.state_partial = wvr->cs.begin_partial;
+         wildcat_drops.state_skipped = wvr->cs.begin_skipped;
+         wildcat_drops.swap_wait_ns = wvr->cs.swap_wait_ns;
+         wildcat_drops.batch_full_entries = wvr->cs.batch_full_entries;
+         wildcat_drops.batch_full_words = wvr->cs.batch_full_words;
+         wildcat_drops.batch_boundary = wvr->cs.batch_boundary;
+         wildcat_drops.batch_draws_max = wvr->cs.batch_draws_max;
+         wildcat_drops.bo_stalls = wvr->cs.bo_stalls;
+         wildcat_drops.bo_words = wvr->cs.bo_words;
       } else if (wvr->cs.offscreen_target) {
          int64_t t0 = os_time_get_nano();
 
@@ -25021,6 +25104,8 @@ wildcat_vbuf_install(struct pipe_context *context)
     * interpreter cross-checks. Software middle ends prepare on execution. */
    softpipe->draw->defer_vs_prepare =
       debug_get_bool_option("WILDCAT_DEFER_VS_PREPARE", true);
+   softpipe->defer_fs_prepare =
+      debug_get_bool_option("WILDCAT_DEFER_FS_PREPARE", true);
    wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
    wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
    context->set_framebuffer_state = wildcat_set_framebuffer_state;

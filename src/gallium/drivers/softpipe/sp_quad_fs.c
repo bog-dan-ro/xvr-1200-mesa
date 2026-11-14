@@ -108,6 +108,16 @@ shade_quads(struct quad_stage *qs,
    struct softpipe_context *softpipe = qs->softpipe;
    struct tgsi_exec_machine *machine = softpipe->fs_machine;
    unsigned i, nr_quads = 0;
+   const unsigned stage = MESA_SHADER_FRAGMENT;
+
+   /* Native draws only need the variant's metadata. Prepare at the actual
+    * software execution boundary, including after native/software switches. */
+   if (softpipe->defer_fs_prepare)
+      softpipe->fs_variant->prepare(
+         softpipe->fs_variant, machine,
+         (struct tgsi_sampler *)softpipe->tgsi.sampler[stage],
+         (struct tgsi_image *)softpipe->tgsi.image[stage],
+         (struct tgsi_buffer *)softpipe->tgsi.buffer[stage]);
 
    tgsi_exec_set_constant_buffers(machine, PIPE_MAX_CONSTANT_BUFFERS,
                                   softpipe->mapped_constants[MESA_SHADER_FRAGMENT]);
