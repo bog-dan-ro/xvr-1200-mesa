@@ -1,3 +1,13 @@
+mesa (26.2.6+xvr3-1) unstable; urgency=medium
+
+  * Align the upstream base with Debian 26.2.6-1 by replaying our changes
+    onto mesa-26.2.6; preserve the Wildcat driver and big-endian fixes.
+  * Package ABI 1.115 homogeneous packed positions and the accepted vertex,
+    mipmap, texture conversion and command-encoding performance work.
+  * Require the matching DRM 1.115 headers for package builds.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 15 Nov 2026 17:05:00 +0200
+
 mesa (26.2.7+xvr1-2) unstable; urgency=medium
 
   * Refresh Debian GLX declaration patch after upstream removed
