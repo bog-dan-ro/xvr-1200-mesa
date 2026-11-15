@@ -53,7 +53,7 @@ Build-Depends:
  llvm-22-dev [amd64 arm64 armhf i386 loong64 powerpc ppc64 ppc64el riscv64 s390x x32],
  llvm-spirv-22 [amd64 arm64 armhf i386 loong64 ppc64el riscv64 x32],
  meson (>= 1.7.0),
- pkgconf:native,
+ pkgconf,
  python3:native,
  python3-mako:native,
  python3-pycparser [arm64 armhf],
