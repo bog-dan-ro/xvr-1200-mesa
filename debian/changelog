@@ -1,3 +1,10 @@
+mesa (26.2.6+xvr3-2) unstable; urgency=medium
+
+  * Mark build-time tools and Python generator modules native so an amd64
+    cross build does not require SPARC Python interpreters/modules.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 15 Nov 2026 17:05:00 +0200
+
 mesa (26.2.6+xvr3-1) unstable; urgency=medium
 
   * Align the upstream base with Debian 26.2.6-1 by replaying our changes
