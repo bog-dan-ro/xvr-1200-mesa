@@ -1,3 +1,10 @@
+mesa (26.2.6+xvr3-3) unstable; urgency=medium
+
+  * Retain unqualified multiarch-foreign generator tools while keeping
+    Python interpreter, Mako and YAML modules native for cross builds.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 15 Nov 2026 17:10:00 +0200
+
 mesa (26.2.6+xvr3-2) unstable; urgency=medium
 
   * Mark build-time tools and Python generator modules native so an amd64
