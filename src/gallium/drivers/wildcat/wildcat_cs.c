@@ -3278,6 +3278,27 @@ wildcat_cs_entries_tile(const struct wildcat_cs *cs)
 /* Payload words already have their wire byte order.  Only framing and state
  * words need conversion; dst may be the original stream once it is consumed.
  * Applying this in place twice restores the host-order framing on an error. */
+static inline void
+wildcat_cs_encode_words(uint32_t *dst, const uint32_t *src, uint32_t n)
+{
+   /* Advance pointers instead of rebuilding two 32-bit indexed addresses per
+    * word. Four independent loads also shorten the store dependency chain on
+    * SPARC; dst is either src itself or the disjoint command arena. */
+   while (n >= 4) {
+      const uint32_t a = src[0], b = src[1], c = src[2], d = src[3];
+
+      wildcat_store_le32(dst, a);
+      wildcat_store_le32(dst + 1, b);
+      wildcat_store_le32(dst + 2, c);
+      wildcat_store_le32(dst + 3, d);
+      src += 4;
+      dst += 4;
+      n -= 4;
+   }
+   while (n--)
+      wildcat_store_le32(dst++, *src++);
+}
+
 static void
 wildcat_cs_encode(struct wildcat_cs *cs, uint32_t *dst)
 {
@@ -3285,24 +3306,23 @@ wildcat_cs_encode(struct wildcat_cs *cs, uint32_t *dst)
       for (uint32_t e = 0; e < cs->stream.entry_count; e++) {
          const struct wc3c_entry *ent = &cs->entries[e];
          uint32_t off = ent->offset_words, n = ent->words;
+         const uint32_t *src = cs->words + off;
+         uint32_t *out = dst + off;
 
          if (wildcat_cs_entry_carries_payload(ent->type) && n > 3) {
-            wildcat_store_le32(&dst[off], cs->words[off]);
-            wildcat_store_le32(&dst[off + 1], cs->words[off + 1]);
+            wildcat_store_le32(out, src[0]);
+            wildcat_store_le32(out + 1, src[1]);
             if (dst != cs->words)
-               memcpy(&dst[off + 2], &cs->words[off + 2],
-                      (size_t)(n - 3) * sizeof(uint32_t));
-            wildcat_store_le32(&dst[off + n - 1], cs->words[off + n - 1]);
+               memcpy(out + 2, src + 2, (size_t)(n - 3) * sizeof(uint32_t));
+            wildcat_store_le32(out + n - 1, src[n - 1]);
          } else {
-            for (uint32_t i = 0; i < n; i++)
-               wildcat_store_le32(&dst[off + i], cs->words[off + i]);
+            wildcat_cs_encode_words(out, src, n);
          }
       }
    } else {
       /* Preserve the old malformed-stream behavior: the kernel diagnoses
        * the invalid entry table against a fully initialized command copy. */
-      for (uint32_t i = 0; i < cs->stream.count; i++)
-         wildcat_store_le32(&dst[i], cs->words[i]);
+      wildcat_cs_encode_words(dst, cs->words, cs->stream.count);
    }
 }
 
