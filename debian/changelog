@@ -1,3 +1,11 @@
+mesa (26.2.7+xvr2-1) unstable; urgency=medium
+
+  * Restore the approved Mesa 26.2.7 upstream base, retaining all accepted
+    Wildcat changes, DRM SDK 1.115 requirements and cross-build fixes.
+  * Restore the GLX declaration patch context for Mesa 26.2.7.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 15 Nov 2026 17:20:00 +0200
+
 mesa (26.2.6+xvr3-4) unstable; urgency=medium
 
   * Install the host-architecture pkgconf wrapper needed by Meson's
