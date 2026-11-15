@@ -1,3 +1,10 @@
+mesa (26.2.6+xvr3-4) unstable; urgency=medium
+
+  * Install the host-architecture pkgconf wrapper needed by Meson's
+    generated cross file while keeping Python generator modules native.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sun, 15 Nov 2026 17:10:00 +0200
+
 mesa (26.2.6+xvr3-3) unstable; urgency=medium
 
   * Retain unqualified multiarch-foreign generator tools while keeping
