@@ -100,6 +100,13 @@ static inline bool
 wildcat_screen_scanout(struct wildcat_screen *wildcat,
                        unsigned *width, unsigned *height)
 {
+   /* The fd's node type is immutable and was cached at screen creation.
+    * Render nodes never expose KMS; do not rediscover that through libdrm
+    * every time an unscannable window buffer is flushed. */
+   if (wildcat->render_node) {
+      *width = *height = 0;
+      return false;
+   }
    if (!wildcat->scanout_width || !wildcat->scanout_height) {
       wildcat_cs_query_scanout(wildcat->drm_fd, &wildcat->scanout_width,
                                &wildcat->scanout_height);
