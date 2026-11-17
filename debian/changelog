@@ -1,3 +1,9 @@
+mesa (26.2.7+xvr3-1) unstable; urgency=medium
+
+  * Package the accepted render-node scanout query optimization on the approved Mesa 26.2.7 base.
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 17 Nov 2026 14:57:35 +0200
+
 mesa (26.2.7+xvr2-1) unstable; urgency=medium
 
   * Restore the approved Mesa 26.2.7 upstream base, retaining all accepted
