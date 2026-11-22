@@ -479,6 +479,18 @@ struct wildcat_tex_entry {
     * the same resource when the client commits it again.
     */
    uint64_t shared_frame;
+   /*
+    * The source rows of the last CPU fill of a shared buffer the engine
+    * declined as plain memory -- another process's pixels, such as an X
+    * pixmap bound with texture-from-pixmap, which an X compositor re-binds
+    * every frame -- so the next fill loads only what differs
+    * (wildcat_vbuf_tex_refill_changed).  Compared byte for byte, never
+    * hashed: a row kept by mistake would stay wrong on screen until it
+    * changed again.
+    */
+   uint8_t *src_copy;
+   unsigned src_copy_w, src_copy_h;	/* the logical extent it holds */
+   bool src_copy_valid;
    /* Texcoord scale onto the padded image, recovered on a hit so the scale
     * follows the texture rather than the last upload. */
    float s_scale, t_scale, r_scale;
@@ -1411,6 +1423,9 @@ static struct {
    unsigned tex_row_updates;
    uint64_t tex_row_bytes;
    unsigned tex_rect_direct;	/* ABI 1.70 updates sent straight from the resource */
+   unsigned tex_changed_refills;	/* shared fills that loaded only what changed */
+   unsigned tex_changed_bands;
+   uint64_t tex_changed_bytes;
    /* ABI 1.92: uploads made in a native class narrower than RGBA8 (by
     * DRM_WILDCAT_TEX_FORMAT_*), the bytes they sent, and what the same texels
     * would have been as RGBA8. */
@@ -1765,6 +1780,11 @@ static void wildcat_report_drops(void)
                    "resource\n", wildcat_drops.tex_row_updates,
                    wildcat_drops.tex_row_bytes / 1048576.0,
                    wildcat_drops.tex_rect_direct);
+      if (wildcat_drops.tex_changed_refills)
+         mesa_logw("wildcat: %u shared-buffer fills loaded only what changed: "
+                   "%u bands, %.1f MiB\n", wildcat_drops.tex_changed_refills,
+                   wildcat_drops.tex_changed_bands,
+                   wildcat_drops.tex_changed_bytes / 1048576.0);
       if (wildcat_drops.snapshot_copies || wildcat_drops.snapshot_uploads ||
           wildcat_drops.snapshot_invalidations || wildcat_drops.snapshot_binds)
          mesa_logw("wildcat: snapshots: %u engine copies (%u frames not "
@@ -6142,6 +6162,7 @@ wildcat_vbuf_tex_drop(struct wildcat_vbuf_render *wvr,
                                 wildcat_mip_extent(e->depth, i) : 1u,
                              e->format);
    pipe_resource_reference(&e->res, NULL);
+   free(e->src_copy);
    memset(e, 0, sizeof(*e));
 }
 
@@ -6569,6 +6590,7 @@ wildcat_vbuf_tex_upload(struct wildcat_vbuf_render *wvr,
       if (texcopy_src && e->res != view->texture)
          pipe_resource_reference(&e->res, view->texture);
       e->shared_frame = 0;
+      e->src_copy_valid = false;
       for (unsigned i = 0; i < e->map_count; i++) {
          if (!wildcat_vbuf_tex_fill(wvr, allocation_target, e->address[i],
                                     e->width, e->height, allocation_depth,
@@ -7084,6 +7106,18 @@ wildcat_vbuf_mirror_pad_plane(uint8_t *dst, unsigned bpt, unsigned width,
              dst + (size_t)(logical_h - 1u) * stride, stride);
 }
 
+/*
+ * Prefetch an integer stream into L2.  On UltraSPARC III a read prefetch fills
+ * only the prefetch cache that floating-point loads use, so the stream is
+ * prefetched for write, which brings the line into L2 -- what the kernel's own
+ * prefetch() does there.  Elsewhere this is an ordinary prefetch hint.
+ */
+static inline void
+wildcat_prefetch_l2(const void *p)
+{
+   __builtin_prefetch(p, 1, 0);
+}
+
 /* Decode one source slice through the sampler view, optionally reverse its
  * rows, prepend a reflected copy on S/T, then edge-pad it to POT.  Row reversal
  * normalizes a staged render-target snapshot to the bottom-up order produced
@@ -7235,6 +7269,13 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
             for (unsigned x = 0; x < width; x++) {
                const uint32_t v = s32[x];
 
+               /* Both streams are cold: X wrote the source, the destination
+                * is a fresh staging buffer.  One 256-byte step ahead, once
+                * per 64-byte line. */
+               if (!(x & 15u)) {
+                  wildcat_prefetch_l2(s32 + x + 64u);
+                  wildcat_prefetch_l2(d32 + x + 64u);
+               }
 #if UTIL_ARCH_BIG_ENDIAN
                /* A,R,G,B in memory is 0xAARRGGBB; R,G,B,A is 0xRRGGBBAA. */
                d32[x] = (v << 8) | ((v >> 24) & alpha_keep) |
@@ -10379,6 +10420,167 @@ wildcat_vbuf_tex_update_rows(struct wildcat_vbuf_render *wvr,
    return true;
 }
 
+/*
+ * The first and last differing 32-bit texel of two rows; false when equal.
+ *
+ * Nearly every row is equal, so the scan is the cost: two cold streams, every
+ * frame.  A 64-byte line per step -- eight 64-bit loads per row, XOR-ed and
+ * OR-ed into one test -- with both streams prefetched a 256-byte step ahead:
+ * 10.9 ms for a 1920x1080 frame on the blade, against 30.0 ms comparing a
+ * texel per branch.
+ */
+static bool
+wildcat_vbuf_row_diff(const uint32_t *a, const uint32_t *b, unsigned texels,
+                      unsigned *first, unsigned *last)
+{
+   unsigned x = 0, end;
+
+   if (!(((uintptr_t)a | (uintptr_t)b) & 7u)) {
+      const uint64_t *a64 = (const uint64_t *)a;
+      const uint64_t *b64 = (const uint64_t *)b;
+      const unsigned words = texels / 2u;
+      unsigned w = 0;
+
+      for (; w + 8u <= words; w += 8u) {
+         wildcat_prefetch_l2(a64 + w + 32u);
+         wildcat_prefetch_l2(b64 + w + 32u);
+         if ((a64[w] ^ b64[w]) | (a64[w + 1] ^ b64[w + 1]) |
+             (a64[w + 2] ^ b64[w + 2]) | (a64[w + 3] ^ b64[w + 3]) |
+             (a64[w + 4] ^ b64[w + 4]) | (a64[w + 5] ^ b64[w + 5]) |
+             (a64[w + 6] ^ b64[w + 6]) | (a64[w + 7] ^ b64[w + 7]))
+            break;
+      }
+      x = w * 2u;
+   }
+   for (; x < texels; x++) {
+      if (!(x & 15u)) {
+         wildcat_prefetch_l2(a + x + 64u);
+         wildcat_prefetch_l2(b + x + 64u);
+      }
+      if (a[x] != b[x])
+         break;
+   }
+   if (x == texels)
+      return false;
+   for (end = texels - 1u; end > x && a[end] == b[end]; end--)
+      ;
+   *first = x;
+   *last = end;
+   return true;
+}
+
+/*
+ * Refill a CPU-filled shared entry, loading only what changed since its last
+ * fill.  Every source row is compared with the kept copy; a run of differing
+ * rows becomes one band, converted and loaded as the rectangle its differing
+ * columns span.  The power-of-two padding replicates the last column and the
+ * last row, so a band reaching either edge reloads the padding beyond it.
+ *
+ * An X compositor re-binds its whole-screen pixmap every frame and changes a
+ * fraction of it -- a dragged window, a line of text.  Converting and loading
+ * all of it was two thirds of xfwm4's frame on the blade.
+ *
+ * false leaves the caller to refill the whole map; the copy is then stale.
+ */
+static bool
+wildcat_vbuf_tex_refill_changed(struct wildcat_vbuf_render *wvr,
+                                struct wildcat_tex_entry *e,
+                                const struct pipe_sampler_view *view,
+                                unsigned width, unsigned height,
+                                enum wildcat_tex_mode mode)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   struct pipe_transfer *xfer = NULL;
+   const size_t copy_stride = (size_t)width * 4u;
+   uint8_t *staging = NULL;
+   size_t staging_size = 0;
+   uint64_t bytes = 0;
+   unsigned y = 0, bands = 0;
+   const uint8_t *src;
+   bool ok = true;
+
+   if (!e->src_copy || !e->src_copy_valid || e->src_copy_w != width ||
+       e->src_copy_h != height || !wvr->cs.tex_rect_supported ||
+       e->format != DRM_WILDCAT_TEX_FORMAT_RGBA8 ||
+       util_format_get_blocksize(view->format) != 4u)
+      return false;
+   src = pipe_texture_map(&sp->pipe, e->res, 0, 0, PIPE_MAP_READ, 0, 0,
+                          width, height, &xfer);
+   if (!src)
+      return false;
+   if (((uintptr_t)src | xfer->stride) & 3u) {
+      pipe_texture_unmap(&sp->pipe, xfer);
+      return false;
+   }
+   while (ok && y < height) {
+      const uint8_t *row = src + (size_t)y * xfer->stride;
+      uint8_t *kept = e->src_copy + (size_t)y * copy_stride;
+      unsigned first, last, y0 = y, x0 = ~0u, x1 = 0;
+
+      if (!wildcat_vbuf_row_diff((const uint32_t *)row,
+                                 (const uint32_t *)kept, width,
+                                 &first, &last)) {
+         y++;
+         continue;
+      }
+      /* The band: this row and every differing row after it. */
+      do {
+         x0 = MIN2(x0, first);
+         x1 = MAX2(x1, last + 1u);
+         memcpy(kept + (size_t)first * 4u, row + (size_t)first * 4u,
+                (size_t)(last + 1u - first) * 4u);
+         if (++y == height)
+            break;
+         row = src + (size_t)y * xfer->stride;
+         kept = e->src_copy + (size_t)y * copy_stride;
+      } while (wildcat_vbuf_row_diff((const uint32_t *)row,
+                                     (const uint32_t *)kept, width,
+                                     &first, &last));
+      {
+         const unsigned cols = (x1 == width ? e->width : x1) - x0;
+         const unsigned rows = (y == height ? e->height : y) - y0;
+         const size_t need = (size_t)cols * rows * 4u;
+
+         if (need > staging_size) {
+            uint8_t *grown = realloc(staging, need);
+
+            if (!grown) {
+               ok = false;
+               break;
+            }
+            staging = grown;
+            staging_size = need;
+         }
+         ok = wildcat_vbuf_unpack_plane(view,
+                                        src + (size_t)y0 * xfer->stride +
+                                           (size_t)x0 * 4u,
+                                        xfer->stride, x1 - x0, y - y0,
+                                        cols, rows, false, false, false,
+                                        mode, staging) &&
+              !wildcat_cs_tex_upload_rect(&wvr->cs, e->address[0],
+                                          e->width, e->height, x0, y0,
+                                          cols, rows, 0, e->format,
+                                          staging);
+         bands++;
+         bytes += need;
+      }
+      /* The row that ended the band was just compared: it is equal. */
+      if (y < height)
+         y++;
+   }
+   pipe_texture_unmap(&sp->pipe, xfer);
+   free(staging);
+   if (!ok) {
+      /* The copy may now hold rows the texture never received. */
+      e->src_copy_valid = false;
+      return false;
+   }
+   wildcat_drops.tex_changed_refills++;
+   wildcat_drops.tex_changed_bands += bands;
+   wildcat_drops.tex_changed_bytes += bytes;
+   return true;
+}
+
 static bool
 wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
                                unsigned hw_unit, unsigned logical_unit,
@@ -10410,6 +10612,9 @@ wildcat_vbuf_sync_texture_unit(struct wildcat_vbuf_render *wvr,
    float min_lod = 0.0f, max_lod = 0.0f;
    bool converted = true, mirror_s, mirror_t, mirror_r;
    bool texcopy_fallback_flip_y = false;
+   bool shared_plain = false, shared_copy = false, shared_rebind = false;
+   struct wildcat_tex_entry *refilled = NULL;
+   uint8_t *new_copy = NULL;
    enum wildcat_tex_mode mode = WILDCAT_TEX_MODE_RGBA;
    uint32_t texel_format;
    unsigned texel_bytes;
@@ -10811,6 +11016,7 @@ unsupported:
           */
          texcopy_fallback_flip_y = copy_errno == EBUSY ||
                                    copy_errno == E2BIG;
+         shared_plain = copy_errno == ENOENT;
          if (texcopy_fallback_flip_y && wildcat_trace_enabled())
             mesa_logw("wildcat: using row-flipped stable snapshot for gem %u\n",
                       src);
@@ -10865,8 +11071,37 @@ unsupported:
                          wildcat_mip_extent(pot_d, l) : 1u) * texel_bytes;
    }
 
-   rgba = malloc(total_bytes);
-   if (!rgba)
+   /*
+    * A shared buffer the engine declined as plain memory -- an X pixmap
+    * bound with texture-from-pixmap, which an X compositor re-binds every
+    * frame -- is otherwise converted and loaded whole each time.  Load only
+    * what changed since this entry's last fill; the whole-map path below
+    * keeps a copy of the source for the next one.
+    */
+   shared_copy = shared_plain && target == WC3C_TEX_TARGET_2D &&
+                 map_count == 1u && levels == 1u && mirror_axes == 0u &&
+                 mode == WILDCAT_TEX_MODE_RGBA &&
+                 texel_format == DRM_WILDCAT_TEX_FORMAT_RGBA8 &&
+                 util_format_get_blocksize(view->format) == 4u;
+   if (shared_copy) {
+      struct wildcat_tex_entry *cpu =
+         wildcat_vbuf_tex_find(wvr, view, mirror_axes, mode, 0u);
+
+      /* Only a buffer re-bound as the same resource is worth a copy: a
+       * compositor that imports each commit anew would pay for one every
+       * frame and never compare against it. */
+      shared_rebind = cpu && cpu->res == res && cpu->width == pot_w &&
+                      cpu->height == pot_h && cpu->levels == 1u;
+      if (shared_rebind &&
+          wildcat_vbuf_tex_refill_changed(wvr, cpu, view, width, height,
+                                          mode)) {
+         cpu->generation = generation;
+         refilled = cpu;
+      }
+   }
+
+   rgba = refilled ? NULL : malloc(total_bytes);
+   if (!refilled && !rgba)
       converted = false;
 
    if (rgba && target == WC3C_TEX_TARGET_3D) {
@@ -10934,6 +11169,13 @@ unsupported:
             view, src, xfer->stride, width, height, pot_w, pot_h,
             mirror_s, mirror_t, texcopy_fallback_flip_y, mode,
             texel_format, rgba + (size_t)map * map_bytes);
+         /* Keep the source rows for the next fill to compare against. */
+         if (converted && shared_rebind) {
+            new_copy = malloc((size_t)width * height * 4u);
+            for (unsigned y = 0; new_copy && y < height; y++)
+               memcpy(new_copy + (size_t)y * width * 4u,
+                      src + (size_t)y * xfer->stride, (size_t)width * 4u);
+         }
          pipe_texture_unmap(&sp->pipe, xfer);
          xfer = NULL;
       }
@@ -10996,16 +11238,29 @@ unsupported:
       wildcat_drops.tex_class_rgba8_bytes += total_bytes / texel_bytes * 4u;
       wildcat_drops.tex_class_bytes += total_bytes;
    }
-   wildcat_drops.tex_uploads++;
-   wildcat_drops.tex_upload_bytes += total_bytes;
-   int64_t upload_t0 = os_time_get_nano();
-   entry = converted ? wildcat_vbuf_tex_upload(
-      wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
-      mirror_axes, mode, texel_format, rgba, 0u, 0u, 0u, levels,
-      level_offset, s_scale, t_scale, r_scale, s_bias, t_bias,
-      r_bias) : NULL;
-   wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
-   free(rgba);
+   if (refilled) {
+      entry = refilled;
+   } else {
+      wildcat_drops.tex_uploads++;
+      wildcat_drops.tex_upload_bytes += total_bytes;
+      int64_t upload_t0 = os_time_get_nano();
+      entry = converted ? wildcat_vbuf_tex_upload(
+         wvr, view, generation, target, pot_w, pot_h, pot_d, map_count,
+         mirror_axes, mode, texel_format, rgba, 0u, 0u, 0u, levels,
+         level_offset, s_scale, t_scale, r_scale, s_bias, t_bias,
+         r_bias) : NULL;
+      wildcat_drops.tex_upload_ns += os_time_get_nano() - upload_t0;
+      free(rgba);
+      if (entry && new_copy) {
+         free(entry->src_copy);
+         entry->src_copy = new_copy;
+         entry->src_copy_w = width;
+         entry->src_copy_h = height;
+         entry->src_copy_valid = true;
+         new_copy = NULL;
+      }
+      free(new_copy);
+   }
 
    if (!entry) {
       wildcat_drops.tex_resident_failures++;
