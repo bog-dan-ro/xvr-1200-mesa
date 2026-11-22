@@ -7128,10 +7128,28 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
     */
    const bool latc_repair = view->format == PIPE_FORMAT_LATC1_UNORM ||
                             view->format == PIPE_FORMAT_LATC2_UNORM;
+   /*
+    * A,R,G,B IN MEMORY IS X'S OWN 32-BIT PIXEL ON A BIG-ENDIAN HOST, so it is
+    * what a texture-from-pixmap binds: an X compositor's whole-screen buffer,
+    * every frame.  Mesa's generic unpack of it was a third of all busy CPU
+    * time while xfwm4's GLX compositor dragged a window on the blade.  The
+    * view of an RGB pixmap is XYZ1, which this conversion folds in, so the
+    * per-texel walk is skipped for it too.
+    */
+   const bool host_argb = view->format == PIPE_FORMAT_A8R8G8B8_UNORM ||
+                          view->format == PIPE_FORMAT_X8R8G8B8_UNORM;
+   const bool rgb_view = swizzle[0] == PIPE_SWIZZLE_X &&
+                         swizzle[1] == PIPE_SWIZZLE_Y &&
+                         swizzle[2] == PIPE_SWIZZLE_Z &&
+                         swizzle[3] == PIPE_SWIZZLE_1;
+   /* X8R8G8B8 unpacks its X byte as 255 whatever the view does with it. */
+   const bool argb_opaque =
+      view->format == PIPE_FORMAT_X8R8G8B8_UNORM || rgb_view;
    const bool walk_texels = mode == WILDCAT_TEX_MODE_BITMAP_MASK ||
                             latc_repair ||
-                            !wildcat_vbuf_swizzle_keeps_texels(view->format,
-                                                               swizzle);
+                            (!(host_argb && rgb_view) &&
+                             !wildcat_vbuf_swizzle_keeps_texels(view->format,
+                                                                swizzle));
    const unsigned dst_stride = pot_w * 4u;
    const unsigned normal_x = mirror_s ? width : 0;
    const unsigned normal_y = mirror_t ? height : 0;
@@ -7199,6 +7217,41 @@ wildcat_vbuf_unpack_plane(const struct pipe_sampler_view *view,
             row[x * 4u + 1] = s[x * 4u + 1];
             row[x * 4u + 2] = s[x * 4u + 0];
             row[x * 4u + 3] = 255u;
+         }
+      }
+   } else if (host_argb) {
+      uint8_t *d = dst + (size_t)normal_y * dst_stride + normal_x * 4u;
+      const uint32_t alpha_keep = argb_opaque ? 0u : ~0u;
+
+      for (unsigned y = 0; y < height; y++) {
+         const uint8_t *s =
+            src + (size_t)(flip_y ? height - 1u - y : y) * src_stride;
+         uint8_t *row = d + (size_t)y * dst_stride;
+
+         if (!(((uintptr_t)s | (uintptr_t)row) & 3u)) {
+            const uint32_t *s32 = (const uint32_t *)s;
+            uint32_t *d32 = (uint32_t *)row;
+
+            for (unsigned x = 0; x < width; x++) {
+               const uint32_t v = s32[x];
+
+#if UTIL_ARCH_BIG_ENDIAN
+               /* A,R,G,B in memory is 0xAARRGGBB; R,G,B,A is 0xRRGGBBAA. */
+               d32[x] = (v << 8) | ((v >> 24) & alpha_keep) |
+                        (~alpha_keep & WC_BYTE_MASK(0));
+#else
+               /* A,R,G,B in memory is 0xBBGGRRAA; R,G,B,A is 0xAABBGGRR. */
+               d32[x] = (v >> 8) | ((v << 24) & alpha_keep) |
+                        (~alpha_keep & WC_BYTE_MASK(3));
+#endif
+            }
+            continue;
+         }
+         for (unsigned x = 0; x < width; x++) {
+            row[x * 4u + 0] = s[x * 4u + 1];
+            row[x * 4u + 1] = s[x * 4u + 2];
+            row[x * 4u + 2] = s[x * 4u + 3];
+            row[x * 4u + 3] = argb_opaque ? 255u : s[x * 4u + 0];
          }
       }
    } else if (flip_y) {
