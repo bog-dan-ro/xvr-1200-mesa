@@ -1,3 +1,18 @@
+mesa (26.2.7+xvr4-1) unstable; urgency=medium
+
+  * Rebase the packaging onto Debian's mesa 26.2.7-1 (upstream base stays
+    the approved 26.2.7):
+    - Add meson-check-TLSDESC-support-with-a-shared-library.patch
+      (Closes: #1153522) and
+      do-not-use-D3D12_VIDEO_ENCODER_PICTURE_CONTROL_CODEC_DATA1.patch
+      (Closes: #1154462).
+    - Take Debian's refreshed src_glx_dri_common.h.diff.
+    - xvr-max-lights-32.patch stays last in the series.
+  * wildcat: convert X's ARGB pixmaps a word at a time, and load only
+    what changed in a re-bound shared buffer.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 26 Nov 2026 12:00:00 +0200
+
 mesa (26.2.7+xvr3-1) unstable; urgency=medium
 
   * Package the accepted render-node scanout query optimization on the approved Mesa 26.2.7 base.
