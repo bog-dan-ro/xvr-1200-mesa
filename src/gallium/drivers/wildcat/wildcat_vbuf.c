@@ -2770,8 +2770,11 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
    if (!wildcat_vbuf_fb_is_offscreen(wvr, fb))
       WC_OFFSCREEN_NO("the framebuffer is a presentation target, not offscreen");
    if (wvr->cs.x11_suspended &&
-       (!wvr->cs.x11_private_supported || fb->zsbuf.texture ||
-        !softpipe_resource(fb->cbufs[0].texture)->dt))
+       (!wvr->cs.x11_private_supported ||
+        !softpipe_resource(fb->cbufs[0].texture)->dt ||
+        (fb->zsbuf.texture &&
+         (wvr->native_depth == fb->zsbuf.texture ||
+          wvr->native_stencil == fb->zsbuf.texture))))
       WC_OFFSCREEN_NO("the suspended X drawable has no eligible colour target");
    /*
     * The depth buffer is device-global and positioned by the modeset, not per
@@ -21483,6 +21486,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                           wildcat_vbuf_blend_square_rgb(&blend->rt[0]);
       bool samples_depth;
       bool shader_writes_depth, shader_writes_stencil;
+      bool isolated_zs;
       bool stencil_depth_equal;
       bool counting_query, depth_clamp, depth_bounds;
       bool second_color, fog, texture_program, bitmap_fragment, other_divert;
@@ -21708,7 +21712,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /* Native submission writes exactly one colour target.  A depth-only
        * FBO or independent draw buffers must stay in softpipe rather than
        * reaching target selection and dropping the batch. */
-      other_divert = fb->nr_cbufs != 1 || hidden_unavailable ||
+      isolated_zs = wvr->cs.x11_client && wvr->cs.render_target_cookie &&
+                    (uses_depth || uses_stencil);
+      other_divert = fb->nr_cbufs != 1 || hidden_unavailable || isolated_zs ||
                      logicop || stencil ||
                      poly_stipple || second_color ||
                      blend_equation_split || blend_square ||
@@ -22050,6 +22056,27 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if (!wvr)
       return;
    wildcat_vbuf_recheck_scanout_before_render(wvr);
+   if (wvr->cs.x11_client && wvr->cs.render_target_cookie &&
+       (buffers & PIPE_CLEAR_DEPTHSTENCIL)) {
+      struct pipe_resource *zs = wvr->softpipe->framebuffer.zsbuf.texture;
+      unsigned zs_buffers = buffers & PIPE_CLEAR_DEPTHSTENCIL;
+
+      /* A GLX visual can have ZS even when the compositor only draws
+       * colour. Keep those planes in the drawable's software storage. */
+      if (!softpipe_check_render_cond(wvr->softpipe))
+         return;
+      wvr->fallback_clear(pipe, zs_buffers, 0, stencil_clear_mask,
+                          scissor_state, color, depth, stencil);
+      if (zs_buffers & PIPE_CLEAR_DEPTH) {
+         wvr->shadow_depth_clear_pending = false;
+         wildcat_vbuf_mark_software_depth(wvr, zs);
+      }
+      if (zs_buffers & PIPE_CLEAR_STENCIL)
+         wildcat_vbuf_mark_software_stencil(wvr, zs);
+      buffers &= ~zs_buffers;
+      if (!buffers)
+         return;
+   }
    alpha_buffer = wvr->cs.dest_alpha_supported &&
       wildcat_vbuf_color_buffer_has_alpha(wvr);
 
