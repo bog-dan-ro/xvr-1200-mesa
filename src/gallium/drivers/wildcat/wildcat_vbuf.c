@@ -2706,6 +2706,9 @@ wildcat_vbuf_fb_is_offscreen(struct wildcat_vbuf_render *wvr,
     */
    if (wvr->cs.render_node)
       return true;
+   if (wvr->cs.x11_suspended && wvr->cs.x11_private_supported &&
+       softpipe_resource(color)->dt)
+      return true;
    /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
     * Ordinary FBO textures and the proven GLX pbuffer allocation carry
     * none of those presentation binds.  Keeping SHARED out also leaves DRI3
@@ -2766,6 +2769,10 @@ wildcat_vbuf_offscreen_eligible(struct wildcat_vbuf_render *wvr,
       WC_OFFSCREEN_NO("the kernel does not offer an explicit colour target");
    if (!wildcat_vbuf_fb_is_offscreen(wvr, fb))
       WC_OFFSCREEN_NO("the framebuffer is a presentation target, not offscreen");
+   if (wvr->cs.x11_suspended &&
+       (!wvr->cs.x11_private_supported || fb->zsbuf.texture ||
+        !softpipe_resource(fb->cbufs[0].texture)->dt))
+      WC_OFFSCREEN_NO("the suspended X drawable has no eligible colour target");
    /*
     * The depth buffer is device-global and positioned by the modeset, not per
     * colour target.  glwcoffdepth validates depth, packed stencil, readback and
@@ -2977,11 +2984,14 @@ wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
 
    if (!fb->width || !fb->height)
       return WC_MAP_EMPTY;
+   if (wvr->cs.x11_suspended && !wvr->cs.render_target_cookie)
+      return WC_MAP_HIDDEN_UNBOUND;
    if (wildcat_vbuf_framebuffer_multisampled(wvr) && !wvr->cs.msaa_active)
       return WC_MAP_MSAA_UNBOUND;
 
    if (wildcat_native_mode() == WILDCAT_NATIVE_ON &&
-       wildcat_vbuf_fb_is_offscreen(wvr, fb)) {
+       (wildcat_vbuf_fb_is_offscreen(wvr, fb) ||
+        (wvr->cs.x11_client && wvr->cs.render_target_cookie))) {
       if (!wvr->cs.offscreen_target ||
           fb->width != wvr->cs.target_width ||
           fb->height != wvr->cs.target_height)
@@ -20432,7 +20442,8 @@ wildcat_vbuf_recheck_scanout_before_render(struct wildcat_vbuf_render *wvr)
       wildcat_cs_x11_update(&wvr->cs);
       wvr->x11_policy_valid = true;
       wvr->x11_policy_frame = wvr->frame_serial;
-      if (wildcat_vbuf_fb_is_windowed_display(wvr, &wvr->softpipe->framebuffer))
+      if (!wvr->cs.render_target_cookie &&
+          wildcat_vbuf_fb_is_windowed_display(wvr, &wvr->softpipe->framebuffer))
          (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
    }
    if (!wvr->scanout_recheck_before_render)
@@ -21484,8 +21495,9 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       bool software_color = fb->nr_cbufs && fb->cbufs[0].texture &&
                             wvr->software_color == fb->cbufs[0].texture;
       bool hidden_unavailable =
-         wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
-         !wildcat_cs_has_hidden_draw(&wvr->cs);
+         (wvr->cs.x11_suspended && !wvr->cs.render_target_cookie) ||
+         (wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
+          !wildcat_cs_has_hidden_draw(&wvr->cs));
       bool software_depth = uses_depth && fb->zsbuf.texture &&
                             wvr->software_depth == fb->zsbuf.texture;
       /* The native stores cannot preserve floating-point colour or depth.
@@ -23046,7 +23058,9 @@ wildcat_vbuf_stage_offscreen_color(struct pipe_context *pipe,
    struct pipe_box box;
    void *ptr;
 
-   if (!wildcat_vbuf_fb_is_offscreen(wvr, fb) || !wvr->cs.offscreen_target)
+   if (!wvr->cs.offscreen_target ||
+       (!wildcat_vbuf_fb_is_offscreen(wvr, fb) &&
+        !(wvr->cs.x11_client && wvr->cs.render_target_cookie)))
       return true;
    cbuf = &fb->cbufs[0];
    resource = cbuf->texture;
@@ -23583,7 +23597,8 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
    new_msaa = wildcat_vbuf_native_msaa_eligible(wvr, fb);
    new_msaa_samples = new_msaa ? fb->cbufs[0].texture->nr_samples : 0;
    old_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
-                   wildcat_vbuf_fb_is_offscreen(wvr, old_fb);
+                   (wvr->cs.offscreen_target ||
+                    wildcat_vbuf_fb_is_offscreen(wvr, old_fb));
    new_offscreen = wildcat_native_mode() == WILDCAT_NATIVE_ON &&
                    wildcat_vbuf_fb_is_offscreen(wvr, fb);
    eligible = wildcat_vbuf_offscreen_eligible(wvr, fb);
@@ -24875,7 +24890,9 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * snapshot texture, which the compositor samples in place, and the staging
     * readback stops once it does (wildcat_vbuf_present_snapshot).
     */
-   if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->cs.render_node &&
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
+       (wvr->cs.render_node ||
+        (wvr->cs.x11_client && wvr->cs.render_target_cookie)) &&
        !wvr->cs.target_copied && !wildcat_vbuf_present_snapshot(pipe, wvr, true) &&
        wvr->cs.offscreen_target)
       (void)wildcat_vbuf_stage_offscreen_color(pipe, wvr);
