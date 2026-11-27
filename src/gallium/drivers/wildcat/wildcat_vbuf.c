@@ -24779,7 +24779,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
    const struct pipe_framebuffer_state *fb;
-   bool window_frame;
+   bool window_frame, x11_has_image;
 
    if (!wvr) {
       /* Should not happen: only installed alongside the backend. */
@@ -24787,6 +24787,8 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    }
 
    fb = &wvr->softpipe->framebuffer;
+   x11_has_image = !wvr->cs.x11_client || wvr->cs.hidden_draw ||
+                   wvr->cs.double_buffered;
    window_frame = (flags & PIPE_FLUSH_END_OF_FRAME) &&
       wvr->cs.render_node && wvr->cs.offscreen_target &&
       fb->nr_cbufs == 1 && fb->cbufs[0].texture &&
@@ -24953,9 +24955,12 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
           * explicit target has no front/back pair. */
          (void)wildcat_cs_finish(&wvr->cs);
          wildcat_drops.finish_ns += os_time_get_nano() - t0;
-      } else {
+      } else if (x11_has_image) {
          int64_t t0 = os_time_get_nano();
 
+         /* A GLX drawable that could not acquire an IMAGE drew into the
+          * software back buffer. Present hands that buffer to X; submitting
+          * SWAP as well asks the kernel to flip somebody else's images. */
          wildcat_cs_swap(&wvr->cs);
          wildcat_drops.swap_ns += os_time_get_nano() - t0;
          /* The cs owns the split because it owns the two ioctls; the report
@@ -24999,21 +25004,23 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
          if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
              wvr->cs.x11_client && was_hidden && wvr->cs.double_buffered)
             wildcat_cs_swap(&wvr->cs);
-      }
-      else if (wildcat_vbuf_fb_is_windowed_display(wvr,
-                                                  &wvr->softpipe->framebuffer))
-         (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
-      else if (!(wvr->cs.keep_buffering_supported &&
-                 wvr->cs.offscreen_target))
+      } else if (wildcat_vbuf_fb_is_windowed_display(wvr, fb)) {
+         /* GLX rechecks permission and retries before the next drawing
+          * operation, when the drawable actually needs a hardware target. */
+         if (!wvr->cs.x11_client)
+            (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
+      } else if (!(wvr->cs.keep_buffering_supported &&
+                   wvr->cs.offscreen_target)) {
          /* An FBO still bound at the swap is no reason to give the
           * window's buffering up (ABI 1.111): the next window bind
           * decides, and a window that went away is revoked by X. */
          wildcat_cs_set_double_buffer(&wvr->cs, false);
-      /* The swap presented the back: the front is now the displayed
-       * image's frame, which is what GL says it holds, and the next back
-       * is undefined (ABI 1.112). */
+      }
+      /* The front holds the presented back buffer, in the IMAGE or in its
+       * software backing. The next back buffer is undefined. */
       if (!wvr->cs.offscreen_target && !wvr->cs.render_node) {
-         wvr->win_state[WC_WIN_FRONT] = WC_WIN_IMAGE;
+         wvr->win_state[WC_WIN_FRONT] =
+            x11_has_image ? WC_WIN_IMAGE : WC_WIN_SHADOW;
          wvr->win_state[WC_WIN_BACK] = WC_WIN_UNDEFINED;
       }
       wildcat_drops.last_frame_end = os_time_get_nano();
