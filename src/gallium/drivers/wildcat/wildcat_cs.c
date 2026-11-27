@@ -3706,8 +3706,10 @@ wildcat_cs_x11_update(struct wildcat_cs *cs)
 
    if (!cs->x11_client)
       return;
-   cs->x11_granted = !drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_X11, &req) &&
-      (req.flags & DRM_WILDCAT_X11_GRANTED);
+   if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_X11, &req))
+      req.flags = 0;
+   cs->x11_granted = req.flags & DRM_WILDCAT_X11_GRANTED;
+   cs->x11_suspended = req.flags & DRM_WILDCAT_X11_SUSPENDED;
    if (cs->double_buffered && !(req.flags & DRM_WILDCAT_X11_EXCLUSIVE)) {
       /* The server has already retired the old routing. Never keep using
        * a userspace ownership cache after its master revoked permission. */
@@ -3786,6 +3788,10 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
    struct wildcat_hidden_lease *lease = cs->hidden_lease;
    int ret;
 
+   if (enable && cs->x11_suspended) {
+      errno = EACCES;
+      return -1;
+   }
    if (cs->hidden_draw == enable)
       return 0;
    if (enable && !cs->hidden_draw_supported) {

@@ -486,6 +486,7 @@ struct wildcat_cs {
    bool double_buffered;
    bool x11_client;
    bool x11_granted;
+   bool x11_suspended;
    bool warned_double_buffer;
    /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
     * image (double-buffered at the kernel, IMAGE0 displayed and never
@@ -1097,6 +1098,11 @@ int wildcat_cs_set_double_buffer(struct wildcat_cs *cs, bool enable);
  * presented; X paints the window from the freshened buffer).  Best effort:
  * without the feature the band stays on the displayed image as before. */
 int wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable);
+static inline bool
+wildcat_cs_has_hidden_draw(const struct wildcat_cs *cs)
+{
+   return cs->hidden_draw && !cs->x11_suspended;
+}
 
 /* Acquire/release the native store and resolver for this DRM file. */
 int wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples);
