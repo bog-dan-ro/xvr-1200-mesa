@@ -3002,7 +3002,7 @@ wildcat_vbuf_map_compute(struct wildcat_vbuf_render *wvr,
     * displayed IMAGE0 as other clients leave.  Its software resource is the
     * only safe destination until acquisition succeeds. */
    if (wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
-       !wvr->cs.hidden_draw)
+       !wildcat_cs_has_hidden_draw(&wvr->cs))
       return WC_MAP_HIDDEN_UNBOUND;
 
    if (!wildcat_screen_scanout(wvr->screen, &scanout_width, &scanout_height))
@@ -3151,7 +3151,7 @@ static bool
 wildcat_vbuf_exclusive_window(const struct wildcat_vbuf_render *wvr)
 {
    return wvr->cs.front_image_supported && wvr->cs.double_buffered &&
-          !wvr->cs.hidden_draw && !wvr->cs.msaa_active &&
+          !wildcat_cs_has_hidden_draw(&wvr->cs) && !wvr->cs.msaa_active &&
           !wvr->cs.offscreen_target && !wvr->cs.render_node;
 }
 
@@ -3202,7 +3202,7 @@ wildcat_vbuf_mark_native_color_box(struct wildcat_vbuf_render *wvr,
           (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) {
          pipe_resource_reference(&wvr->glass_holder, fb->cbufs[0].texture);
          wvr->glass_holder_saved = false;
-         wvr->glass_holder_hidden = wvr->cs.hidden_draw;
+         wvr->glass_holder_hidden = wildcat_cs_has_hidden_draw(&wvr->cs);
          wvr->glass_holder_exclusive = wvr->cs.double_buffered ||
                                        wvr->cs.msaa_active;
          wvr->glass_holder_serial = wvr->frame_serial;
@@ -21485,7 +21485,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
                             wvr->software_color == fb->cbufs[0].texture;
       bool hidden_unavailable =
          wildcat_vbuf_fb_is_windowed_display(wvr, fb) &&
-         !wvr->cs.hidden_draw;
+         !wildcat_cs_has_hidden_draw(&wvr->cs);
       bool software_depth = uses_depth && fb->zsbuf.texture &&
                             wvr->software_depth == fb->zsbuf.texture;
       /* The native stores cannot preserve floating-point colour or depth.
@@ -22427,7 +22427,7 @@ wildcat_readback_plan(struct wildcat_vbuf_render *wvr,
    else if (resource == wildcat_front_read_resource &&
        resource != fb->cbufs[0].texture &&
        wvr->cs.front_readback_supported && wvr->cs.double_buffered &&
-       !wvr->cs.offscreen_target && !wvr->cs.hidden_draw &&
+       !wvr->cs.offscreen_target && !wildcat_cs_has_hidden_draw(&wvr->cs) &&
        (resource->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
        resource->width0 == fb->width && resource->height0 == fb->height &&
        wvr->native_color == fb->cbufs[0].texture)
@@ -23161,7 +23161,7 @@ wildcat_vbuf_present_snapshot(struct pipe_context *pipe,
       return false;
    /* The engine copy is this buffer's frame only while the hardware target
     * is its truth -- the same test the staging makes. */
-   native = (wvr->cs.offscreen_target || wvr->cs.hidden_draw ||
+   native = (wvr->cs.offscreen_target || wildcat_cs_has_hidden_draw(&wvr->cs) ||
              wvr->cs.double_buffered) && wvr->native_color == res;
    if (!wildcat_cs_snapshot_get(&wvr->cs, res, gem, fb->width, fb->height,
                                 native, &slot))
@@ -23315,7 +23315,7 @@ wildcat_vbuf_save_glass_holder(struct pipe_context *pipe,
    if (holder->width0 != incoming->width0 ||
        holder->height0 != incoming->height0 ||
        wvr->glass_holder_exclusive ||
-       wvr->cs.hidden_draw != wvr->glass_holder_hidden)
+       wildcat_cs_has_hidden_draw(&wvr->cs) != wvr->glass_holder_hidden)
       return false;
    wildcat_vbuf_freshen_resource(pipe, wvr, holder, 0, 0);
    wvr->glass_holder_saved = true;
@@ -23341,7 +23341,7 @@ wildcat_vbuf_resume_exclusive(struct wildcat_vbuf_render *wvr,
    struct pipe_resource *color;
 
    if (!wvr->cs.keep_buffering_supported || !wvr->cs.double_buffered ||
-       wvr->cs.hidden_draw || wvr->cs.msaa_active ||
+       wildcat_cs_has_hidden_draw(&wvr->cs) || wvr->cs.msaa_active ||
        wvr->cs.offscreen_target || wvr->software_render ||
        wildcat_native_mode() != WILDCAT_NATIVE_ON ||
        !fb || fb->nr_cbufs != 1 || !(color = fb->cbufs[0].texture))
@@ -23439,7 +23439,7 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
        color == wvr->glass_holder && color != wvr->native_color &&
        color != wvr->software_color && !wvr->glass_holder_exclusive &&
        !wvr->cs.double_buffered && !wvr->cs.msaa_active &&
-       wvr->cs.hidden_draw == wvr->glass_holder_hidden) {
+       wildcat_cs_has_hidden_draw(&wvr->cs) == wvr->glass_holder_hidden) {
       wildcat_vbuf_mark_native_color(wvr);
       wildcat_drops.window_resume++;
       if (wildcat_trace_enabled())
@@ -23450,7 +23450,7 @@ wildcat_vbuf_reload_incoming_window(struct pipe_context *pipe,
    }
    if (first || boundary || wvr->software_render ||
        color == wvr->native_color || color == wvr->glass_holder ||
-       !wvr->cs.hidden_draw ||
+       !wildcat_cs_has_hidden_draw(&wvr->cs) ||
        !wildcat_screen_scanout(wvr->screen, &sw, &sh) ||
        !wildcat_vbuf_pushback_eligible(wvr))
       return;
@@ -23493,7 +23493,7 @@ wildcat_vbuf_fullscreen_switch_saves(const struct wildcat_vbuf_render *wvr,
           (in->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
           in->width0 == wvr->native_color->width0 &&
           in->height0 == wvr->native_color->height0 &&
-          wvr->cs.hidden_draw && !wvr->cs.double_buffered &&
+          wildcat_cs_has_hidden_draw(&wvr->cs) && !wvr->cs.double_buffered &&
           !wvr->cs.msaa_active;
 }
 
@@ -24290,7 +24290,7 @@ wildcat_native_copy_rect(struct wildcat_vbuf_render *wvr,
 
    if (!wvr->cs.copy_supported ||
        (wildcat_vbuf_fb_is_windowed_display(
-           wvr, &wvr->softpipe->framebuffer) && !wvr->cs.hidden_draw))
+           wvr, &wvr->softpipe->framebuffer) && !wildcat_cs_has_hidden_draw(&wvr->cs)))
       return false;
    if (info->src.resource != info->dst.resource ||
        wvr->native_color != info->src.resource)
@@ -24787,7 +24787,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
    }
 
    fb = &wvr->softpipe->framebuffer;
-   x11_has_image = !wvr->cs.x11_client || wvr->cs.hidden_draw ||
+   x11_has_image = !wvr->cs.x11_client || wildcat_cs_has_hidden_draw(&wvr->cs) ||
                    wvr->cs.double_buffered;
    window_frame = (flags & PIPE_FLUSH_END_OF_FRAME) &&
       wvr->cs.render_node && wvr->cs.offscreen_target &&
@@ -24999,7 +24999,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
        * The call is idempotent, so this costs an ioctl once, not per frame.
        */
       if (wildcat_vbuf_fb_is_scanout(wvr)) {
-         const bool was_hidden = wvr->cs.hidden_draw;
+         const bool was_hidden = wildcat_cs_has_hidden_draw(&wvr->cs);
 
          if (!wildcat_cs_set_double_buffer(&wvr->cs, true) &&
              wvr->cs.x11_client && was_hidden && wvr->cs.double_buffered)
