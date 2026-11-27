@@ -487,6 +487,7 @@ struct wildcat_cs {
    bool x11_client;
    bool x11_granted;
    bool x11_suspended;
+   bool x11_private_supported;
    bool warned_double_buffer;
    /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
     * image (double-buffered at the kernel, IMAGE0 displayed and never

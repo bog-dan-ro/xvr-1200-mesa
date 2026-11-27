@@ -523,6 +523,9 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->render_target_supported =
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
+   cs->x11_private_supported = cs->x11_client && cs->render_target_supported &&
+      info->abi_major == 1 && info->abi_minor >= 117 &&
+      debug_get_bool_option("WILDCAT_X11_COMPOSITOR_TARGET", true);
    /* WILDCAT_TEXCOPY=0 is a diagnostic: a consumer then always maps the
     * producer's staged buffer instead of asking the engine for a copy. */
    cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY) &&
@@ -3915,6 +3918,8 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
                       uint32_t width, uint32_t height)
 {
    struct drm_wildcat_target target = {0};
+   const bool use_object = cs->render_node || cs->render_target_cookie ||
+      (offscreen && cs->x11_suspended && cs->x11_private_supported);
    int ret;
 
    if (!cs->offscreen_target_supported) {
@@ -3929,7 +3934,8 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
          return -1;
       }
       if (cs->offscreen_target && cs->target_width == width &&
-          cs->target_height == height)
+          cs->target_height == height &&
+          (!use_object || cs->render_target_cookie))
          return 0;
    } else {
       if (width || height) {
@@ -3958,7 +3964,7 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
    if (wildcat_cs_finish(cs))
       return -1;
 
-   if (cs->render_node) {
+   if (use_object) {
       ret = wildcat_cs_render_target_select(cs, offscreen, width, height);
       if (ret)
          return ret;
