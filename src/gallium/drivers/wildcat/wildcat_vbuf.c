@@ -109,6 +109,7 @@
 #include "util/u_inlines.h"
 #include "util/os_time.h"
 #include "util/u_endian.h"
+#include "util/u_framebuffer.h"
 #include "util/u_math.h"
 #include "util/u_memory.h"
 #include "util/u_memset.h"
@@ -20438,11 +20439,27 @@ wildcat_vbuf_invalidate_mismatched_scanout(
    const struct pipe_framebuffer_state *fb);
 
 static void
-wildcat_vbuf_recheck_scanout_before_render(struct wildcat_vbuf_render *wvr)
+wildcat_set_framebuffer_state(struct pipe_context *pipe,
+                              const struct pipe_framebuffer_state *fb);
+
+static void
+wildcat_vbuf_recheck_scanout_before_render(struct pipe_context *pipe,
+                                           struct wildcat_vbuf_render *wvr)
 {
    if (wvr->cs.x11_client && (!wvr->x11_policy_valid ||
                              wvr->x11_policy_frame != wvr->frame_serial)) {
+      bool suspended = wvr->cs.x11_suspended;
+
       wildcat_cs_x11_update(&wvr->cs);
+      /* X can change the lease while GLX keeps using the same back buffer.
+       * Reselect its destination before drawing into the retained binding. */
+      if (wvr->cs.x11_private_supported && suspended != wvr->cs.x11_suspended) {
+         struct pipe_framebuffer_state fb = {0};
+
+         util_copy_framebuffer_state(&fb, &wvr->softpipe->framebuffer);
+         wildcat_set_framebuffer_state(pipe, &fb);
+         util_unreference_framebuffer_state(&fb);
+      }
       wvr->x11_policy_valid = true;
       wvr->x11_policy_frame = wvr->frame_serial;
       if (!wvr->cs.render_target_cookie &&
@@ -21349,7 +21366,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       return;
 
    if (wvr)
-      wildcat_vbuf_recheck_scanout_before_render(wvr);
+      wildcat_vbuf_recheck_scanout_before_render(pipe, wvr);
 
    /* See wildcat_line_stipple_hw_enabled: the draw module's stipple stage
     * stays out of independent stippled GL_LINES.  The setter flushes, so it
@@ -22055,7 +22072,7 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
 
    if (!wvr)
       return;
-   wildcat_vbuf_recheck_scanout_before_render(wvr);
+   wildcat_vbuf_recheck_scanout_before_render(pipe, wvr);
    if (wvr->cs.x11_client && wvr->cs.render_target_cookie &&
        (buffers & PIPE_CLEAR_DEPTHSTENCIL)) {
       struct pipe_resource *zs = wvr->softpipe->framebuffer.zsbuf.texture;
