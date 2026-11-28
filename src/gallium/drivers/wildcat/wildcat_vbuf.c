@@ -13998,27 +13998,44 @@ wildcat_ngon_enabled(void)
    return cached != 0;
 }
 
-/* Filled quads and quad strips under their own begin headers;
- * WILDCAT_NATIVE_QUADS=0 decomposes them into triangle lists again. */
+/*
+ * Filled quads, quad strips, triangle strips and triangle fans under their own
+ * begin headers are OFF by default, and WILDCAT_NATIVE_QUADS=1 /
+ * WILDCAT_NATIVE_STRIPS=1 turn them on.  (ABI 1.108 added the strip and fan
+ * class; the quads came with ABI 1.51-1.90.)
+ *
+ * Why off: the engine clips a primitive that crosses the near plane or the
+ * screen edge differently under each begin header, so the same triangle
+ * drawn twice in two classes lands on slightly different depths.  The two
+ * pass lightmap path of Quake II (gl1_multitexture 0) draws pass 1 as indexed
+ * triangles and pass 2 as a GL_TRIANGLE_FAN with depth LEQUAL, and every
+ * pixel of a clipped polygon where the fan was a few LSB farther kept its
+ * unlit texture.  tests/probe/glwctwopass.c measures it: with the classes
+ * mixed, polygons inside the frustum are exact and polygons crossing an edge
+ * leave 1-9 LSB of depth difference on ~5% of their shared pixels (fan vs
+ * list), with identical coverage; the same classes in both passes are exact.
+ * The classes saved vertices, not time: Quake III and Quake II measured the
+ * same with and without them (2026-11-28, 3 interleaved rounds, 640x480).
+ *
+ * A fix that keeps the classes would have to prove a draw is never clipped.
+ */
 static bool
 wildcat_native_quads_enabled(void)
 {
    static int cached = -1;
 
    if (cached < 0)
-      cached = debug_get_bool_option("WILDCAT_NATIVE_QUADS", true);
+      cached = debug_get_bool_option("WILDCAT_NATIVE_QUADS", false);
    return cached != 0;
 }
 
-/* ABI 1.108: triangle strips and fans under their own begin headers;
- * WILDCAT_NATIVE_STRIPS=0 decomposes them into triangle lists again. */
 static bool
 wildcat_native_strips_enabled(void)
 {
    static int cached = -1;
 
    if (cached < 0)
-      cached = debug_get_bool_option("WILDCAT_NATIVE_STRIPS", true);
+      cached = debug_get_bool_option("WILDCAT_NATIVE_STRIPS", false);
    return cached != 0;
 }
 
