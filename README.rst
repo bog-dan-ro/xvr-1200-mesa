@@ -43,8 +43,11 @@ mailing lists: `mesa-dev\@lists.freedesktop.org
 Bug reports
 -----------
 
-If you think something isn't working properly, please file a bug report
-(`docs/bugs.rst <https://docs.mesa3d.org/bugs.html>`_).
+Report all issues with the XVR-1200 Mesa fork in the
+`Sun issue tracker <https://github.com/bog-dan-ro/sun/issues>`_.
+
+For upstream Mesa issues, see the `Mesa bug reporting guide
+<https://docs.mesa3d.org/bugs.html>`_.
 
 
 Contributing
