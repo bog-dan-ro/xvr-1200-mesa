@@ -1,3 +1,17 @@
+mesa (26.2.7+xvr5-1) unstable; urgency=medium
+
+  * wildcat: native quads, quad strips, strips and fans are now opt-in
+    (WILDCAT_NATIVE_QUADS=1, WILDCAT_NATIVE_STRIPS=1). The engine clips
+    them differently from triangles, which broke Quake II's two-pass
+    lightmap path on clipped polygons.
+  * wildcat: cooperate with X suspending a display lease (DRM ABI 1.116 and
+    1.117): use the shadow while suspended, render the suspended compositor
+    into its own target, keep its depth and stencil in the software buffer,
+    switch retained GLX buffers when X changes ownership, and present
+    software GLX frames without a native swap.
+
+ -- BogDan Vatra <bogdan@kde.org>  Sat, 28 Nov 2026 13:12:21 +0200
+
 mesa (26.2.7+xvr4-1) unstable; urgency=medium
 
   * Rebase the packaging onto Debian's mesa 26.2.7-1 (upstream base stays
