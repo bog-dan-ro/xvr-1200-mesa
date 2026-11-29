@@ -528,6 +528,13 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->x11_private_supported = cs->x11_client && cs->render_target_supported &&
       info->abi_major == 1 && info->abi_minor >= 117 &&
       debug_get_bool_option("WILDCAT_X11_COMPOSITOR_TARGET", true);
+   {
+      const long mode = debug_get_num_option("WILDCAT_X11_INDEPENDENT_TARGETS", 1);
+
+      cs->x11_independent_supported = cs->x11_private_supported &&
+         info->abi_minor >= 119 && mode != 0;
+      cs->x11_independent_always = mode == 2;
+   }
    /* WILDCAT_TEXCOPY=0 is a diagnostic: a consumer then always maps the
     * producer's staged buffer instead of asking the engine for a copy. */
    cs->texcopy_supported = !!(features & DRM_WILDCAT_FEATURE_TEXCOPY) &&
@@ -3819,6 +3826,7 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
       ret = drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_SUBMIT, &submit);
       if (!ret) {
          lease->refs = 0;
+         lease->contended = false;
          cs->hidden_draw = false;
       }
       simple_mtx_unlock(&lease->mutex);
@@ -3870,6 +3878,7 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
       return ret;
    }
    lease->refs = 1;
+   lease->contended = !!(submit.flags & DRM_WILDCAT_DOUBLE_BUFFER_CONTENDED);
    simple_mtx_unlock(&lease->mutex);
    cs->hidden_draw = true;
    cs->double_buffered = false;
@@ -3922,7 +3931,8 @@ wildcat_cs_set_target(struct wildcat_cs *cs, bool offscreen,
 {
    struct drm_wildcat_target target = {0};
    const bool use_object = cs->render_node || cs->render_target_cookie ||
-      (offscreen && cs->x11_suspended && cs->x11_private_supported);
+      (offscreen && cs->x11_suspended && cs->x11_private_supported) ||
+      (offscreen && wildcat_cs_x11_independent(cs));
    int ret;
 
    if (!cs->offscreen_target_supported) {
@@ -4016,7 +4026,8 @@ wildcat_cs_render_target_op(struct wildcat_cs *cs, uint32_t op,
 
    rt.size = sizeof(rt);
    rt.op = op;
-   if (op == DRM_WILDCAT_RENDER_TARGET_BIND && cs->independent_render_targets)
+   if (op == DRM_WILDCAT_RENDER_TARGET_BIND &&
+       (cs->independent_render_targets || cs->x11_independent_supported))
       rt.flags = DRM_WILDCAT_RENDER_TARGET_SHARED;
    rt.cookie = cookie;
    rt.width = width;

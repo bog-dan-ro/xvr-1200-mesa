@@ -114,6 +114,9 @@ struct wildcat_hidden_lease {
    simple_mtx_t mutex;
    unsigned refs;
    bool exclusive;
+   /* ABI 1.119: another file already held the hidden image when this one
+    * joined, so the shared band is not ours alone. Valid while refs != 0. */
+   bool contended;
 };
 
 /*
@@ -488,6 +491,12 @@ struct wildcat_cs {
    bool x11_granted;
    bool x11_suspended;
    bool x11_private_supported;
+   /* ABI 1.119: a registered X11 client can bind an independent target in
+    * the kernel's extent allocator. */
+   bool x11_independent_supported;
+   /* WILDCAT_X11_INDEPENDENT_TARGETS=2: every windowed client takes its own
+    * target, not only the second holder of the hidden image (diagnostic). */
+   bool x11_independent_always;
    bool warned_double_buffer;
    /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
     * image (double-buffered at the kernel, IMAGE0 displayed and never
@@ -1104,6 +1113,19 @@ static inline bool
 wildcat_cs_has_hidden_draw(const struct wildcat_cs *cs)
 {
    return cs->hidden_draw && !cs->x11_suspended;
+}
+
+/*
+ * The windowed client shares the hidden image's band with another file, so
+ * its colour, depth and stencil must live in an independent kernel target.
+ * The first holder keeps the band; it is the only one that can.
+ */
+static inline bool
+wildcat_cs_x11_independent(const struct wildcat_cs *cs)
+{
+   return cs->x11_independent_supported && cs->hidden_draw &&
+          !cs->x11_suspended &&
+          (cs->hidden_lease->contended || cs->x11_independent_always);
 }
 
 /* Acquire/release the native store and resolver for this DRM file. */

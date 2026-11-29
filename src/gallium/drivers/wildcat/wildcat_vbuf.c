@@ -2710,6 +2710,15 @@ wildcat_vbuf_fb_is_offscreen(struct wildcat_vbuf_render *wvr,
    if (wvr->cs.x11_suspended && wvr->cs.x11_private_supported &&
        softpipe_resource(color)->dt)
       return true;
+   /*
+    * ABI 1.119: another windowed client already draws into the hidden image's
+    * band, and two writers there overwrite each other's colour, depth and
+    * stencil between swaps.  This window's buffers go to a target the kernel
+    * allocates for this file alone, exactly as a render-node client's do;
+    * presentation is still the snapshot copy into the window-system buffer.
+    */
+   if (wildcat_cs_x11_independent(&wvr->cs) && softpipe_resource(color)->dt)
+      return true;
    /* A GBM/DRI3 window may lack DISPLAY_TARGET but is SCANOUT or SHARED.
     * Ordinary FBO textures and the proven GLX pbuffer allocation carry
     * none of those presentation binds.  Keeping SHARED out also leaves DRI3
@@ -20480,8 +20489,18 @@ wildcat_vbuf_recheck_scanout_before_render(struct pipe_context *pipe,
       wvr->x11_policy_valid = true;
       wvr->x11_policy_frame = wvr->frame_serial;
       if (!wvr->cs.render_target_cookie &&
-          wildcat_vbuf_fb_is_windowed_display(wvr, &wvr->softpipe->framebuffer))
+          wildcat_vbuf_fb_is_windowed_display(wvr, &wvr->softpipe->framebuffer)) {
          (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
+         /* Joining as the second holder of the band turns this drawable
+          * offscreen: rebind it so its target is selected before the draw. */
+         if (wildcat_cs_x11_independent(&wvr->cs)) {
+            struct pipe_framebuffer_state fb = {0};
+
+            util_copy_framebuffer_state(&fb, &wvr->softpipe->framebuffer);
+            wildcat_set_framebuffer_state(pipe, &fb);
+            util_unreference_framebuffer_state(&fb);
+         }
+      }
    }
    if (!wvr->scanout_recheck_before_render)
       return;
@@ -21746,7 +21765,10 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
       /* Native submission writes exactly one colour target.  A depth-only
        * FBO or independent draw buffers must stay in softpipe rather than
        * reaching target selection and dropping the batch. */
-      isolated_zs = wvr->cs.x11_client && wvr->cs.render_target_cookie &&
+      /* Only a suspended compositor is held to colour; an independent
+       * ABI 1.119 window target has depth and stencil of its own. */
+      isolated_zs = wvr->cs.x11_client && wvr->cs.x11_suspended &&
+                    wvr->cs.render_target_cookie &&
                     (uses_depth || uses_stencil);
       other_divert = fb->nr_cbufs != 1 || hidden_unavailable || isolated_zs ||
                      logicop || stencil ||
@@ -22090,7 +22112,8 @@ wildcat_clear(struct pipe_context *pipe, unsigned buffers,
    if (!wvr)
       return;
    wildcat_vbuf_recheck_scanout_before_render(pipe, wvr);
-   if (wvr->cs.x11_client && wvr->cs.render_target_cookie &&
+   if (wvr->cs.x11_client && wvr->cs.x11_suspended &&
+       wvr->cs.render_target_cookie &&
        (buffers & PIPE_CLEAR_DEPTHSTENCIL)) {
       struct pipe_resource *zs = wvr->softpipe->framebuffer.zsbuf.texture;
       unsigned zs_buffers = buffers & PIPE_CLEAR_DEPTHSTENCIL;
@@ -23612,6 +23635,19 @@ wildcat_set_framebuffer_state(struct pipe_context *pipe,
       wildcat_vbuf_sync_native_zs(pipe, wvr);
    wildcat_cs_x11_update(&wvr->cs);
    wvr->x11_policy_valid = false;
+   /*
+    * Whether a windowed X11 drawable draws into the hidden image's band or
+    * into an independent target depends on whether another file holds the
+    * band, and only the kernel's answer to the hidden-image request says so.
+    * Ask before the drawable is classified, so a contended window is bound as
+    * offscreen from its first draw instead of corrupting the other client's
+    * band for one frame.
+    */
+   if (fb && wvr->cs.x11_independent_supported && !wvr->cs.hidden_draw &&
+       !wvr->cs.double_buffered && !wvr->cs.msaa_active &&
+       !wvr->software_render &&
+       wildcat_vbuf_fb_is_windowed_display(wvr, fb))
+      (void)wildcat_cs_set_hidden_draw(&wvr->cs, true);
    if (fb && fb->nr_cbufs && fb->cbufs[0].texture &&
        (fb->cbufs[0].texture->bind &
         (PIPE_BIND_SCANOUT | PIPE_BIND_DISPLAY_TARGET)) &&
