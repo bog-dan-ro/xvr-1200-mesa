@@ -523,6 +523,8 @@ wildcat_cs_init(struct wildcat_cs *cs, int drm_fd,
    cs->render_target_supported =
       (features & DRM_WILDCAT_FEATURE_RENDER_TARGET) &&
       (features & DRM_WILDCAT_FEATURE_RENDER_SUBMIT);
+   cs->independent_render_targets = cs->render_node &&
+      info->abi_major == 1 && info->abi_minor >= 118;
    cs->x11_private_supported = cs->x11_client && cs->render_target_supported &&
       info->abi_major == 1 && info->abi_minor >= 117 &&
       debug_get_bool_option("WILDCAT_X11_COMPOSITOR_TARGET", true);
@@ -2289,8 +2291,9 @@ wildcat_cs_begin(struct wildcat_cs *cs, uint32_t width, uint32_t height,
        * batch carries the whole state block. */
       cs->memo_valid = false;
       cs->memo_full_streak = 0;
-      if (cs->x11_client && !cs->double_buffered) {
-         /* X's snapshot quad and other windows share these registers.
+      if (cs->independent_render_targets ||
+          (cs->x11_client && !cs->double_buffered)) {
+         /* Other clients may have used these registers between batches.
           * A new batch must claim the persistent defaults just as a fresh
           * context does; its previous emission is no longer hardware state. */
          cs->texture.prev_enabled = 1;
@@ -4013,6 +4016,8 @@ wildcat_cs_render_target_op(struct wildcat_cs *cs, uint32_t op,
 
    rt.size = sizeof(rt);
    rt.op = op;
+   if (op == DRM_WILDCAT_RENDER_TARGET_BIND && cs->independent_render_targets)
+      rt.flags = DRM_WILDCAT_RENDER_TARGET_SHARED;
    rt.cookie = cookie;
    rt.width = width;
    rt.height = height;
