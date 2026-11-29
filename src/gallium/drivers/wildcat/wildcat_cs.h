@@ -549,6 +549,7 @@ struct wildcat_cs {
     */
    bool render_node;
    bool render_target_supported;
+   bool independent_render_targets;
    /* ABI 1.60: a producer's render target can be copied into one of this
     * file's textures by the engine, instead of being read back and uploaded. */
    bool texcopy_supported;
