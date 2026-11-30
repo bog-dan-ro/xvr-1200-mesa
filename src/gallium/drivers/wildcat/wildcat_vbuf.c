@@ -971,6 +971,11 @@ struct wildcat_vbuf_render {
    uint64_t frame_serial;
    uint64_t x11_policy_frame;
    bool x11_policy_valid;
+   /* Flushes seen, and the count at which the kernel's modeset serial was
+    * last read: a mode change under a live window is noticed at the first
+    * draw after a flush, not only after a swap (ABI 1.120). */
+   uint64_t flush_count;
+   uint64_t mode_check_flush;
 
    /*
     * The canonical-ARGB rows a colour readback returns, kept between reads.  A
@@ -20477,6 +20482,7 @@ wildcat_vbuf_recheck_scanout_before_render(struct pipe_context *pipe,
       bool suspended = wvr->cs.x11_suspended;
 
       wildcat_cs_x11_update(&wvr->cs);
+      wvr->mode_check_flush = wvr->flush_count;
       /* X can change the lease while GLX keeps using the same back buffer.
        * Reselect its destination before drawing into the retained binding. */
       if (wvr->cs.x11_private_supported && suspended != wvr->cs.x11_suspended) {
@@ -20501,6 +20507,22 @@ wildcat_vbuf_recheck_scanout_before_render(struct pipe_context *pipe,
             util_unreference_framebuffer_state(&fb);
          }
       }
+   }
+   /*
+    * ABI 1.120: the scanout size cached in the screen is refreshed only by a
+    * framebuffer bind that disagrees with it, and a CRTC mode change under a
+    * window that keeps its size produces no such bind.  Its draws then carry
+    * the old mode's viewport extent and the kernel refuses every one of them.
+    * The kernel counts modesets; look at the count once per flush (the frame
+    * gate above reads it too).
+    */
+   if (wvr->cs.x11_client && wvr->mode_check_flush != wvr->flush_count) {
+      wvr->mode_check_flush = wvr->flush_count;
+      wildcat_cs_x11_check_mode(&wvr->cs);
+   }
+   if (wvr->cs.mode_changed) {
+      wvr->cs.mode_changed = false;
+      wildcat_screen_invalidate_scanout(wvr->screen);
    }
    if (!wvr->scanout_recheck_before_render)
       return;
@@ -24897,6 +24919,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       /* Should not happen: only installed alongside the backend. */
       return;
    }
+   wvr->flush_count++;
 
    fb = &wvr->softpipe->framebuffer;
    x11_has_image = !wvr->cs.x11_client || wildcat_cs_has_hidden_draw(&wvr->cs) ||

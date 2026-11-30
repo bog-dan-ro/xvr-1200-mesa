@@ -3710,6 +3710,34 @@ wildcat_cs_set_msaa(struct wildcat_cs *cs, unsigned samples)
  * Best effort: -EOPNOTSUPP simply means this kernel or this target cannot do
  * it, and single-buffered rendering is still correct, just uglier.
  */
+/*
+ * ABI 1.120: remember the kernel's modeset counter.  A change means the CRTC
+ * mode was replaced since this client last asked, so any scanout size it
+ * cached describes a mode that is gone.  The first answer is only the
+ * baseline, and a kernel without the counter always answers 0.
+ */
+static void
+wildcat_cs_note_mode_serial(struct wildcat_cs *cs, uint32_t serial)
+{
+   if (serial && cs->mode_serial && serial != cs->mode_serial)
+      cs->mode_changed = true;
+   if (serial)
+      cs->mode_serial = serial;
+}
+
+void
+wildcat_cs_x11_check_mode(struct wildcat_cs *cs)
+{
+   struct drm_wildcat_x11 req = {
+      .size = sizeof(req), .op = DRM_WILDCAT_X11_QUERY,
+   };
+
+   if (!cs->x11_client)
+      return;
+   if (!drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_X11, &req))
+      wildcat_cs_note_mode_serial(cs, req.mode_serial);
+}
+
 void
 wildcat_cs_x11_update(struct wildcat_cs *cs)
 {
@@ -3721,6 +3749,8 @@ wildcat_cs_x11_update(struct wildcat_cs *cs)
       return;
    if (drmIoctl(cs->drm_fd, DRM_IOCTL_WILDCAT_X11, &req))
       req.flags = 0;
+   else
+      wildcat_cs_note_mode_serial(cs, req.mode_serial);
    cs->x11_granted = req.flags & DRM_WILDCAT_X11_GRANTED;
    cs->x11_suspended = req.flags & DRM_WILDCAT_X11_SUSPENDED;
    if (cs->double_buffered && !(req.flags & DRM_WILDCAT_X11_EXCLUSIVE)) {
