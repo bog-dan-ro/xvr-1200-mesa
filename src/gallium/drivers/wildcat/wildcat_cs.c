@@ -3898,7 +3898,21 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
        * client); -EBUSY: an MSAA/accum owner elsewhere.  The caller must
        * divert its rendering to softpipe.  These failures are transient:
        * another file can release the resource at any later frame boundary. */
-      if (!cs->warned_double_buffer) {
+      /*
+       * A window that is not on screen yet cannot take the display from a
+       * compositor that holds it: the X server hands it over when the window
+       * is mapped, which a client such as Quake III does only after its GL
+       * initialisation has already asked (xfwm4 GLX compositing: refused at
+       * 7514.82 s, grant revoked 90 ms after the client's next step).  That
+       * first frame is drawn in software, invisibly and correctly, and the
+       * request is retried every frame.  Only a refusal that survives into a
+       * second frame is contention worth reporting.
+       */
+      if (cs->hidden_refused_frame != cs->frame_count + 1) {
+         cs->hidden_refused_frame = cs->frame_count + 1;
+         cs->hidden_refused_frames++;
+      }
+      if (cs->hidden_refused_frames >= 2 && !cs->warned_double_buffer) {
          cs->warned_double_buffer = true;
          mesa_logw("wildcat: hidden-image windowed drawing unavailable (%s); "
                    "rendering this drawable in software until acquisition "
@@ -3907,6 +3921,7 @@ wildcat_cs_set_hidden_draw(struct wildcat_cs *cs, bool enable)
       }
       return ret;
    }
+   cs->hidden_refused_frames = 0;
    lease->refs = 1;
    lease->contended = !!(submit.flags & DRM_WILDCAT_DOUBLE_BUFFER_CONTENDED);
    simple_mtx_unlock(&lease->mutex);
