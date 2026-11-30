@@ -490,6 +490,10 @@ struct wildcat_cs {
    bool x11_client;
    bool x11_granted;
    bool x11_suspended;
+   /* ABI 1.120: the kernel's modeset counter as of the last query (0 on a
+    * kernel without it), and whether it moved since the caller last looked. */
+   uint32_t mode_serial;
+   bool mode_changed;
    bool x11_private_supported;
    /* ABI 1.119: a registered X11 client can bind an independent target in
     * the kernel's extent allocator. */
@@ -849,6 +853,7 @@ int wildcat_cs_snapshot_copy(struct wildcat_cs *cs, uint32_t gem_handle,
                              uint32_t width, uint32_t height, uint32_t *grants,
                              uint32_t *serial, const uint32_t damage[4]);
 void wildcat_cs_x11_update(struct wildcat_cs *cs);
+void wildcat_cs_x11_check_mode(struct wildcat_cs *cs);
 int wildcat_cs_snapshot_invalidate(struct wildcat_cs *cs, uint32_t gem_handle);
 /* Consumer side: the snapshot of an imported buffer, granted to this file.
  * -1 with ENOENT (no snapshot) or ENODATA (no frame in it yet) is the ordinary
