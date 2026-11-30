@@ -24945,14 +24945,30 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
     * the readback plan, so neither touches the glass.  Consumed only by an
     * end-of-frame flush; any other flush drops the pair.
     */
-   if ((flags & PIPE_FLUSH_END_OF_FRAME) &&
-       wvr->disp_flushed[0] && wvr->disp_flushed[1] && wvr->disp_last &&
-       wvr->disp_flushed[0] != wvr->disp_flushed[1] &&
-       wvr->disp_flushed[0]->width0 == wvr->disp_flushed[1]->width0 &&
-       wvr->disp_flushed[0]->height0 == wvr->disp_flushed[1]->height0) {
+   struct pipe_resource *fixup_dst = NULL;
+
+   if ((flags & PIPE_FLUSH_END_OF_FRAME) && wvr->disp_last) {
+      struct pipe_resource *front = wvr->win_buf[WC_WIN_FRONT];
+
+      if (wvr->disp_flushed[0] && wvr->disp_flushed[1] &&
+          wvr->disp_flushed[0] != wvr->disp_flushed[1] &&
+          wvr->disp_flushed[0]->width0 == wvr->disp_flushed[1]->width0 &&
+          wvr->disp_flushed[0]->height0 == wvr->disp_flushed[1]->height0)
+         fixup_dst = wvr->disp_last == wvr->disp_flushed[0] ?
+            wvr->disp_flushed[1] : wvr->disp_flushed[0];
+      else if (front && front != wvr->disp_last &&
+               front->width0 == wvr->disp_last->width0 &&
+               front->height0 == wvr->disp_last->height0)
+         /* The registry only knows buffers that were flushed.  A loader
+          * that reuses the first presented buffer as the next back has
+          * flushed one buffer so far, and the fake front, created by the
+          * first GL_FRONT read, has never been: take it from the window's
+          * front attachment instead of skipping the copy. */
+         fixup_dst = front;
+   }
+   if (fixup_dst) {
       struct pipe_resource *src = wvr->disp_last;
-      struct pipe_resource *dst = src == wvr->disp_flushed[0] ?
-         wvr->disp_flushed[1] : wvr->disp_flushed[0];
+      struct pipe_resource *dst = fixup_dst;
       struct pipe_transfer *ts = NULL, *td = NULL;
       struct pipe_box box = {0};
       void *ps, *pd;
@@ -24970,17 +24986,20 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
                    (const char *)ps + (size_t)y * ts->stride,
                    MIN2(row_bytes, (unsigned)MIN2(ts->stride, td->stride)));
          if (wildcat_trace_enabled())
-            mesa_logw("wildcat: swap fix-up %dx%d shadow copy\n",
-                      box.width, box.height);
+            mesa_logw("wildcat: swap fix-up %dx%d shadow copy src %p dst %p win front %p back %p\n",
+                      box.width, box.height, (void *)src, (void *)dst,
+                      (void *)wvr->win_buf[WC_WIN_FRONT],
+                      (void *)wvr->win_buf[WC_WIN_BACK]);
       }
       if (pd && td)
          pipe->texture_unmap(pipe, td);
       if (ps && ts)
          pipe->texture_unmap(pipe, ts);
    } else if ((flags & PIPE_FLUSH_END_OF_FRAME) && wildcat_trace_enabled()) {
-      mesa_logw("wildcat: no swap fix-up: reg %p/%p last %p\n",
+      mesa_logw("wildcat: no swap fix-up: reg %p/%p last %p win front %p back %p\n",
                 (void *)wvr->disp_flushed[0], (void *)wvr->disp_flushed[1],
-                (void *)wvr->disp_last);
+                (void *)wvr->disp_last, (void *)wvr->win_buf[WC_WIN_FRONT],
+                (void *)wvr->win_buf[WC_WIN_BACK]);
    }
    wvr->disp_last = NULL;
 
