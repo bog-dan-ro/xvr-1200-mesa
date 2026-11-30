@@ -502,6 +502,11 @@ struct wildcat_cs {
     * target, not only the second holder of the hidden image (diagnostic). */
    bool x11_independent_always;
    bool warned_double_buffer;
+   /* Frames (swaps) this context has seen, and how many distinct frames
+    * a hidden-image request was refused in, running (wildcat_cs_set_hidden_draw). */
+   uint64_t frame_count;
+   uint64_t hidden_refused_frame;
+   unsigned hidden_refused_frames;
    /* ABI 1.55 hidden draw: a windowed drawable's band lives in the hidden
     * image (double-buffered at the kernel, IMAGE0 displayed and never
     * swapped).  Orthogonal to `double_buffered`, which stays false: every

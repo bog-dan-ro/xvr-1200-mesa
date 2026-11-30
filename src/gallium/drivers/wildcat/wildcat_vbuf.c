@@ -25033,6 +25033,7 @@ wildcat_flush(struct pipe_context *pipe, struct pipe_fence_handle **fence,
       wvr->frame_boundary = true;
       wvr->display_frame_boundary = true;
       wvr->frame_serial++;
+      wvr->cs.frame_count++;
    }
 
    wvr->fallback_flush(pipe, fence, flags);
