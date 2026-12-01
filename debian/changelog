@@ -1,3 +1,20 @@
+mesa (26.2.8+xvr1-1) unstable; urgency=medium
+
+  * Rebase the wildcat tree (415 commits) onto upstream mesa 26.2.8 and
+    Debian's 26.2.8-1 packaging: the D3D12 video encoder patch is dropped
+    (upstreamed). The only rebase conflict was an added pipe_caps field in
+    p_defines.h.
+  * wildcat: bind contended X11 windows to independent render targets and
+    enable independent render-node targets (DRM ABI 1.118 and 1.119).
+  * wildcat: drop the cached scanout size when the kernel reports a modeset
+    (DRM ABI 1.120), and report a refused hidden-image request only if it
+    persists.
+  * wildcat: copy the presented frame into the fake front when the registry
+    misses it.
+  * Build-Depend on xvr-1200-drm-dev (>= 1.120).
+
+ -- BogDan Vatra <bogdan@kde.org>  Tue, 01 Dec 2026 13:00:10 +0200
+
 mesa (26.2.7+xvr5-1) unstable; urgency=medium
 
   * wildcat: native quads, quad strips, strips and fans are now opt-in
