@@ -1,3 +1,17 @@
+mesa (26.2.8+xvr1-2) unstable; urgency=medium
+
+  * Refresh Debian packaging to 26.2.8-2 and restore GLES 1 while
+    retaining the approved Mesa 26.2.8 upstream base.
+
+ -- BogDan Vatra <bogdan@kde.org>  Mon, 07 Dec 2026 09:38:59 +0200
+
+mesa (26.2.8-2) unstable; urgency=medium
+
+  * rules: Re-enable gles1, toolkits are still not ready to fully drop it.
+    (Closes: #1156106)
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 02 Dec 2026 14:22:12 +0200
+
 mesa (26.2.8+xvr1-1) unstable; urgency=medium
 
   * Rebase the wildcat tree (415 commits) onto upstream mesa 26.2.8 and
