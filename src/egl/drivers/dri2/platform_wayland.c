@@ -1497,8 +1497,18 @@ fail:
 /* Value chosen empirically as a compromise between avoiding frequent
  * reallocations and extended time of increased memory consumption due to
  * unused buffers being kept.
+ *
+ * Upstream keeps an idle buffer for 20 swaps.  A client that swaps without
+ * waiting for frame callbacks needs a third buffer whenever the compositor is
+ * late, which under B.QS happened every second or two, so 20 swaps freed the
+ * third buffer between two such moments and it was allocated again each time.
+ * On Wildcat a new buffer is not cheap: its first present has no compositor
+ * snapshot bound yet, so the driver reads the whole frame back over PCI --
+ * 50-140 ms for a 960x720 window.  With 600 swaps (10 s at 60 Hz) an
+ * unthrottled mkit-sdl under B.QS staged 4 of 1000 frames instead of 20: the
+ * first present of each buffer it ever allocated.
  */
-#define BUFFER_TRIM_AGE_HYSTERESIS 20
+#define BUFFER_TRIM_AGE_HYSTERESIS 600
 
 static int
 update_buffers(struct dri2_egl_surface *dri2_surf,
