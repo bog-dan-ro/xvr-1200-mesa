@@ -1,3 +1,39 @@
+mesa (26.3.2+xvr1-1) unstable; urgency=medium
+
+  * Rebase the wildcat tree onto upstream mesa 26.3.2 and Debian's 26.3.2-2
+    packaging.
+  * wildcat: follow Mesa 26.3's polygon stipple and sample coverage
+    interfaces.
+  * egl/wayland: keep an idle third buffer for 600 swaps, not 20.
+  * rules: amdgpu_list_devices is not built on sparc64.
+
+ -- BogDan Vatra <bogdan@kde.org>  Thu, 10 Dec 2026 12:48:56 +0200
+
+mesa (26.3.2-2) unstable; urgency=medium
+
+  * patches: Restore patch checking TLSDESC support.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Thu, 10 Dec 2026 08:53:27 +0200
+
+mesa (26.3.2-1) unstable; urgency=medium
+
+  * New upstream release.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Wed, 09 Dec 2026 19:05:13 +0200
+
+mesa (26.3.1-1) experimental; urgency=medium
+
+  * New upstream release.
+  * patches: Drop upstreamed patch.
+  * patches: Drop hurd patches; not sent upstream after several years,
+    and FTBFS anyway due to missing libdrm.
+  * rules: Drop anti-lag vulkan layer, removed upstream.
+  * control: Add venus-protocol-dev to build-depends.
+  * rules: Remove a new binary meant for CI.
+  * rules: Handle installing other vulkan configs.
+
+ -- Timo Aaltonen <tjaalton@debian.org>  Mon, 23 Nov 2026 16:33:11 +0200
+
 mesa (26.2.8+xvr1-2) unstable; urgency=medium
 
   * Refresh Debian packaging to 26.2.8-2 and restore GLES 1 while

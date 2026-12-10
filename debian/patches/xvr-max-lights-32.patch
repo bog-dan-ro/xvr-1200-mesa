@@ -30,10 +30,10 @@ index d9a8bee4a2d..1246d75de82 100644
  /**
   * Maximum number of user-defined clipping planes supported by any driver in
 diff --git a/src/mesa/main/enable.c b/src/mesa/main/enable.c
-index 9af858a6aeb..5c441147d2e 100644
+index 70314f562de..ddc267b7d61 100644
 --- a/src/mesa/main/enable.c
 +++ b/src/mesa/main/enable.c
-@@ -625,6 +625,30 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
+@@ -626,6 +626,30 @@ _mesa_set_enable(struct gl_context *ctx, GLenum cap, GLboolean state)
        case GL_LIGHT5:
        case GL_LIGHT6:
        case GL_LIGHT7:
@@ -64,7 +64,7 @@ index 9af858a6aeb..5c441147d2e 100644
           if (!_mesa_is_desktop_gl_compat(ctx) && !_mesa_is_gles1(ctx))
              goto invalid_enum_error;
           if (ctx->Light.Light[cap-GL_LIGHT0].Enabled == state)
-@@ -1702,6 +1726,30 @@ _mesa_IsEnabled( GLenum cap )
+@@ -1712,6 +1736,30 @@ _mesa_IsEnabled( GLenum cap )
        case GL_LIGHT5:
        case GL_LIGHT6:
        case GL_LIGHT7:

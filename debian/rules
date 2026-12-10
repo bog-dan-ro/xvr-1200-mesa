@@ -156,7 +156,7 @@ else
 	VULKAN_DEFAULTS += radv lavapipe venus
 	VULKAN_DRIVERS += amd swrast virtio
 
-	VULKAN_LAYERS += anti-lag device-select intel-nullhw overlay screenshot
+	VULKAN_LAYERS += device-select intel-nullhw overlay screenshot
 	confflags_GALLIUM += -Dllvm=enabled
 
 	# Build rusticl for archs where rustc is available
@@ -288,6 +288,9 @@ override_dh_install:
 	# use -f here though
 	rm -f debian/tmp/usr/lib/*/libgrl.a
 
+	# meant for CI
+	rm -f debian/tmp/usr/bin/amdgpu_list_devices
+
 	# Copy the hardlinked *_dri.so correctly.
 	install -m755 -d debian/libgl1-mesa-dri/usr/lib/${DEB_HOST_MULTIARCH}/dri/
 	mv debian/tmp/usr/lib/${DEB_HOST_MULTIARCH}/dri/*_dri.so \
@@ -314,7 +317,7 @@ override_dh_install:
 	install -m755 -d debian/mesa-vulkan-drivers/usr/share/drirc.d/
 	for file in $(VULKAN_DEFAULTS); \
 	do \
-		mv debian/tmp/usr/share/drirc.d/00-$${file}-defaults.conf \
+		mv debian/tmp/usr/share/drirc.d/*-$${file}-*.conf \
 		  debian/mesa-vulkan-drivers/usr/share/drirc.d/; \
 	done
 
