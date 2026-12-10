@@ -93,6 +93,8 @@
 #include "softpipe/sp_tile_cache.h"
 #include "tgsi/tgsi_dump.h"
 #include "tgsi/tgsi_parse.h"
+#include "nir/nir_draw_helpers.h"
+#include "nir/tgsi_to_nir.h"
 #include "compiler/nir/nir.h"
 #include "compiler/shader_enums.h"
 #include "mesa/program/prog_statevars.h"
@@ -114,6 +116,7 @@
 #include "util/u_memory.h"
 #include "util/u_memset.h"
 #include "util/u_prim.h"
+#include "util/u_pstipple.h"
 #include "util/format/u_format.h"
 #include "util/u_pack_color.h"
 #include "util/u_surface.h"
@@ -741,6 +744,8 @@ struct wc_pack_fast {
    float flat[4];
 };
 
+#define WILDCAT_PSTIP_FS_SLOTS 8
+
 struct wildcat_vbuf_render {
    struct vbuf_render base;
 
@@ -1159,8 +1164,7 @@ struct wildcat_vbuf_render {
    void (*fallback_set_polygon_stipple)(struct pipe_context *pipe,
                                         const struct pipe_poly_stipple *stipple);
    void (*fallback_set_sample_coverage)(struct pipe_context *pipe,
-                                        bool enabled, float value,
-                                        bool invert);
+                                        float value, bool invert);
    bool sample_coverage_enabled;
    bool sample_coverage_invert;
    float sample_coverage_value;
@@ -1170,17 +1174,20 @@ struct wildcat_vbuf_render {
     * bit 31 the leftmost pixel and row 0 the TOP row of the window, which is
     * what st_update_polygon_stipple hands the driver after inverting GL's
     * bottom-origin pattern.
-    *
-    * `poly_stipple_hw` says the draw module's own pstipple stage has been
-    * gated out of the pipeline (draw_enable_poly_stipple) because the hardware
-    * carries the pattern instead.  Leaving that stage in would lower the
-    * fragment shader to a texture sample, which this driver's recogniser
-    * rejects, so the draw would divert for `texture-program` and nothing would
-    * be gained.  The gate is put back around every software divert, because
-    * softpipe has no other source for the pattern.
     */
    uint32_t poly_stipple[32];
    bool poly_stipple_hw;
+   bool poly_stipple_driver;
+   bool pstip_dirty;
+   struct pipe_resource *pstip_texture;
+   struct pipe_sampler_view *pstip_view;
+   void *pstip_sampler;
+   struct {
+      void *fs;
+      void *variant;
+      unsigned unit;
+   } pstip_fs[WILDCAT_PSTIP_FS_SLOTS];
+   unsigned pstip_fs_next;
    /*
     * The Cougar applies GL_POLYGON_OFFSET_FILL per fragment on every native
     * path (the polygon raster mode's offset bit and registers 13/14), so the
@@ -2215,7 +2222,7 @@ wildcat_line_stipple_hw_enabled(void)
    return cached != 0;
 }
 
-static bool
+bool
 wildcat_pstipple_enabled(void)
 {
    static int cached = -1;
@@ -12023,9 +12030,7 @@ wildcat_vbuf_draw_elements(struct vbuf_render *vbr,
 
    /* ABI 1.33.  Armed straight from the GL state, the way
     * __C3ValidateRasterizationRegisters arms it -- the register is the polygon
-    * raster mode, so it is inert for points and lines.  Only reachable with the
-    * draw module's own stipple stage unhooked; otherwise wildcat_draw_vbo would
-    * have diverted this draw. */
+    * raster mode, so it is inert for points and lines. */
    wildcat_cs_set_polygon_stipple(
       &wvr->cs, wvr->poly_stipple_hw && rast && rast->poly_stipple_enable,
       wvr->poly_stipple);
@@ -13929,8 +13934,145 @@ wildcat_delete_fs_state(struct pipe_context *pipe, void *fs)
    if (wvr) {
       memset(wvr->fs_memo, 0, sizeof(wvr->fs_memo));
       wvr->fs_memo_next = 0;
+      for (unsigned i = 0; i < WILDCAT_PSTIP_FS_SLOTS; i++) {
+         if (wvr->pstip_fs[i].fs != fs)
+            continue;
+         wildcat_orig_delete_fs_state(pipe, wvr->pstip_fs[i].variant);
+         wvr->pstip_fs[i].fs = NULL;
+         wvr->pstip_fs[i].variant = NULL;
+      }
    }
    wildcat_orig_delete_fs_state(pipe, fs);
+}
+
+struct wildcat_pstip_saved {
+   void *fs;
+   unsigned count;
+   void *samplers[PIPE_MAX_SAMPLERS];
+   struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS];
+};
+
+static void *
+wildcat_pstip_variant(struct pipe_context *pipe,
+                      struct wildcat_vbuf_render *wvr, void *fs,
+                      unsigned *unit)
+{
+   const struct sp_fragment_shader *state = fs;
+   struct pipe_shader_state templ = {0};
+   nir_shader *nir;
+   unsigned slot;
+   void *variant;
+
+   for (unsigned i = 0; i < WILDCAT_PSTIP_FS_SLOTS; i++) {
+      if (wvr->pstip_fs[i].fs == fs) {
+         *unit = wvr->pstip_fs[i].unit;
+         return wvr->pstip_fs[i].variant;
+      }
+   }
+
+   nir = tgsi_to_nir(state->shader.tokens, pipe->screen, false);
+   if (!nir)
+      return NULL;
+   *unit = 0;
+   nir_lower_pstipple_fs(nir, unit, 0, pipe->screen->caps.fs_position_is_sysval,
+                         false, nir_type_bool1);
+   if (*unit >= PIPE_MAX_SAMPLERS) {
+      ralloc_free(nir);
+      return NULL;
+   }
+   templ.type = PIPE_SHADER_IR_NIR;
+   templ.ir.nir = nir;
+   variant = pipe->create_fs_state(pipe, &templ);
+   if (!variant)
+      return NULL;
+
+   slot = wvr->pstip_fs_next;
+   wvr->pstip_fs_next = (slot + 1) % WILDCAT_PSTIP_FS_SLOTS;
+   if (wvr->pstip_fs[slot].variant)
+      pipe->delete_fs_state(pipe, wvr->pstip_fs[slot].variant);
+   wvr->pstip_fs[slot].fs = fs;
+   wvr->pstip_fs[slot].variant = variant;
+   wvr->pstip_fs[slot].unit = *unit;
+   return variant;
+}
+
+static void *
+wildcat_pstip_prepare(struct pipe_context *pipe,
+                      struct wildcat_vbuf_render *wvr,
+                      const struct pipe_draw_info *info, unsigned *unit)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   const struct pipe_rasterizer_state *rast = sp->rasterizer;
+
+   if (!wvr->poly_stipple_driver || !rast || !rast->poly_stipple_enable ||
+       rast->fill_front != PIPE_POLYGON_MODE_FILL || !sp->fs ||
+       sp->num_samplers[MESA_SHADER_FRAGMENT] >= PIPE_MAX_SAMPLERS ||
+       sp->num_sampler_views[MESA_SHADER_FRAGMENT] >= PIPE_MAX_SAMPLERS ||
+       u_reduced_prim((enum mesa_prim)info->mode) != MESA_PRIM_TRIANGLES)
+      return NULL;
+
+   if (!wvr->pstip_texture) {
+      wvr->pstip_texture =
+         util_pstipple_create_stipple_texture(pipe, wvr->poly_stipple);
+      if (!wvr->pstip_texture)
+         return NULL;
+      wvr->pstip_dirty = false;
+   } else if (wvr->pstip_dirty) {
+      util_pstipple_update_stipple_texture(pipe, wvr->pstip_texture,
+                                           wvr->poly_stipple);
+      wvr->pstip_dirty = false;
+   }
+   if (!wvr->pstip_view)
+      wvr->pstip_view =
+         util_pstipple_create_sampler_view(pipe, wvr->pstip_texture);
+   if (!wvr->pstip_sampler)
+      wvr->pstip_sampler = util_pstipple_create_sampler(pipe);
+   if (!wvr->pstip_view || !wvr->pstip_sampler)
+      return NULL;
+
+   return wildcat_pstip_variant(pipe, wvr, sp->fs, unit);
+}
+
+static void
+wildcat_pstip_bind(struct pipe_context *pipe,
+                   struct wildcat_vbuf_render *wvr, void *variant,
+                   unsigned unit, struct wildcat_pstip_saved *saved)
+{
+   struct softpipe_context *sp = wvr->softpipe;
+   const mesa_shader_stage stage = MESA_SHADER_FRAGMENT;
+   void *samplers[PIPE_MAX_SAMPLERS];
+   struct pipe_sampler_view *views[PIPE_MAX_SAMPLERS];
+
+   saved->fs = sp->fs;
+   saved->count = MAX3(sp->num_samplers[stage], sp->num_sampler_views[stage],
+                       unit + 1);
+   for (unsigned i = 0; i < saved->count; i++) {
+      saved->samplers[i] = sp->samplers[stage][i];
+      saved->views[i] = NULL;
+      pipe_sampler_view_reference(&saved->views[i],
+                                  sp->sampler_views[stage][i]);
+      samplers[i] = saved->samplers[i];
+      views[i] = saved->views[i];
+   }
+   samplers[unit] = wvr->pstip_sampler;
+   views[unit] = wvr->pstip_view;
+
+   pipe->bind_fs_state(pipe, variant);
+   pipe->bind_sampler_states(pipe, stage, 0, saved->count, samplers);
+   pipe->set_sampler_views(pipe, stage, 0, saved->count, 0, views);
+}
+
+static void
+wildcat_pstip_unbind(struct pipe_context *pipe,
+                     struct wildcat_pstip_saved *saved)
+{
+   const mesa_shader_stage stage = MESA_SHADER_FRAGMENT;
+
+   pipe->bind_fs_state(pipe, saved->fs);
+   pipe->bind_sampler_states(pipe, stage, 0, saved->count, saved->samplers);
+   pipe->set_sampler_views(pipe, stage, 0, saved->count, 0, saved->views);
+   for (unsigned i = 0; i < saved->count; i++)
+      pipe_sampler_view_reference(&saved->views[i], NULL);
 }
 
 static bool
@@ -21509,14 +21651,7 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
        * Polygon stipple.  ABI 1.33 carries it in hardware -- opcode 0x67
        * LoadPolygonStipple transports the 32-word mask and Cougar register 7
        * arms the unit -- so this diverts only when the kernel is older than
-       * that, when WILDCAT_PSTIPPLE=0 asks for the reference arm, or when the
-       * draw module is still the one applying the pattern.
-       *
-       * The last case is the one that matters for correctness: the draw
-       * module's own stipple stage is gated out of the pipeline only while the
-       * hardware can carry the pattern, so if it is still in there the pattern
-       * would be lowered into the fragment shader and this draw must not claim
-       * to stipple.
+       * that, or when WILDCAT_PSTIPPLE=0 asks for the reference arm.
        *
        * Ignoring the state is not merely a lost pattern, it draws fragments GL
        * says are discarded -- gl-1.0-no-op-paths sets a stipple that rejects
@@ -22034,17 +22169,15 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             }
          }
 
+         struct wildcat_pstip_saved pstip_saved;
+         unsigned pstip_unit = 0;
+         void *pstip_variant = wildcat_pstip_prepare(pipe, wvr, info,
+                                                     &pstip_unit);
+
          wvr->software_render = true;
          wildcat_software_render_wvr = wvr;
          draw_set_rasterize_stage(sp->draw, wvr->fallback_stage);
          draw_set_render(sp->draw, sp->vbuf_backend);
-         /* Softpipe has no other source for the pattern: put the draw
-          * module's own stipple stage back for the duration.  The setter
-          * flushes a state change, so the pipeline really is rebuilt with the
-          * stage in it -- which is why this is a draw_enable_* call and not a
-          * poke at draw->pipeline. */
-         if (wvr->poly_stipple_hw)
-            draw_enable_poly_stipple(sp->draw, true);
          if (wvr->poly_offset_hw)
             draw_enable_poly_offset_fill(sp->draw, true);
          {
@@ -22054,13 +22187,16 @@ wildcat_draw_vbo(struct pipe_context *pipe, const struct pipe_draw_info *info,
             if (!line_stage)
                draw_enable_line_stipple(sp->draw, true);
             wildcat_sp_restore_deferred(wvr);
+            if (pstip_variant)
+               wildcat_pstip_bind(pipe, wvr, pstip_variant, pstip_unit,
+                                  &pstip_saved);
             wvr->fallback_draw_vbo(pipe, info, drawid_offset, indirect,
                                    draws, num_draws);
+            if (pstip_variant)
+               wildcat_pstip_unbind(pipe, &pstip_saved);
             if (!line_stage)
                draw_enable_line_stipple(sp->draw, false);
          }
-         if (wvr->poly_stipple_hw)
-            draw_enable_poly_stipple(sp->draw, false);
          if (wvr->poly_offset_hw)
             draw_enable_poly_offset_fill(sp->draw, false);
          draw_set_rasterize_stage(sp->draw, wvr->native_stage);
@@ -23107,10 +23243,7 @@ wildcat_texture_map(struct pipe_context *pipe, struct pipe_resource *resource,
 /*
  * ABI 1.33: keep a copy of the polygon stipple, then pass it on.
  *
- * The pass-through is not optional: it reaches the draw module's own pstipple
- * stage, which is what softpipe uses on every divert, and it is also what keeps
- * that stage's stipple texture current for the divert that has not happened
- * yet.  The stored form is Gallium's -- 32 rows, bit 31 the leftmost pixel, row
+ * The stored form is Gallium's -- 32 rows, bit 31 the leftmost pixel, row
  * 0 the TOP row of the window (st_update_polygon_stipple already inverted GL's
  * bottom-origin pattern for us) -- and wildcat_cs_set_polygon_stipple does the
  * conversion to the wire word.
@@ -23121,24 +23254,26 @@ wildcat_set_polygon_stipple(struct pipe_context *pipe,
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
-   if (wvr && stipple)
+   if (wvr && stipple) {
       memcpy(wvr->poly_stipple, stipple->stipple, sizeof(wvr->poly_stipple));
+      wvr->pstip_dirty = true;
+   }
    if (wvr && wvr->fallback_set_polygon_stipple)
       wvr->fallback_set_polygon_stipple(pipe, stipple);
 }
 
 static void
-wildcat_set_sample_coverage(struct pipe_context *pipe, bool enabled,
-                            float value, bool invert)
+wildcat_set_sample_coverage(struct pipe_context *pipe, float value,
+                            bool invert)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
 
    if (wvr) {
-      wvr->sample_coverage_enabled = enabled;
+      wvr->sample_coverage_enabled = value < 1.0f || invert;
       wvr->sample_coverage_value = value;
       wvr->sample_coverage_invert = invert;
       if (wvr->fallback_set_sample_coverage)
-         wvr->fallback_set_sample_coverage(pipe, enabled, value, invert);
+         wvr->fallback_set_sample_coverage(pipe, value, invert);
    }
 }
 
@@ -25414,6 +25549,17 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
+   for (unsigned i = 0; i < WILDCAT_PSTIP_FS_SLOTS; i++) {
+      if (wvr->pstip_fs[i].variant)
+         wildcat_orig_delete_fs_state(&wvr->softpipe->pipe,
+                                      wvr->pstip_fs[i].variant);
+   }
+   if (wvr->pstip_sampler)
+      wvr->softpipe->pipe.delete_sampler_state(&wvr->softpipe->pipe,
+                                               wvr->pstip_sampler);
+   pipe_sampler_view_release_ptr(&wvr->pstip_view);
+   pipe_resource_reference(&wvr->pstip_texture, NULL);
+
    pipe_resource_reference(&wvr->present_backing, NULL);
    pipe_resource_reference(&wvr->native_color, NULL);
    pipe_resource_reference(&wvr->glass_holder, NULL);
@@ -25582,22 +25728,14 @@ wildcat_vbuf_install(struct pipe_context *context)
    wvr->fallback_set_framebuffer_state = context->set_framebuffer_state;
    wildcat_fallback_set_framebuffer_state = context->set_framebuffer_state;
    context->set_framebuffer_state = wildcat_set_framebuffer_state;
-   /*
-    * ABI 1.33: take the polygon stipple away from the draw module and carry it
-    * in Cougar register 7 instead.  The hook has to chain rather than replace,
-    * because softpipe installed the draw module's own pstipple stage first and
-    * that stage is what softpipe uses on every divert -- it is put back around
-    * those, so the pattern is never lost, only moved.
-    */
+   /* ABI 1.33: carry the polygon stipple in Cougar register 7. */
    wvr->fallback_set_polygon_stipple = context->set_polygon_stipple;
    context->set_polygon_stipple = wildcat_set_polygon_stipple;
    wvr->fallback_set_sample_coverage = context->set_sample_coverage;
    context->set_sample_coverage = wildcat_set_sample_coverage;
-   if (wvr->cs.poly_stipple_supported && wildcat_pstipple_enabled() &&
-       softpipe->draw->pipeline.pstipple) {
-      wvr->poly_stipple_hw = true;
-      draw_enable_poly_stipple(softpipe->draw, false);
-   }
+   wvr->poly_stipple_driver = context->screen->caps.polygon_stipple;
+   wvr->poly_stipple_hw = wvr->poly_stipple_driver &&
+                          wvr->cs.poly_stipple_supported;
    /* See poly_offset_hw.  A kernel without the feature renders without the
     * hardware offset, so the draw module keeps applying it there. */
    if (wvr->cs.polygon_offset_supported) {

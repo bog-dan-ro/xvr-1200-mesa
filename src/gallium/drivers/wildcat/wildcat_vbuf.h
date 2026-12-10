@@ -30,5 +30,6 @@ enum wildcat_native_mode wildcat_native_mode(void);
 /* Replace the softpipe rasterize stage with a draw-module vbuf_render backend
  * that emits Wildcat command streams.  No-op when the native mode is OFF. */
 void wildcat_vbuf_install(struct pipe_context *context);
+bool wildcat_pstipple_enabled(void);
 
 #endif

@@ -145,8 +145,6 @@ void draw_enable_line_smooth(struct draw_context *draw, bool enable);
 
 void draw_enable_line_stipple(struct draw_context *draw, bool enable);
 
-void draw_enable_poly_stipple(struct draw_context *draw, bool enable);
-
 void draw_enable_poly_offset_fill(struct draw_context *draw, bool enable);
 
 void draw_enable_point_sprites(struct draw_context *draw, bool enable);

@@ -189,6 +189,9 @@ wildcat_screen_create(struct sw_winsys *winsys,
    caps->vendor_id = 0x3d3d;
    caps->device_id = drm_info ? drm_info->pci_device_id : 0x07a2;
    caps->accelerated = wildcat_native_mode() != WILDCAT_NATIVE_OFF;
+   caps->polygon_stipple = caps->accelerated && drm_info &&
+      (drm_info->features & DRM_WILDCAT_FEATURE_POLY_STIPPLE) &&
+      wildcat_pstipple_enabled();
 
    /* The native texture allocator uses the mirrored pool reported by DRM.
     * Softpipe's inherited video_memory and free-memory query instead describe
