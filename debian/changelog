@@ -1,3 +1,9 @@
+mesa (26.3.2+xvr2-1) unstable; urgency=medium
+
+  * wildcat: free the stipple variants before draw destroys its AA stages.
+
+ -- BogDan Vatra <bogdan@kde.org>  Fri, 18 Dec 2026 21:34:51 +0200
+
 mesa (26.3.2+xvr1-1) unstable; urgency=medium
 
   * Rebase the wildcat tree onto upstream mesa 26.3.2 and Debian's 26.3.2-2
