@@ -25541,6 +25541,18 @@ wildcat_window_buffers_hint(struct pipe_context *pipe,
 }
 
 static void
+wildcat_pstip_release_variants(struct wildcat_vbuf_render *wvr)
+{
+   for (unsigned i = 0; i < WILDCAT_PSTIP_FS_SLOTS; i++) {
+      if (wvr->pstip_fs[i].variant)
+         wildcat_orig_delete_fs_state(&wvr->softpipe->pipe,
+                                      wvr->pstip_fs[i].variant);
+      wvr->pstip_fs[i].fs = NULL;
+      wvr->pstip_fs[i].variant = NULL;
+   }
+}
+
+static void
 wildcat_vbuf_destroy(struct vbuf_render *vbr)
 {
    struct wildcat_vbuf_render *wvr = wildcat_vbuf_render(vbr);
@@ -25549,11 +25561,7 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    if (wvr->fallback_stage)
       wvr->fallback_stage->destroy(wvr->fallback_stage);
 
-   for (unsigned i = 0; i < WILDCAT_PSTIP_FS_SLOTS; i++) {
-      if (wvr->pstip_fs[i].variant)
-         wildcat_orig_delete_fs_state(&wvr->softpipe->pipe,
-                                      wvr->pstip_fs[i].variant);
-   }
+   wildcat_pstip_release_variants(wvr);
    if (wvr->pstip_sampler)
       wvr->softpipe->pipe.delete_sampler_state(&wvr->softpipe->pipe,
                                                wvr->pstip_sampler);
@@ -25583,6 +25591,18 @@ wildcat_vbuf_destroy(struct vbuf_render *vbr)
    align_free(wvr->vertex_buffer);
    free(wvr->readback_scratch);
    FREE(wvr);
+}
+
+static void (*wildcat_orig_destroy)(struct pipe_context *);
+
+static void
+wildcat_context_destroy(struct pipe_context *pipe)
+{
+   struct wildcat_vbuf_render *wvr = wildcat_vbuf_from_pipe(pipe);
+
+   if (wvr)
+      wildcat_pstip_release_variants(wvr);
+   wildcat_orig_destroy(pipe);
 }
 
 void
@@ -25693,6 +25713,9 @@ wildcat_vbuf_install(struct pipe_context *context)
    if (!wildcat_orig_delete_fs_state)
       wildcat_orig_delete_fs_state = context->delete_fs_state;
    context->delete_fs_state = wildcat_delete_fs_state;
+   if (!wildcat_orig_destroy)
+      wildcat_orig_destroy = context->destroy;
+   context->destroy = wildcat_context_destroy;
    draw_set_render(softpipe->draw, &wvr->base);
 
    wvr->fallback_texture_map = context->texture_map;
